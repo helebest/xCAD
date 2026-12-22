@@ -169,14 +169,14 @@ function traceSdkSnapReticle(
 }
 
 interface MeasureOverlayShape {
-  id: string;
+  _id: string;
   _pts: Array<{ x: number; y: number }>;
   _lbl: string;
   _sub?: string;
   _closed?: boolean;
   _curve?: Array<{ x: number; y: number }>;
-  offsetX: number;
-  offsetY: number;
+  _offsetX: number;
+  _offsetY: number;
   _rect?: [number, number, number, number];
 }
 
@@ -758,11 +758,11 @@ export class XCadSDK {
     _closed?: boolean,
   ): void {
     this._measureShapes.push({
-      id: `m-${++this._measureSeq}`,
+      _id: `m-${++this._measureSeq}`,
       _pts,
       _lbl,
-      offsetX: 0,
-      offsetY: 0,
+      _offsetX: 0,
+      _offsetY: 0,
       ...(_sub ? { _sub } : {}),
       ...(_curve ? { _curve } : {}),
       ...(_closed ? { _closed } : {}),
@@ -1017,7 +1017,7 @@ export class XCadSDK {
 
   private _deleteSelectedMeasure(): void {
     if (!this._selectedMeasureId) return;
-    const idx = this._measureShapes.findIndex((s) => s.id === this._selectedMeasureId);
+    const idx = this._measureShapes.findIndex((s) => s._id === this._selectedMeasureId);
     if (idx >= 0) this._measureShapes.splice(idx, 1);
     this._clearMeasureSelection();
   }
@@ -1036,17 +1036,17 @@ export class XCadSDK {
     markActiveSdkStage(this._stageEl);
     this._annEngine?.select(null);
     this._stopMeasureDrag();
-    this._selectedMeasureId = hit.id;
+    this._selectedMeasureId = hit._id;
     const doc = this._stageEl.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
     const win = (doc?.defaultView ?? (typeof window !== 'undefined' ? window : doc)) as EventTarget | null;
     if (win) {
       this._measureDrag = {
-        _id: hit.id,
+        _id: hit._id,
         _pid: ev.pointerId,
         _sx: ev.clientX,
         _sy: ev.clientY,
-        _bx: hit.offsetX,
-        _by: hit.offsetY,
+        _bx: hit._offsetX,
+        _by: hit._offsetY,
         _moved: false,
         _tgt: win,
       };
@@ -1070,10 +1070,10 @@ export class XCadSDK {
     const dy = ev.clientY - drag._sy;
     if (!drag._moved && Math.hypot(dx, dy) > 3) drag._moved = true;
     if (!drag._moved) return;
-    const shape = this._measureShapes.find((s) => s.id === drag._id);
+    const shape = this._measureShapes.find((s) => s._id === drag._id);
     if (!shape) return;
-    shape.offsetX = Math.round(drag._bx + dx);
-    shape.offsetY = Math.round(drag._by + dy);
+    shape._offsetX = Math.round(drag._bx + dx);
+    shape._offsetY = Math.round(drag._by + dy);
     this._redrawOverlay();
   }
 
@@ -1087,7 +1087,7 @@ export class XCadSDK {
 
   private _syncMeasureCapsule(width: number, height: number): void {
     const sel = this._selectedMeasureId
-      ? this._measureShapes.find((s) => s.id === this._selectedMeasureId)
+      ? this._measureShapes.find((s) => s._id === this._selectedMeasureId)
       : null;
     if (!sel?._rect) {
       this._measureCapsuleEl?.remove();
@@ -1195,7 +1195,7 @@ export class XCadSDK {
       shape?: MeasureOverlayShape,
     ) => {
       if (!points.length) return;
-      const isSelected = Boolean(shape && shape.id === this._selectedMeasureId);
+      const isSelected = Boolean(shape && shape._id === this._selectedMeasureId);
       const shapeColor = isSelected || isDraft ? warnCol : closed ? areaCol : primaryCol;
       const lw = isSelected ? 2.4 : 1.75;
       ctx.save();
@@ -1261,8 +1261,8 @@ export class XCadSDK {
         const w2 = subLabel ? measureW(subLabel, fontSec, 7) : 0;
         const pillW = Math.ceil(Math.max(w1, w2)) + 16;
         const pillH = subLabel ? 40 : 24;
-        const ox = shape?.offsetX ?? 0;
-        const oy = shape?.offsetY ?? 0;
+        const ox = shape?._offsetX ?? 0;
+        const oy = shape?._offsetY ?? 0;
         const rx = clamp(Math.round(s.x - pillW * 0.5 + ox), 6, width - pillW - 6);
         const ry = clamp(Math.round(s.y - pillH - 10 + oy), 6, height - pillH - 6);
         if (shape) shape._rect = [rx, ry, pillW, pillH];

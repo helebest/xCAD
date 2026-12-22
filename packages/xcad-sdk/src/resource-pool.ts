@@ -16,8 +16,8 @@ export interface GpuResourcePoolOptions {
 }
 
 interface PoolEntry {
-  resident: GpuResidentHandle;
-  lastUsedTick: number;
+  _resident: GpuResidentHandle;
+  _lastUsedTick: number;
 }
 
 /**
@@ -27,58 +27,58 @@ interface PoolEntry {
  * LRU eviction of background scenes while keeping active tab switching `< 16 ms`.
  */
 export class GpuResourcePool {
-  private readonly budgetBytes: number;
-  private readonly maxHotScenes: number;
-  private readonly sharedBytes = new Map<string, number>();
-  private readonly scenes = new Map<string, PoolEntry>();
-  private readonly pinCounts = new Map<string, number>();
-  private readonly evictionListeners = new Set<(sceneKey: string) => void>();
-  private activeSceneKey: string | null = null;
-  private tickCounter = 1;
-  private evictedCount = 0;
+  private readonly _budgetBytes: number;
+  private readonly _maxHotScenes: number;
+  private readonly _sharedBytes = new Map<string, number>();
+  private readonly _scenes = new Map<string, PoolEntry>();
+  private readonly _pinCounts = new Map<string, number>();
+  private readonly _evictionListeners = new Set<(sceneKey: string) => void>();
+  private _activeSceneKey: string | null = null;
+  private _tickCounter = 1;
+  private _evictedCount = 0;
 
   constructor(options: GpuResourcePoolOptions = {}) {
-    this.budgetBytes = Math.max(1, options.budgetBytes ?? DEFAULT_GPU_BUDGET_BYTES);
-    this.maxHotScenes = Math.max(1, options.maxHotScenes ?? DEFAULT_MAX_HOT_SCENES);
+    this._budgetBytes = Math.max(1, options.budgetBytes ?? DEFAULT_GPU_BUDGET_BYTES);
+    this._maxHotScenes = Math.max(1, options.maxHotScenes ?? DEFAULT_MAX_HOT_SCENES);
   }
 
   getBudgetBytes(): number {
-    return this.budgetBytes;
+    return this._budgetBytes;
   }
 
   getMaxHotScenes(): number {
-    return this.maxHotScenes;
+    return this._maxHotScenes;
   }
 
   getActiveSceneKey(): string | null {
-    return this.activeSceneKey;
+    return this._activeSceneKey;
   }
 
   getEvictionCount(): number {
-    return this.evictedCount;
+    return this._evictedCount;
   }
 
   trackSharedBytes(key: string, bytes: number): void {
     const safeBytes = Math.max(0, Math.floor(bytes));
     if (safeBytes === 0) {
-      this.sharedBytes.delete(key);
+      this._sharedBytes.delete(key);
     } else {
-      this.sharedBytes.set(key, safeBytes);
+      this._sharedBytes.set(key, safeBytes);
     }
     this.enforceLimits();
   }
 
   getSharedTrackedBytes(): number {
     let total = 0;
-    for (const b of this.sharedBytes.values()) total += b;
+    for (const b of this._sharedBytes.values()) total += b;
     return total;
   }
 
   getTotalTrackedBytes(): number {
     let total = this.getSharedTrackedBytes();
-    for (const entry of this.scenes.values()) {
-      if (entry.resident.isGpuResident()) {
-        total += entry.resident.getTrackedGpuBytes();
+    for (const entry of this._scenes.values()) {
+      if (entry._resident.isGpuResident()) {
+        total += entry._resident.getTrackedGpuBytes();
       }
     }
     return total;
@@ -86,8 +86,8 @@ export class GpuResourcePool {
 
   getHotSceneKeys(): string[] {
     const hot: string[] = [];
-    for (const [key, entry] of this.scenes) {
-      if (entry.resident.isGpuResident()) {
+    for (const [key, entry] of this._scenes) {
+      if (entry._resident.isGpuResident()) {
         hot.push(key);
       }
     }
@@ -95,13 +95,13 @@ export class GpuResourcePool {
   }
 
   isSceneResident(sceneKey: string): boolean {
-    return this.scenes.get(sceneKey)?.resident.isGpuResident() ?? false;
+    return this._scenes.get(sceneKey)?._resident.isGpuResident() ?? false;
   }
 
   getHotSceneCount(): number {
     let count = 0;
-    for (const entry of this.scenes.values()) {
-      if (entry.resident.isGpuResident()) {
+    for (const entry of this._scenes.values()) {
+      if (entry._resident.isGpuResident()) {
         count += 1;
       }
     }
@@ -109,20 +109,20 @@ export class GpuResourcePool {
   }
 
   getScene<T extends GpuResidentHandle = GpuResidentHandle>(sceneKey: string): T | null {
-    return (this.scenes.get(sceneKey)?.resident as T | undefined) ?? null;
+    return (this._scenes.get(sceneKey)?._resident as T | undefined) ?? null;
   }
 
   registerScene(resident: GpuResidentHandle, makeActive = true): void {
-    const prev = this.scenes.get(resident.sceneKey);
-    if (prev && prev.resident !== resident) {
-      prev.resident.dispose();
+    const prev = this._scenes.get(resident.sceneKey);
+    if (prev && prev._resident !== resident) {
+      prev._resident.dispose();
     }
-    this.scenes.set(resident.sceneKey, {
-      resident,
-      lastUsedTick: this.tickCounter++,
+    this._scenes.set(resident.sceneKey, {
+      _resident: resident,
+      _lastUsedTick: this._tickCounter++,
     });
     if (makeActive) {
-      this.activeSceneKey = resident.sceneKey;
+      this._activeSceneKey = resident.sceneKey;
     }
     this.enforceLimits();
   }
@@ -133,38 +133,38 @@ export class GpuResourcePool {
    * - If previously LRU-evicted: restores GPU VBOs/textures from retained `LOD0`/`Compact` payload (`< 150 ms`).
    */
   activateScene<T extends GpuResidentHandle = GpuResidentHandle>(sceneKey: string): T | null {
-    const entry = this.scenes.get(sceneKey);
+    const entry = this._scenes.get(sceneKey);
     if (!entry) return null;
-    this.activeSceneKey = sceneKey;
-    entry.lastUsedTick = this.tickCounter++;
-    if (!entry.resident.isGpuResident()) {
-      entry.resident.restoreGpuResources();
+    this._activeSceneKey = sceneKey;
+    entry._lastUsedTick = this._tickCounter++;
+    if (!entry._resident.isGpuResident()) {
+      entry._resident.restoreGpuResources();
     }
     this.enforceLimits();
-    return entry.resident as T;
+    return entry._resident as T;
   }
 
   notifySceneBytesChanged(sceneKey: string): void {
-    const entry = this.scenes.get(sceneKey);
+    const entry = this._scenes.get(sceneKey);
     if (entry) {
-      entry.lastUsedTick = this.tickCounter++;
+      entry._lastUsedTick = this._tickCounter++;
     }
     this.enforceLimits();
   }
 
   onSceneEvicted(listener: (sceneKey: string) => void): () => void {
-    this.evictionListeners.add(listener);
+    this._evictionListeners.add(listener);
     return () => {
-      this.evictionListeners.delete(listener);
+      this._evictionListeners.delete(listener);
     };
   }
 
   evictScene(sceneKey: string): boolean {
-    const entry = this.scenes.get(sceneKey);
-    if (!entry || !entry.resident.isGpuResident()) return false;
-    entry.resident.evictGpuResources();
-    this.evictedCount += 1;
-    for (const listener of this.evictionListeners) {
+    const entry = this._scenes.get(sceneKey);
+    if (!entry || !entry._resident.isGpuResident()) return false;
+    entry._resident.evictGpuResources();
+    this._evictedCount += 1;
+    for (const listener of this._evictionListeners) {
       listener(sceneKey);
     }
     return true;
@@ -172,52 +172,52 @@ export class GpuResourcePool {
 
   /** Reference-counted pin so overlapping thumbnail and compare/overlay pins never drop each other. */
   pinScene(sceneKey: string): void {
-    this.pinCounts.set(sceneKey, (this.pinCounts.get(sceneKey) ?? 0) + 1);
+    this._pinCounts.set(sceneKey, (this._pinCounts.get(sceneKey) ?? 0) + 1);
   }
 
   unpinScene(sceneKey: string): void {
-    const cur = this.pinCounts.get(sceneKey) ?? 0;
+    const cur = this._pinCounts.get(sceneKey) ?? 0;
     if (cur <= 1) {
-      this.pinCounts.delete(sceneKey);
+      this._pinCounts.delete(sceneKey);
       this.enforceLimits();
     } else {
-      this.pinCounts.set(sceneKey, cur - 1);
+      this._pinCounts.set(sceneKey, cur - 1);
     }
   }
 
   isScenePinned(sceneKey: string): boolean {
-    return (this.pinCounts.get(sceneKey) ?? 0) > 0;
+    return (this._pinCounts.get(sceneKey) ?? 0) > 0;
   }
 
   getPinnedSceneKeys(): string[] {
-    return Array.from(this.pinCounts.keys());
+    return Array.from(this._pinCounts.keys());
   }
 
   removeScene(sceneKey: string): void {
-    const entry = this.scenes.get(sceneKey);
-    this.pinCounts.delete(sceneKey);
+    const entry = this._scenes.get(sceneKey);
+    this._pinCounts.delete(sceneKey);
     if (!entry) return;
-    entry.resident.dispose();
-    this.scenes.delete(sceneKey);
-    if (this.activeSceneKey === sceneKey) {
-      this.activeSceneKey = null;
+    entry._resident.dispose();
+    this._scenes.delete(sceneKey);
+    if (this._activeSceneKey === sceneKey) {
+      this._activeSceneKey = null;
     }
   }
 
   /** Evicts least-recently-used background scenes until both `maxHotScenes` and `budgetBytes` are satisfied. */
   enforceLimits(): void {
     while (
-      this.getHotSceneCount() > this.maxHotScenes ||
-      this.getTotalTrackedBytes() > this.budgetBytes
+      this.getHotSceneCount() > this._maxHotScenes ||
+      this.getTotalTrackedBytes() > this._budgetBytes
     ) {
       let candidateKey: string | null = null;
       let oldestTick = Number.POSITIVE_INFINITY;
 
-      for (const [key, entry] of this.scenes) {
-        if (key === this.activeSceneKey || this.isScenePinned(key)) continue;
-        if (!entry.resident.isGpuResident()) continue;
-        if (entry.lastUsedTick < oldestTick) {
-          oldestTick = entry.lastUsedTick;
+      for (const [key, entry] of this._scenes) {
+        if (key === this._activeSceneKey || this.isScenePinned(key)) continue;
+        if (!entry._resident.isGpuResident()) continue;
+        if (entry._lastUsedTick < oldestTick) {
+          oldestTick = entry._lastUsedTick;
           candidateKey = key;
         }
       }
@@ -231,13 +231,13 @@ export class GpuResourcePool {
   }
 
   dispose(): void {
-    for (const entry of this.scenes.values()) {
-      entry.resident.dispose();
+    for (const entry of this._scenes.values()) {
+      entry._resident.dispose();
     }
-    this.scenes.clear();
-    this.sharedBytes.clear();
-    this.pinCounts.clear();
-    this.evictionListeners.clear();
-    this.activeSceneKey = null;
+    this._scenes.clear();
+    this._sharedBytes.clear();
+    this._pinCounts.clear();
+    this._evictionListeners.clear();
+    this._activeSceneKey = null;
   }
 }

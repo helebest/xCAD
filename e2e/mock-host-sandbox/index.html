@@ -75,18 +75,6 @@
       <button id="btn-upload-cad" type="button">上传 CAD (.dwg/.dxf)</button>
       <input id="inp-upload-cad" type="file" accept=".dwg,.dxf" hidden />
       <select id="sel-drawing" aria-label="Drawing selector"></select>
-      <label>
-        <input id="chk-stitch-rail" type="checkbox" checked />
-        Stitch 标准7项左栏
-      </label>
-      <label>
-        <input id="chk-allow-modify" type="checkbox" />
-        allowAnnotationModify
-      </label>
-      <label>
-        <input id="chk-fail-save" type="checkbox" />
-        Simulate Save 500
-      </label>
       <button id="btn-rebuild" type="button">Rebuild SDK</button>
       <span id="host-status">ready</span>
     </header>
@@ -101,15 +89,16 @@
       var activeFileId = '';
       var activeLayoutUrl = '';
       var drawingsList = [];
+      var webhookEventsList = [];
+      var uploadedSourceFiles = Object.create(null);
+      var uploadedSourcePromises = Object.create(null);
       var eventLog = [];
       var uploadInProgress = false;
+      var layoutSwitchInProgress = false;
       var progressOwnerSeq = 0;
       var activeProgressOwner = 0;
       var stageEl = document.getElementById('cad-stage');
       var statusEl = document.getElementById('host-status');
-      var chkStitchRail = document.getElementById('chk-stitch-rail');
-      var chkAllowModify = document.getElementById('chk-allow-modify');
-      var chkFailSave = document.getElementById('chk-fail-save');
       var btnUploadCad = document.getElementById('btn-upload-cad');
       var inpUploadCad = document.getElementById('inp-upload-cad');
       var selDrawing = document.getElementById('sel-drawing');
@@ -155,11 +144,27 @@
           if (!resp.ok) return drawingsList;
           var json = await resp.json();
           drawingsList = Array.isArray(json.drawings) ? json.drawings : [];
+          webhookEventsList = Array.isArray(json.webhookEvents) ? json.webhookEvents : [];
           populateDrawingSelect();
         } catch (err) {
           setStatus('drawings-fetch-error');
         }
         return drawingsList;
+      }
+
+      function findLayoutInDrawing(drawing, targetGlobal, targetNick) {
+        if (!drawing || !Array.isArray(drawing.layouts)) return null;
+        var nickMatch = null;
+        for (var i = 0; i < drawing.layouts.length; i += 1) {
+          var lay = drawing.layouts[i];
+          if (targetGlobal && String(lay.globalName || '').toLowerCase() === targetGlobal) {
+            return lay;
+          }
+          if (targetNick && String(lay.nickName || '') === targetNick) {
+            nickMatch = lay;
+          }
+        }
+        return nickMatch;
       }
 
       function pickDefaultLayout(drawing) {
@@ -185,6 +190,32 @@
         sdk.annotations.show(Array.isArray(json.items) ? json.items : []);
       }
 
+      async function resolveSourceFileForDrawing(drawing) {
+        if (!drawing || !drawing.fileId) return null;
+        if (uploadedSourceFiles[drawing.fileId]) {
+          return uploadedSourceFiles[drawing.fileId];
+        }
+        if (uploadedSourcePromises[drawing.fileId]) {
+          await uploadedSourcePromises[drawing.fileId];
+        }
+        try {
+          var res = await fetch('/biz-api/sources/' + encodeURIComponent(drawing.fileId), {
+            cache: 'no-store',
+          });
+          if (!res.ok) return null;
+          var buf = await res.arrayBuffer();
+          var restored = new File(
+            [buf],
+            drawing.fileName || drawing.fileId + '.dwg',
+            { type: res.headers.get('content-type') || 'application/octet-stream' },
+          );
+          uploadedSourceFiles[drawing.fileId] = restored;
+          return restored;
+        } catch (_err) {
+          return null;
+        }
+      }
+
       function initSdk(opts) {
         activeProgressOwner = ++progressOwnerSeq;
         if (sdk && !sdk.isDisposed()) {
@@ -193,12 +224,10 @@
         var baseOpts = {
           container: stageEl,
           apiHost: '',
-          allowAnnotationModify: chkAllowModify.checked,
+          allowAnnotationModify: Boolean(AUTO_RENDER_LATEST),
+          toolbarHideItems: { save: [] },
+          isHideMarks: true,
         };
-        if (chkStitchRail && chkStitchRail.checked) {
-          baseOpts.toolbarHideItems = { save: [] };
-          baseOpts.isHideMarks = true;
-        }
         var merged = Object.assign(baseOpts, opts || {});
         sdk = new window.XCadSDK(merged);
         sdk.on('annotationChange', async function (ev) {
@@ -245,28 +274,30 @@
             await refreshDrawings();
             drawing = findDrawingById(activeFileId);
           }
-          if (!drawing || !Array.isArray(drawing.layouts) || drawing.layouts.length === 0) return;
+          if (!drawing) return;
           var targetGlobal = String((ev && ev.globalName) || '').toLowerCase();
           var targetNick = String((ev && ev.nickName) || '');
-          var cand = null;
-          for (var i = 0; i < drawing.layouts.length; i += 1) {
-            var lay = drawing.layouts[i];
-            if (targetGlobal && String(lay.globalName || '').toLowerCase() === targetGlobal) {
-              cand = lay;
-              break;
+          var cand = findLayoutInDrawing(drawing, targetGlobal, targetNick);
+          if (cand && cand.fileUrl) {
+            if (cand.fileUrl !== activeLayoutUrl) {
+              try {
+                await renderFileUrl(cand.fileUrl, {
+                  fileId: drawing.fileId,
+                  _progressLabel: '正在切换布局 ' + (cand.nickName || targetNick || ''),
+                });
+              } catch (_err) {
+                setStatus('render-failed');
+              }
             }
-            if (targetNick && String(lay.nickName || '') === targetNick) {
-              cand = lay;
-            }
+            return;
           }
-          if (cand && cand.fileUrl && cand.fileUrl !== activeLayoutUrl) {
-            try {
-              await renderFileUrl(cand.fileUrl, {
-                fileId: drawing.fileId,
-                _progressLabel: '正在切换布局 ' + (cand.nickName || ''),
-              });
-            } catch (_err) {
-              setStatus('render-failed');
+          var sourceFile = await resolveSourceFileForDrawing(drawing);
+          if (sourceFile) {
+            await convertAndRenderLayoutOnDemand(drawing.fileId, sourceFile, ev);
+          } else {
+            setStatus('layout-source-missing:' + (targetNick || targetGlobal));
+            if (sdk && !sdk.isDisposed()) {
+              sdk.Tips.showToast('未找到原始图纸源文件，无法按需转换该布局');
             }
           }
         });
@@ -329,7 +360,7 @@
         var myProgressOwner =
           managedByUpload && typeof opts._progressOwner === 'number'
             ? opts._progressOwner
-            : !managedByUpload && !uploadInProgress
+            : !managedByUpload && !uploadInProgress && !layoutSwitchInProgress
               ? (activeProgressOwner = ++progressOwnerSeq)
               : 0;
         delete opts._progressLabel;
@@ -377,6 +408,150 @@
         }
       }
 
+      async function convertAndRenderLayoutOnDemand(targetFileId, sourceFile, ev) {
+        if (!targetFileId || !sourceFile || uploadInProgress || layoutSwitchInProgress) return;
+        if (!sdk || sdk.isDisposed()) initSdk();
+        var targetGlobal = String((ev && ev.globalName) || '').toLowerCase();
+        var targetNick = String((ev && ev.nickName) || '');
+        var requestedLayout = String((ev && (ev.globalName || ev.nickName)) || '').trim();
+        if (!requestedLayout) return;
+        var displayName = targetNick || (ev && ev.globalName) || requestedLayout;
+        var progressLabel = '正在切换布局 ' + displayName;
+
+        layoutSwitchInProgress = true;
+        var switchOwner = (activeProgressOwner = ++progressOwnerSeq);
+        function ownsSwitchOverlay() {
+          return (
+            switchOwner === activeProgressOwner &&
+            sdk &&
+            !sdk.isDisposed()
+          );
+        }
+
+        var pct = 2;
+        setStatus('switching-layout:' + displayName);
+        if (ownsSwitchOverlay()) {
+          sdk.Tips.showProgress(progressLabel, pct);
+        }
+
+        try {
+          var form = new FormData();
+          form.append('file', sourceFile, sourceFile.name);
+          form.append('scope', 'single');
+          form.append('layout', requestedLayout);
+          form.append('includeSearch', 'false');
+          form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
+          form.append('extData', JSON.stringify({ appendToFileId: targetFileId }));
+
+          var submitted;
+          try {
+            submitted = await postConversionWithProgress(form, function (ratio) {
+              var nextPct = Math.min(45, Math.max(2, Math.round(2 + ratio * 43)));
+              if (nextPct > pct) {
+                pct = nextPct;
+                if (ownsSwitchOverlay()) {
+                  sdk.Tips.showProgress(progressLabel, pct);
+                }
+              }
+            });
+          } catch (upErr) {
+            var httpStatus = upErr && upErr.httpStatus;
+            setStatus(
+              httpStatus
+                ? 'layout-switch-failed:' + httpStatus
+                : 'layout-switch-error:' + displayName,
+            );
+            if (ownsSwitchOverlay()) {
+              sdk.Tips.closeProgress();
+              sdk.Tips.showToast(
+                httpStatus
+                  ? '布局切换失败 (HTTP ' + httpStatus + '): ' + displayName
+                  : '布局切换中断，请检查网络或服务连接: ' + displayName,
+              );
+            }
+            return;
+          }
+
+          var jobId = submitted && submitted.jobId;
+          if (!jobId) {
+            setStatus('layout-switch-no-job-id');
+            if (ownsSwitchOverlay()) {
+              sdk.Tips.closeProgress();
+              sdk.Tips.showToast('布局切换响应异常: ' + displayName);
+            }
+            return;
+          }
+
+          pct = Math.max(pct, 48);
+          if (ownsSwitchOverlay()) {
+            sdk.Tips.showProgress(progressLabel, pct);
+          }
+
+          var deadline = Date.now() + 120000;
+          while (Date.now() < deadline) {
+            await refreshDrawings();
+            if (activeFileId !== targetFileId) {
+              return;
+            }
+            var updatedDrawing = findDrawingById(targetFileId);
+            var readyLay = findLayoutInDrawing(updatedDrawing, targetGlobal, targetNick);
+            if (readyLay && readyLay.fileUrl) {
+              if (ownsSwitchOverlay()) {
+                sdk.Tips.showProgress(progressLabel, 88);
+              }
+              await renderFileUrl(readyLay.fileUrl, {
+                fileId: targetFileId,
+                _progressLabel: progressLabel,
+                _managedByUpload: true,
+                _progressOwner: switchOwner,
+              });
+              return;
+            }
+            var failedEv = null;
+            for (var j = 0; j < webhookEventsList.length; j += 1) {
+              if (
+                webhookEventsList[j] &&
+                webhookEventsList[j].jobId === jobId &&
+                webhookEventsList[j].status === 'failed'
+              ) {
+                failedEv = webhookEventsList[j];
+                break;
+              }
+            }
+            if (failedEv) {
+              setStatus('layout-switch-failed:' + displayName);
+              if (ownsSwitchOverlay()) {
+                sdk.Tips.closeProgress();
+                sdk.Tips.showToast('布局解析转换失败: ' + displayName);
+              }
+              return;
+            }
+            pct = Math.min(84, Math.round(pct + Math.max(1, (85 - pct) * 0.18)));
+            if (ownsSwitchOverlay()) {
+              sdk.Tips.showProgress(progressLabel, pct);
+            }
+            await new Promise(function (r) { setTimeout(r, 250); });
+          }
+
+          setStatus('layout-switch-timeout:' + displayName);
+          if (ownsSwitchOverlay()) {
+            sdk.Tips.closeProgress();
+            sdk.Tips.showToast('布局切换超时: ' + displayName);
+          }
+        } catch (_err) {
+          setStatus('render-failed:' + displayName);
+          if (ownsSwitchOverlay()) {
+            sdk.Tips.closeProgress();
+            sdk.Tips.showToast('布局视图加载失败: ' + displayName);
+          }
+        } finally {
+          layoutSwitchInProgress = false;
+          if (ownsSwitchOverlay()) {
+            sdk.Tips.closeProgress();
+          }
+        }
+      }
+
       async function uploadCadFile(file) {
         if (!file || uploadInProgress) return;
         if (!sdk || sdk.isDisposed()) initSdk();
@@ -389,8 +564,8 @@
         try {
           var form = new FormData();
           form.append('file', file, file.name);
-          form.append('scope', 'all');
-          form.append('includeSearch', 'true');
+          form.append('scope', 'single');
+          form.append('includeSearch', 'false');
           form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
           var submitted;
           try {
@@ -431,6 +606,18 @@
             return;
           }
 
+          uploadedSourceFiles[jobId] = file;
+          var persistSourcePromise = fetch(
+            '/biz-api/sources?fileId=' +
+              encodeURIComponent(jobId) +
+              '&fileName=' +
+              encodeURIComponent(file.name),
+            { method: 'POST', body: file },
+          ).catch(function () {
+            return null;
+          });
+          uploadedSourcePromises[jobId] = persistSourcePromise;
+
           setStatus('converting:' + file.name);
           var convPct = 48;
           if (sdk && !sdk.isDisposed()) {
@@ -450,6 +637,8 @@
               return;
             }
             if (ready && ready.layouts && ready.layouts.length > 0) {
+              await persistSourcePromise;
+              uploadedSourceFiles[ready.fileId] = file;
               selDrawing.value = ready.fileId;
               var defLay = pickDefaultLayout(ready);
               if (defLay) {
@@ -520,14 +709,6 @@
         }
       });
 
-      chkFailSave.addEventListener('change', function () {
-        fetch('/biz-api/config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ failNextSave: chkFailSave.checked }),
-        });
-      });
-
       function rebuildActiveSdk() {
         initSdk();
         if (activeLayoutUrl && activeFileId) {
@@ -535,8 +716,6 @@
         }
       }
 
-      chkStitchRail.addEventListener('change', rebuildActiveSdk);
-      chkAllowModify.addEventListener('change', rebuildActiveSdk);
       btnRebuild.addEventListener('click', rebuildActiveSdk);
 
       window.__MOCK_HOST__ = {
@@ -551,9 +730,6 @@
         setActiveFileId: function (id) { activeFileId = id; },
       };
 
-      if (AUTO_RENDER_LATEST) {
-        chkAllowModify.checked = true;
-      }
       initSdk();
       void refreshDrawings().then(function (list) {
         if (AUTO_RENDER_LATEST && list.length > 0) {

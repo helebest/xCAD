@@ -373,7 +373,17 @@ class MiniEl {
   readonly tagName: string;
   className = '';
   title = '';
-  textContent = '';
+  private _text = '';
+  get textContent(): string {
+    if (this._text) return this._text;
+    if (this.children.length > 0 && this.children.every((c) => c.tagName === 'SPAN')) {
+      return this.children.map((c) => c.textContent).join('');
+    }
+    return '';
+  }
+  set textContent(v: string) {
+    this._text = String(v);
+  }
   type = '';
   value = '';
   checked = false;
@@ -1229,11 +1239,15 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const progressEl = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'progress')[0]!;
     const cardEl = progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-card'))[0]!;
     const textEl = cardEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-text'))[0]!;
+    const msgEl = textEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-msg'))[0]!;
+    const pctEl = textEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-pct'))[0]!;
     const trackEl = cardEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-track'))[0]!;
     const fillEl = trackEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-fill'))[0]!;
 
     expect(cardEl).toBeTruthy();
     expect(textEl).toBeTruthy();
+    expect(msgEl).toBeTruthy();
+    expect(pctEl).toBeTruthy();
     expect(trackEl).toBeTruthy();
     expect(fillEl).toBeTruthy();
     expect(trackEl.getAttribute('role')).toBe('progressbar');
@@ -1243,12 +1257,24 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     // Indeterminate progress (no percent): soft 38% indicator and no aria-valuenow
     sdk.Tips.showProgress('正在准备图纸');
     expect(progressEl.classList.contains('is-open')).toBe(true);
+    expect(msgEl.textContent).toBe('正在准备图纸');
+    expect(pctEl.textContent).toBe('');
     expect(textEl.textContent).toBe('正在准备图纸');
     expect(trackEl.getAttribute('aria-valuenow')).toBeNull();
     expect(fillEl.style.width).toBe('38%');
 
-    // Determinate fractional percent rounds cleanly and keeps exact text contract
+    // Determinate fractional percent rounds cleanly and splits message + non-truncating percentage span
+    const longMsg = '正在解析超长示例工程测试图纸文件名_标准办公楼一层平面布置图_r2.dwg';
+    sdk.Tips.showProgress(longMsg, 84);
+    expect(msgEl.textContent).toBe(longMsg);
+    expect(pctEl.textContent).toBe(' (84%)');
+    expect(textEl.textContent).toBe(`${longMsg} (84%)`);
+    expect(trackEl.getAttribute('aria-valuenow')).toBe('84');
+    expect(fillEl.style.width).toBe('84%');
+
     sdk.Tips.showProgress('正在上传 demo.dwg', 42.6);
+    expect(msgEl.textContent).toBe('正在上传 demo.dwg');
+    expect(pctEl.textContent).toBe(' (43%)');
     expect(textEl.textContent).toBe('正在上传 demo.dwg (43%)');
     expect(trackEl.getAttribute('aria-valuenow')).toBe('43');
     expect(fillEl.style.width).toBe('43%');
@@ -1266,6 +1292,8 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
 
     // Non-finite percent falls back to indeterminate 38% indicator
     sdk.Tips.showProgress('解析中', Number.NaN);
+    expect(msgEl.textContent).toBe('解析中');
+    expect(pctEl.textContent).toBe('');
     expect(textEl.textContent).toBe('解析中');
     expect(trackEl.getAttribute('aria-valuenow')).toBeNull();
     expect(fillEl.style.width).toBe('38%');
@@ -1273,13 +1301,17 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     sdk.Tips.closeProgress();
     expect(progressEl.classList.contains('is-open')).toBe(false);
 
-    // Scoped CSS tokens & Stitch frosted-glass progress rules
+    // Scoped CSS tokens & Stitch frosted-glass progress rules (400px card + flex msg/pct non-truncation)
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress {');
     expect(XCAD_SDK_SCOPED_CSS).toContain('backdrop-filter:blur(2px)');
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-card {');
-    expect(XCAD_SDK_SCOPED_CSS).toContain('width:min(304px,calc(100% - 32px))');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('width:min(400px,calc(100% - 32px))');
     expect(XCAD_SDK_SCOPED_CSS).toContain('backdrop-filter:blur(12px)');
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-text {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('display:flex; align-items:baseline; justify-content:space-between; gap:8px');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-msg {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-pct {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('flex-shrink:0; white-space:nowrap; color:var(--fg)');
     expect(XCAD_SDK_SCOPED_CSS).toContain('font-variant-numeric:tabular-nums');
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-track {');
     expect(XCAD_SDK_SCOPED_CSS).toContain('background:var(--sc)');

@@ -76,10 +76,10 @@ function concatUint8Arrays(a: Uint8Array, b: Uint8Array): Uint8Array<ArrayBuffer
 }
 
 interface StreamWaiter {
-  requiredBytes: number;
-  resolve: () => void;
-  reject: (err: Error) => void;
-  cleanup: () => void;
+  _requiredBytes: number;
+  _resolve: () => void;
+  _reject: (err: Error) => void;
+  _cleanup: () => void;
 }
 
 /**
@@ -87,146 +87,146 @@ interface StreamWaiter {
  * immediately as soon as prefix bytes arrive, while tiles and `SearchIndex` hydrate on demand.
  */
 export class IncrementalArchiveStreamBuffer {
-  private buf: Uint8Array = new Uint8Array(65536);
-  private receivedLen = 0;
-  private done = false;
-  private cancelled = false;
-  private streamError: Error | null = null;
-  private readonly waiters = new Set<StreamWaiter>();
-  private readonly doneWaiters = new Set<StreamWaiter>();
-  private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  private _buf: Uint8Array = new Uint8Array(65536);
+  private _receivedLen = 0;
+  private _done = false;
+  private _cancelled = false;
+  private _streamError: Error | null = null;
+  private readonly _waiters = new Set<StreamWaiter>();
+  private readonly _doneWaiters = new Set<StreamWaiter>();
+  private readonly _reader: ReadableStreamDefaultReader<Uint8Array>;
 
   constructor(stream: ReadableStream<Uint8Array>) {
-    this.reader = stream.getReader();
-    void this.pump();
+    this._reader = stream.getReader();
+    void this._pump();
   }
 
-  private async pump(): Promise<void> {
+  private async _pump(): Promise<void> {
     try {
-      while (!this.cancelled) {
-        const { done, value } = await this.reader.read();
+      while (!this._cancelled) {
+        const { done, value } = await this._reader.read();
         if (done) {
-          this.markDone();
+          this._markDone();
           return;
         }
         if (value && value.byteLength > 0) {
-          this.append(value);
+          this._append(value);
         }
       }
     } catch (err) {
-      if (!this.cancelled) {
-        this.markError(err instanceof Error ? err : new Error(String(err)));
+      if (!this._cancelled) {
+        this._markError(err instanceof Error ? err : new Error(String(err)));
       }
     }
   }
 
-  private ensureCapacity(required: number): void {
-    if (required <= this.buf.byteLength) return;
-    let nextCap = Math.max(65536, this.buf.byteLength);
+  private _ensureCapacity(required: number): void {
+    if (required <= this._buf.byteLength) return;
+    let nextCap = Math.max(65536, this._buf.byteLength);
     while (nextCap < required) {
       nextCap *= 2;
     }
     const next = new Uint8Array(nextCap);
-    next.set(this.buf.subarray(0, this.receivedLen), 0);
-    this.buf = next;
+    next.set(this._buf.subarray(0, this._receivedLen), 0);
+    this._buf = next;
   }
 
-  private append(chunk: Uint8Array): void {
-    const nextLen = this.receivedLen + chunk.byteLength;
-    this.ensureCapacity(nextLen);
-    this.buf.set(chunk, this.receivedLen);
-    this.receivedLen = nextLen;
+  private _append(chunk: Uint8Array): void {
+    const nextLen = this._receivedLen + chunk.byteLength;
+    this._ensureCapacity(nextLen);
+    this._buf.set(chunk, this._receivedLen);
+    this._receivedLen = nextLen;
 
-    for (const waiter of Array.from(this.waiters)) {
-      if (this.receivedLen >= waiter.requiredBytes) {
-        this.waiters.delete(waiter);
-        waiter.cleanup();
-        waiter.resolve();
+    for (const waiter of Array.from(this._waiters)) {
+      if (this._receivedLen >= waiter._requiredBytes) {
+        this._waiters.delete(waiter);
+        waiter._cleanup();
+        waiter._resolve();
       }
     }
   }
 
-  private markDone(): void {
-    this.done = true;
-    for (const waiter of Array.from(this.waiters)) {
-      this.waiters.delete(waiter);
-      waiter.cleanup();
-      if (this.receivedLen >= waiter.requiredBytes) {
-        waiter.resolve();
+  private _markDone(): void {
+    this._done = true;
+    for (const waiter of Array.from(this._waiters)) {
+      this._waiters.delete(waiter);
+      waiter._cleanup();
+      if (this._receivedLen >= waiter._requiredBytes) {
+        waiter._resolve();
       } else {
-        waiter.reject(
+        waiter._reject(
           new Error(
-            `Truncated XCF stream: expected at least ${waiter.requiredBytes} bytes, received ${this.receivedLen}`,
+            `Truncated XCF stream: expected at least ${waiter._requiredBytes} bytes, received ${this._receivedLen}`,
           ),
         );
       }
     }
-    for (const waiter of Array.from(this.doneWaiters)) {
-      this.doneWaiters.delete(waiter);
-      waiter.cleanup();
-      waiter.resolve();
+    for (const waiter of Array.from(this._doneWaiters)) {
+      this._doneWaiters.delete(waiter);
+      waiter._cleanup();
+      waiter._resolve();
     }
   }
 
-  private markError(err: Error): void {
-    this.streamError = err;
-    for (const waiter of Array.from(this.waiters)) {
-      this.waiters.delete(waiter);
-      waiter.cleanup();
-      waiter.reject(err);
+  private _markError(err: Error): void {
+    this._streamError = err;
+    for (const waiter of Array.from(this._waiters)) {
+      this._waiters.delete(waiter);
+      waiter._cleanup();
+      waiter._reject(err);
     }
-    for (const waiter of Array.from(this.doneWaiters)) {
-      this.doneWaiters.delete(waiter);
-      waiter.cleanup();
-      waiter.reject(err);
+    for (const waiter of Array.from(this._doneWaiters)) {
+      this._doneWaiters.delete(waiter);
+      waiter._cleanup();
+      waiter._reject(err);
     }
   }
 
   waitForBytes(requiredBytes: number, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted || this.cancelled) {
+    if (signal?.aborted || this._cancelled) {
       return Promise.reject(createAbortError());
     }
-    if (this.receivedLen >= requiredBytes) {
+    if (this._receivedLen >= requiredBytes) {
       return Promise.resolve();
     }
-    if (this.streamError) {
-      return Promise.reject(this.streamError);
+    if (this._streamError) {
+      return Promise.reject(this._streamError);
     }
-    if (this.done) {
+    if (this._done) {
       return Promise.reject(
         new Error(
-          `Truncated XCF stream: expected at least ${requiredBytes} bytes, received ${this.receivedLen}`,
+          `Truncated XCF stream: expected at least ${requiredBytes} bytes, received ${this._receivedLen}`,
         ),
       );
     }
     return new Promise<void>((resolve, reject) => {
       const onAbort = () => {
-        this.waiters.delete(waiter);
+        this._waiters.delete(waiter);
         reject(createAbortError());
       };
       const waiter: StreamWaiter = {
-        requiredBytes,
-        resolve,
-        reject,
-        cleanup: () => {
+        _requiredBytes: requiredBytes,
+        _resolve: resolve,
+        _reject: reject,
+        _cleanup: () => {
           signal?.removeEventListener('abort', onAbort);
         },
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.waiters.add(waiter);
+      this._waiters.add(waiter);
     });
   }
 
   peekPrefix(length: number): Uint8Array {
-    return this.buf.subarray(0, Math.min(length, this.receivedLen));
+    return this._buf.subarray(0, Math.min(length, this._receivedLen));
   }
 
   sliceSync(offset: number, length: number): ArrayBuffer {
     const end = offset + length;
-    if (end > this.receivedLen) {
-      throw new Error(`Stream slice out of bounds (${end} > ${this.receivedLen})`);
+    if (end > this._receivedLen) {
+      throw new Error(`Stream slice out of bounds (${end} > ${this._receivedLen})`);
     }
-    return this.buf.slice(offset, end).buffer;
+    return this._buf.slice(offset, end).buffer;
   }
 
   async readRange(offset: number, length: number, signal?: AbortSignal): Promise<ArrayBuffer> {
@@ -235,48 +235,48 @@ export class IncrementalArchiveStreamBuffer {
   }
 
   async waitForAll(signal?: AbortSignal): Promise<ArrayBuffer> {
-    if (signal?.aborted || this.cancelled) {
+    if (signal?.aborted || this._cancelled) {
       throw createAbortError();
     }
-    if (this.streamError) {
-      throw this.streamError;
+    if (this._streamError) {
+      throw this._streamError;
     }
-    if (!this.done) {
+    if (!this._done) {
       await new Promise<void>((resolve, reject) => {
         const onAbort = () => {
-          this.doneWaiters.delete(waiter);
+          this._doneWaiters.delete(waiter);
           reject(createAbortError());
         };
         const waiter: StreamWaiter = {
-          requiredBytes: 0,
-          resolve,
-          reject,
-          cleanup: () => {
+          _requiredBytes: 0,
+          _resolve: resolve,
+          _reject: reject,
+          _cleanup: () => {
             signal?.removeEventListener('abort', onAbort);
           },
         };
         signal?.addEventListener('abort', onAbort, { once: true });
-        this.doneWaiters.add(waiter);
+        this._doneWaiters.add(waiter);
       });
     }
-    return this.buf.slice(0, this.receivedLen).buffer;
+    return this._buf.slice(0, this._receivedLen).buffer;
   }
 
   cancel(): void {
-    if (this.cancelled) return;
-    this.cancelled = true;
+    if (this._cancelled) return;
+    this._cancelled = true;
     const abortErr = createAbortError();
-    for (const waiter of Array.from(this.waiters)) {
-      this.waiters.delete(waiter);
-      waiter.cleanup();
-      waiter.reject(abortErr);
+    for (const waiter of Array.from(this._waiters)) {
+      this._waiters.delete(waiter);
+      waiter._cleanup();
+      waiter._reject(abortErr);
     }
-    for (const waiter of Array.from(this.doneWaiters)) {
-      this.doneWaiters.delete(waiter);
-      waiter.cleanup();
-      waiter.reject(abortErr);
+    for (const waiter of Array.from(this._doneWaiters)) {
+      this._doneWaiters.delete(waiter);
+      waiter._cleanup();
+      waiter._reject(abortErr);
     }
-    void this.reader.cancel().catch(() => {
+    void this._reader.cancel().catch(() => {
       // Ignore cancellation errors on already-closed streams.
     });
   }

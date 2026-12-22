@@ -320,57 +320,57 @@ function extractDocScopeFromSessionKey(sessionKey: string): string {
  * `$INSUNITS` source unit overrides.
  */
 export class MeasurementSessionStore {
-  private readonly sessions = new Map<string, MeasurementRecord[]>();
-  private readonly calibrations = new Map<string, SpaceCalibrationState>();
-  private readonly docSourceUnitOverrides = new Map<string, number>();
-  private displayUnit: MeasureDisplayUnit = 'mm';
-  private precision = 2;
-  private sourceUnitOverride: number | null = null;
-  private nextId = 1;
+  private readonly _sessions = new Map<string, MeasurementRecord[]>();
+  private readonly _calibrations = new Map<string, SpaceCalibrationState>();
+  private readonly _docSourceUnitOverrides = new Map<string, number>();
+  private _displayUnit: MeasureDisplayUnit = 'mm';
+  private _precision = 2;
+  private _sourceUnitOverride: number | null = null;
+  private _nextId = 1;
 
-  private makeCalKey(sessionKey: string, spaceKey: MeasureSpaceKey): string {
+  private _makeCalKey(sessionKey: string, spaceKey: MeasureSpaceKey): string {
     return `${sessionKey}::${spaceKey}`;
   }
 
   getFormatSettings(docOrSessionKey?: string): MeasureFormatSettings {
     return {
-      displayUnit: this.displayUnit,
-      precision: this.precision,
+      displayUnit: this._displayUnit,
+      precision: this._precision,
       sourceUnitOverride: this.getSourceUnitOverride(docOrSessionKey),
     };
   }
 
   setDisplayUnit(unit: MeasureDisplayUnit): void {
-    this.displayUnit = unit;
+    this._displayUnit = unit;
   }
 
   setPrecision(precision: number): void {
-    this.precision = clampPrecision(precision);
+    this._precision = clampPrecision(precision);
   }
 
   getSourceUnitOverrideForDoc(docId: string): number | null {
-    return this.docSourceUnitOverrides.get(docId) ?? null;
+    return this._docSourceUnitOverrides.get(docId) ?? null;
   }
 
   setSourceUnitOverrideForDoc(docId: string, code: number | null): void {
     if (code === null) {
-      this.docSourceUnitOverrides.delete(docId);
+      this._docSourceUnitOverrides.delete(docId);
       return;
     }
     if (Number.isInteger(code) && code >= 0 && code <= 24) {
-      this.docSourceUnitOverrides.set(docId, code);
+      this._docSourceUnitOverrides.set(docId, code);
     }
   }
 
   getSourceUnitOverride(docOrSessionKey?: string): number | null {
     if (docOrSessionKey !== undefined) {
-      if (this.docSourceUnitOverrides.has(docOrSessionKey)) {
-        return this.docSourceUnitOverrides.get(docOrSessionKey) ?? null;
+      if (this._docSourceUnitOverrides.has(docOrSessionKey)) {
+        return this._docSourceUnitOverrides.get(docOrSessionKey) ?? null;
       }
       const docKey = extractDocScopeFromSessionKey(docOrSessionKey);
-      return this.docSourceUnitOverrides.get(docKey) ?? null;
+      return this._docSourceUnitOverrides.get(docKey) ?? null;
     }
-    return this.sourceUnitOverride;
+    return this._sourceUnitOverride;
   }
 
   setSourceUnitOverride(code: number | null, docOrSessionKey?: string): void {
@@ -380,16 +380,16 @@ export class MeasurementSessionStore {
       return;
     }
     if (code === null) {
-      this.sourceUnitOverride = null;
+      this._sourceUnitOverride = null;
       return;
     }
     if (Number.isInteger(code) && code >= 0 && code <= 24) {
-      this.sourceUnitOverride = code;
+      this._sourceUnitOverride = code;
     }
   }
 
   getCalibration(sessionKey: string, spaceKey: MeasureSpaceKey): SpaceCalibrationState {
-    const existing = this.calibrations.get(this.makeCalKey(sessionKey, spaceKey));
+    const existing = this._calibrations.get(this._makeCalKey(sessionKey, spaceKey));
     return existing ? { ...existing } : { factor: 1.0, presetLabel: '1:1' };
   }
 
@@ -403,7 +403,7 @@ export class MeasurementSessionStore {
       throw new Error('Calibration factor must be a positive finite number');
     }
     const state: SpaceCalibrationState = { factor, presetLabel };
-    this.calibrations.set(this.makeCalKey(sessionKey, spaceKey), state);
+    this._calibrations.set(this._makeCalKey(sessionKey, spaceKey), state);
     return { ...state };
   }
 
@@ -451,12 +451,12 @@ export class MeasurementSessionStore {
       referenceKnownReal: knownRealLength,
       referenceUnit: knownUnit,
     };
-    this.calibrations.set(this.makeCalKey(sessionKey, spaceKey), state);
+    this._calibrations.set(this._makeCalKey(sessionKey, spaceKey), state);
     return { ...state };
   }
 
   resetCalibration(sessionKey: string, spaceKey: MeasureSpaceKey): void {
-    this.calibrations.delete(this.makeCalKey(sessionKey, spaceKey));
+    this._calibrations.delete(this._makeCalKey(sessionKey, spaceKey));
   }
 
   setCalloutOffset(
@@ -472,7 +472,7 @@ export class MeasurementSessionStore {
   }
 
   addItem(sessionKey: string, input: MeasurementRecordInput): MeasurementRecord {
-    const id = input.id ?? `m-${this.nextId++}`;
+    const id = input.id ?? `m-${this._nextId++}`;
     const calloutOffsetPx: [number, number] = input.calloutOffsetPx
       ? [input.calloutOffsetPx[0], input.calloutOffsetPx[1]]
       : [0, 0];
@@ -485,27 +485,27 @@ export class MeasurementSessionStore {
       calloutOffsetPx,
       createdAtMs,
     } as MeasurementRecord;
-    let list = this.sessions.get(sessionKey);
+    let list = this._sessions.get(sessionKey);
     if (!list) {
       list = [];
-      this.sessions.set(sessionKey, list);
+      this._sessions.set(sessionKey, list);
     }
     list.push(record);
     return record;
   }
 
   getItems(sessionKey: string): readonly MeasurementRecord[] {
-    return this.sessions.get(sessionKey) ?? [];
+    return this._sessions.get(sessionKey) ?? [];
   }
 
   getItem(sessionKey: string, id: string): MeasurementRecord | null {
-    const list = this.sessions.get(sessionKey);
+    const list = this._sessions.get(sessionKey);
     if (!list) return null;
     return list.find((item) => item.id === id) ?? null;
   }
 
   removeItem(sessionKey: string, id: string): boolean {
-    const list = this.sessions.get(sessionKey);
+    const list = this._sessions.get(sessionKey);
     if (!list) return false;
     const idx = list.findIndex((item) => item.id === id);
     if (idx < 0) return false;
@@ -514,44 +514,44 @@ export class MeasurementSessionStore {
   }
 
   clearSession(sessionKey: string): void {
-    this.sessions.delete(sessionKey);
+    this._sessions.delete(sessionKey);
   }
 
   /** Releases all committed measurement records and space calibrations for one layout session. */
   disposeSession(sessionKey: string): void {
-    this.sessions.delete(sessionKey);
+    this._sessions.delete(sessionKey);
     const calPrefix = `${sessionKey}::`;
-    for (const key of Array.from(this.calibrations.keys())) {
+    for (const key of Array.from(this._calibrations.keys())) {
       if (key.startsWith(calPrefix)) {
-        this.calibrations.delete(key);
+        this._calibrations.delete(key);
       }
     }
   }
 
   /** Releases all layout sessions, calibrations, and per-drawing `$INSUNITS` override for a closed document. */
   disposeDocument(docId: string): void {
-    this.docSourceUnitOverrides.delete(docId);
-    for (const sKey of Array.from(this.sessions.keys())) {
+    this._docSourceUnitOverrides.delete(docId);
+    for (const sKey of Array.from(this._sessions.keys())) {
       if (sKey === docId || extractDocScopeFromSessionKey(sKey) === docId) {
-        this.sessions.delete(sKey);
+        this._sessions.delete(sKey);
       }
     }
-    for (const cKey of Array.from(this.calibrations.keys())) {
+    for (const cKey of Array.from(this._calibrations.keys())) {
       const sep = cKey.lastIndexOf('::');
       const sKey = sep >= 0 ? cKey.slice(0, sep) : cKey;
       if (sKey === docId || extractDocScopeFromSessionKey(sKey) === docId) {
-        this.calibrations.delete(cKey);
+        this._calibrations.delete(cKey);
       }
     }
   }
 
   evaluateItem(item: MeasurementRecord, meta: MeasureSceneUnitMeta): EvaluatedMeasurement {
-    const unit = this.displayUnit;
+    const unit = this._displayUnit;
     const areaUnit: `${MeasureDisplayUnit}²` = `${unit}²`;
-    const precision = this.precision;
+    const precision = this._precision;
     const cal = this.getCalibration(item.sessionKey, item.spaceKey);
     const kCal = cal.factor;
-    const docOverride = this.getSourceUnitOverride(item.sessionKey) ?? this.sourceUnitOverride;
+    const docOverride = this.getSourceUnitOverride(item.sessionKey) ?? this._sourceUnitOverride;
     const sourceMmPerUnit = resolveSpaceSourceMm(item.space, meta, docOverride);
     const targetMm = DISPLAY_UNIT_MM[unit];
     const linScale = (kCal * sourceMmPerUnit) / targetMm;

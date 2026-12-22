@@ -1502,6 +1502,11 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         return hasHost && Boolean(sel && sel.options.length >= 1);
       });
 
+      // Mock Host top bar must NOT expose the 3 removed debug checkboxes
+      await expect(page.locator('#host-header #chk-stitch-rail')).toHaveCount(0);
+      await expect(page.locator('#host-header #chk-allow-modify')).toHaveCount(0);
+      await expect(page.locator('#host-header #chk-fail-save')).toHaveCount(0);
+
       // Record every progress DOM transition (open state, label, ARIA value, fill width, upload button lock)
       await page.evaluate(() => {
         const progressEl = document.querySelector('[data-xcad-tips="progress"]') as HTMLElement;
@@ -1537,6 +1542,16 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
 
       // Bridge ephemeral mockOrigin CORS preflight/response to real xcad-server conversion & webhook pipeline
       let forceConversionErrorStatus = 0;
+      const conversionSubmissions: Array<{
+        scope: string | null;
+        includeSearch: string | null;
+        layout: string | null;
+        extData: string | null;
+      }> = [];
+      const extractMultipartField = (raw: string, fieldName: string): string | null => {
+        const re = new RegExp(`name="${fieldName}"\\r?\\n\\r?\\n([^\\r\\n]*)`);
+        return re.exec(raw)?.[1] ?? null;
+      };
       await page.route(`${API_ORIGIN}/openapi/v1/conversions`, async (route) => {
         const req = route.request();
         const corsHeaders = {
@@ -1558,6 +1573,13 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
           return;
         }
         const postBuf = req.postDataBuffer();
+        const rawForm = postBuf ? postBuf.toString('utf8') : '';
+        conversionSubmissions.push({
+          scope: extractMultipartField(rawForm, 'scope'),
+          includeSearch: extractMultipartField(rawForm, 'includeSearch'),
+          layout: extractMultipartField(rawForm, 'layout'),
+          extData: extractMultipartField(rawForm, 'extData'),
+        });
         const ct = req.headers()['content-type'];
         const upstream = await fetch(`${API_ORIGIN}/openapi/v1/conversions`, {
           method: 'POST',
@@ -1606,11 +1628,15 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         releasePollGate();
       }
 
-      // Wait for full pipeline completion (upload -> conversion -> render)
+      // Wait for full pipeline completion (upload -> conversion -> render) or fail fast on error status
       await page.waitForFunction(() => {
         const status = document.getElementById('host-status')?.textContent ?? '';
-        return status.startsWith('rendered:');
+        return (
+          status.startsWith('rendered:') ||
+          /failed|error|timeout|missing|no-job-id/.test(status)
+        );
       });
+      await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
 
       // Progress overlay must auto-close and upload button must re-enable after render completes
       await expect(page.locator('[data-xcad-tips="progress"].is-open')).toHaveCount(0);
@@ -1636,6 +1662,21 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       });
 
       expect(uploadSummary.globalName).toBe('*Model_Space');
+      expect(conversionSubmissions.length).toBe(1);
+      expect(conversionSubmissions[0]).toEqual({
+        scope: 'single',
+        includeSearch: 'false',
+        layout: null,
+        extData: null,
+      });
+
+      const initialBizDrawings = (await (await fetch(`${mockOrigin}/biz-api/drawings`)).json()) as {
+        drawings: Array<{ fileId: string; layouts: Array<{ globalName: string; fileUrl: string }> }>;
+      };
+      expect(initialBizDrawings.drawings.length).toBe(1);
+      expect(initialBizDrawings.drawings[0]!.layouts.length).toBe(1);
+      const uploadedFileId = initialBizDrawings.drawings[0]!.fileId;
+
       const openEntries = uploadSummary.trace.filter((e) => e.isOpen);
       expect(openEntries.length).toBeGreaterThanOrEqual(3);
       expect(openEntries.some((e) => e.text.includes('正在上传 progress-upload-e2e.dxf'))).toBe(true);
@@ -1661,8 +1702,86 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         expect(allPercents[i]!.pct).toBeGreaterThanOrEqual(allPercents[i - 1]!.pct);
       }
 
-      // Error fallback: HTTP 500 on /openapi/v1/conversions must dismiss overlay, re-enable button & show toast
+      // Reload page to wipe in-memory uploadedSourceFiles, re-select drawing, and verify on-demand secondary Paper layout conversion recovers retained source
       await page.unroute('**/biz-api/drawings');
+      await page.reload();
+      await page.waitForFunction(
+        (expectedId: string) => {
+          const hasHost = Boolean((window as unknown as { __MOCK_HOST__?: unknown }).__MOCK_HOST__);
+          const sel = document.getElementById('sel-drawing') as HTMLSelectElement | null;
+          return (
+            hasHost &&
+            Boolean(sel && Array.from(sel.options).some((opt) => opt.value === expectedId))
+          );
+        },
+        uploadedFileId,
+      );
+      await page.selectOption('#sel-drawing', uploadedFileId);
+      await page.waitForFunction(() => {
+        const status = document.getElementById('host-status')?.textContent ?? '';
+        return (
+          status.startsWith('rendered:') ||
+          /failed|error|timeout|missing|no-job-id/.test(status)
+        );
+      });
+      await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
+
+      const layoutSwitchResult = await page.evaluate(async () => {
+        const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
+        const stage = host.getSdk().getStageElement() as HTMLElement;
+        (stage.querySelector('[data-xcad-capsule="layout"]') as HTMLButtonElement).click();
+        const paperBtn = stage.querySelector(
+          '[data-xcad-layout-global]:not([data-xcad-layout-global="*Model_Space"])',
+        ) as HTMLElement | null;
+        paperBtn?.click();
+        const deadline = Date.now() + 20_000;
+        while (Date.now() < deadline && host.getSdk().layoutInfo?.globalName === '*Model_Space') {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        const paperGlobal = host.getSdk().layoutInfo?.globalName ?? '';
+        const paperIsModel = Boolean(host.getSdk().layoutInfo?.isModel);
+
+        // Switch back to Model, verify intermediate *Model_Space state, then switch back to Paper to verify cached layout switch avoids duplicate conversion
+        (stage.querySelector('[data-xcad-capsule="layout"]') as HTMLButtonElement).click();
+        (stage.querySelector('[data-xcad-layout-global="*Model_Space"]') as HTMLElement | null)?.click();
+        const modelDeadline = Date.now() + 8000;
+        while (Date.now() < modelDeadline && host.getSdk().layoutInfo?.globalName !== '*Model_Space') {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const modelGlobal = host.getSdk().layoutInfo?.globalName ?? '';
+        (stage.querySelector('[data-xcad-capsule="layout"]') as HTMLButtonElement).click();
+        (
+          stage.querySelector(
+            '[data-xcad-layout-global]:not([data-xcad-layout-global="*Model_Space"])',
+          ) as HTMLElement | null
+        )?.click();
+        const paperAgainDeadline = Date.now() + 8000;
+        while (Date.now() < paperAgainDeadline && host.getSdk().layoutInfo?.globalName === '*Model_Space') {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return {
+          paperGlobal,
+          paperIsModel,
+          modelGlobal,
+          cachedPaperGlobal: host.getSdk().layoutInfo?.globalName ?? '',
+        };
+      });
+
+      await expect(page.locator('[data-xcad-tips="progress"].is-open')).toHaveCount(0);
+      expect(layoutSwitchResult.paperGlobal).not.toBe('*Model_Space');
+      expect(layoutSwitchResult.paperGlobal.length).toBeGreaterThan(0);
+      expect(layoutSwitchResult.paperIsModel).toBe(false);
+      expect(layoutSwitchResult.modelGlobal).toBe('*Model_Space');
+      expect(layoutSwitchResult.cachedPaperGlobal).toBe(layoutSwitchResult.paperGlobal);
+      expect(conversionSubmissions.length).toBe(2);
+      expect(conversionSubmissions[1]!.scope).toBe('single');
+      expect(conversionSubmissions[1]!.includeSearch).toBe('false');
+      expect(conversionSubmissions[1]!.layout).toBeTruthy();
+      expect(JSON.parse(conversionSubmissions[1]!.extData ?? '{}')).toEqual({
+        appendToFileId: uploadedFileId,
+      });
+
+      // Error fallback: HTTP 500 on /openapi/v1/conversions must dismiss overlay, re-enable button & show toast
       forceConversionErrorStatus = 500;
 
       await page.setInputFiles('#inp-upload-cad', {

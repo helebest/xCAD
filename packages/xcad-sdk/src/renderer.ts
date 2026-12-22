@@ -35,7 +35,7 @@ import {
   selectQuantizedFontBucket,
   type GlyphFontStyle,
 } from './glyph-atlas.js';
-import { SharedGpuContext } from './gpu-context.js';
+import { SharedGpuContext, type ProgramInfo } from './gpu-context.js';
 import { normalizeRasterBasename } from './index.js';
 import type { GpuResidentHandle, GpuResourcePool } from './resource-pool.js';
 import { TEXT_VERTEX_STRIDE, packLayerAndAtlasPage } from './shaders.js';
@@ -181,8 +181,8 @@ interface ParsedTextRun {
 }
 
 interface Pass2PrimMeta {
-  drawOrder: number;
-  viewportId: number;
+  _drawOrder: number;
+  _viewportId: number;
 }
 
 export type Pass2Batch =
@@ -192,15 +192,15 @@ export type Pass2Batch =
   | { kind: 'image'; imageIdx: number; viewportId: number; drawOrder: number };
 
 interface CachedTextBatchSlice {
-  startVert: number;
-  vertCount: number;
+  _startVert: number;
+  _vertCount: number;
 }
 
 interface ImageTextureEntry {
-  texture: WebGLTexture;
-  width: number;
-  height: number;
-  byteLength: number;
+  _texture: WebGLTexture;
+  _width: number;
+  _height: number;
+  _byteLength: number;
 }
 
 export interface TileGpuSlot {
@@ -251,142 +251,42 @@ function getAllSlices(
   return single ? [single] : [];
 }
 
-function configureFlatVao(
+type VaoAttribSpec = readonly [size: number, kind: 0 | 1 | 2, offset: number];
+
+function configureVao(
   gl: WebGL2RenderingContext,
   vao: WebGLVertexArrayObject,
   vbo: WebGLBuffer,
+  stride: number,
+  specs: readonly VaoAttribSpec[],
+  instanced = false,
 ): void {
-  const stride = FLAT_VERTEX_STRIDE;
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, stride, 8);
-
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, stride, 12);
-
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, stride, 16);
-
+  specs.forEach(([size, kind, off], loc) => {
+    gl.enableVertexAttribArray(loc);
+    if (kind === 2) gl.vertexAttribIPointer(loc, size, gl.UNSIGNED_INT, stride, off);
+    else gl.vertexAttribPointer(loc, size, kind === 1 ? gl.UNSIGNED_BYTE : gl.FLOAT, kind === 1, stride, off);
+    if (instanced) gl.vertexAttribDivisor(loc, 1);
+  });
   gl.bindVertexArray(null);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
-function configureTriVao(
-  gl: WebGL2RenderingContext,
-  vao: WebGLVertexArrayObject,
-  vbo: WebGLBuffer,
-): void {
-  const stride = XCF_TRI0_RECORD_BYTES;
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-  gl.vertexAttribDivisor(0, 1);
+const configureFlatVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
+  configureVao(gl, vao, vbo, FLAT_VERTEX_STRIDE, [[2, 0, 0], [4, 1, 8], [1, 2, 12], [1, 2, 16]]);
 
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 8);
-  gl.vertexAttribDivisor(1, 1);
+const configureTriVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
+  configureVao(gl, vao, vbo, XCF_TRI0_RECORD_BYTES, [[2, 0, 0], [2, 0, 8], [2, 0, 16], [4, 1, 24], [1, 2, 28], [1, 2, 32]], true);
 
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 16);
-  gl.vertexAttribDivisor(2, 1);
+const configureLineVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
+  configureVao(gl, vao, vbo, XCF_LIN0_RECORD_BYTES, [[2, 0, 0], [2, 0, 8], [4, 1, 16], [1, 2, 20], [1, 2, 24]], true);
 
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, 24);
-  gl.vertexAttribDivisor(3, 1);
+const configureTextVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
+  configureVao(gl, vao, vbo, TEXT_VERTEX_STRIDE, [[2, 0, 0], [2, 0, 8], [4, 1, 16], [1, 2, 20], [1, 2, 24]]);
 
-  gl.enableVertexAttribArray(4);
-  gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, stride, 28);
-  gl.vertexAttribDivisor(4, 1);
-
-  gl.enableVertexAttribArray(5);
-  gl.vertexAttribIPointer(5, 1, gl.UNSIGNED_INT, stride, 32);
-  gl.vertexAttribDivisor(5, 1);
-
-  gl.bindVertexArray(null);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
-}
-
-function configureLineVao(
-  gl: WebGL2RenderingContext,
-  vao: WebGLVertexArrayObject,
-  vbo: WebGLBuffer,
-): void {
-  const stride = XCF_LIN0_RECORD_BYTES;
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-  gl.vertexAttribDivisor(0, 1);
-
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 8);
-  gl.vertexAttribDivisor(1, 1);
-
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, stride, 16);
-  gl.vertexAttribDivisor(2, 1);
-
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, stride, 20);
-  gl.vertexAttribDivisor(3, 1);
-
-  gl.enableVertexAttribArray(4);
-  gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, stride, 24);
-  gl.vertexAttribDivisor(4, 1);
-
-  gl.bindVertexArray(null);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
-}
-
-function configureTextVao(
-  gl: WebGL2RenderingContext,
-  vao: WebGLVertexArrayObject,
-  vbo: WebGLBuffer,
-): void {
-  const stride = TEXT_VERTEX_STRIDE;
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, 8);
-
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, stride, 16);
-
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, stride, 20);
-
-  gl.enableVertexAttribArray(4);
-  gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, stride, 24);
-
-  gl.bindVertexArray(null);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
-}
-
-function configureImageQuadVao(
-  gl: WebGL2RenderingContext,
-  vao: WebGLVertexArrayObject,
-  vbo: WebGLBuffer,
-): void {
-  gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 16, 0);
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 16, 8);
-  gl.bindVertexArray(null);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
-}
+const configureImageQuadVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
+  configureVao(gl, vao, vbo, 16, [[2, 0, 0], [2, 0, 8]]);
 
 /**
  * Per-drawing/layout GPU resident state hosted on a shared `SharedGpuContext`.
@@ -398,57 +298,57 @@ function configureImageQuadVao(
 export class SceneGpuResident implements GpuResidentHandle {
   readonly sceneKey: string;
   readonly camera = new CadCamera();
-  private readonly ctx: SharedGpuContext;
-  private readonly onBytesChanged: ((sceneKey: string) => void) | null;
+  private readonly _ctx: SharedGpuContext;
+  private readonly _onBytesChanged: ((sceneKey: string) => void) | null;
 
-  private disposed = false;
-  private resident = false;
-  private contextGenBuilt = 0;
+  private _disposed = false;
+  private _resident = false;
+  private _contextGenBuilt = 0;
 
-  private retainedBasePayload: XcfIndexedPayload | null = null;
-  private retainedTilePayloads = new Map<number, XcfIndexedPayload>();
+  private _retainedBasePayload: XcfIndexedPayload | null = null;
+  private _retainedTilePayloads = new Map<number, XcfIndexedPayload>();
 
-  layerUbo: WebGLBuffer | null = null;
-  readonly layerMaskWords = new Uint32Array(LAYER_UBO_WORDS);
+  _layerUbo: WebGLBuffer | null = null;
+  readonly _layerMaskWords = new Uint32Array(LAYER_UBO_WORDS);
 
   baseSlot: TileGpuSlot | null = null;
   readonly tileSlots = new Map<number, TileGpuSlot>();
 
-  textVao: WebGLVertexArrayObject | null = null;
-  textVbo: WebGLBuffer | null = null;
-  textVboByteCapacity = 0;
+  _textVao: WebGLVertexArrayObject | null = null;
+  _textVbo: WebGLBuffer | null = null;
+  _textVboByteCapacity = 0;
 
-  clipVao: WebGLVertexArrayObject | null = null;
-  clipVbo: WebGLBuffer | null = null;
-  clipVertCount = 0;
+  _clipVao: WebGLVertexArrayObject | null = null;
+  _clipVbo: WebGLBuffer | null = null;
+  _clipVertCount = 0;
 
-  imageQuadVao: WebGLVertexArrayObject | null = null;
-  imageQuadVbo: WebGLBuffer | null = null;
-  placeholderLineVao: WebGLVertexArrayObject | null = null;
-  placeholderLineVbo: WebGLBuffer | null = null;
+  _imageQuadVao: WebGLVertexArrayObject | null = null;
+  _imageQuadVbo: WebGLBuffer | null = null;
+  _placeholderLineVao: WebGLVertexArrayObject | null = null;
+  _placeholderLineVbo: WebGLBuffer | null = null;
 
-  viewports: XcfViewportMeta[] = [];
-  viewportById = new Map<number, XcfViewportMeta>();
+  _viewports: XcfViewportMeta[] = [];
+  _viewportById = new Map<number, XcfViewportMeta>();
   images: XcfImageMeta[] = [];
   rasterBindings: Record<string, string> = {};
   readonly imageTextures = new Map<string, ImageTextureEntry>();
 
-  sceneGen = 0;
-  layerMaskGen = 0;
+  _sceneGen = 0;
+  _layerMaskGen = 0;
   pass2Batches: Pass2Batch[] = [];
-  pass2Dirty = false;
+  _pass2Dirty = false;
   pass2MergeCount = 0;
   reBucketCount = 0;
-  textCacheKey: string | null = null;
-  textCacheSlices = new Map<number, CachedTextBatchSlice>();
+  _textCacheKey: string | null = null;
+  _textCacheSlices = new Map<number, CachedTextBatchSlice>();
 
-  private readonly liveVaos = new Set<WebGLVertexArrayObject>();
-  private readonly liveBuffers = new Set<WebGLBuffer>();
-  private readonly liveTextures = new Set<WebGLTexture>();
-  private readonly bufferBytes = new Map<WebGLBuffer, number>();
-  private trackedTextureBytes = 0;
-  private readonly knownRasterBytesByHash = new Map<string, number>();
-  private trackedBufferBytes = 0;
+  private readonly _liveVaos = new Set<WebGLVertexArrayObject>();
+  private readonly _liveBuffers = new Set<WebGLBuffer>();
+  private readonly _liveTextures = new Set<WebGLTexture>();
+  private readonly _bufferBytes = new Map<WebGLBuffer, number>();
+  private _trackedTextureBytes = 0;
+  private readonly _knownRasterBytesByHash = new Map<string, number>();
+  private _trackedBufferBytes = 0;
 
   constructor(
     sceneKey: string,
@@ -456,98 +356,98 @@ export class SceneGpuResident implements GpuResidentHandle {
     onBytesChanged?: (sceneKey: string) => void,
   ) {
     this.sceneKey = sceneKey;
-    this.ctx = ctx;
-    this.onBytesChanged = onBytesChanged ?? null;
-    this.layerMaskWords.fill(0xffffffff);
-    this.allocateCoreHandles();
+    this._ctx = ctx;
+    this._onBytesChanged = onBytesChanged ?? null;
+    this._layerMaskWords.fill(0xffffffff);
+    this._allocateCoreHandles();
   }
 
-  private allocBuffer(): WebGLBuffer {
-    const b = this.ctx.gl.createBuffer();
+  private _allocBuffer(): WebGLBuffer {
+    const b = this._ctx.gl.createBuffer();
     if (!b) throw new Error('Failed to create WebGLBuffer');
-    this.liveBuffers.add(b);
+    this._liveBuffers.add(b);
     return b;
   }
 
-  private allocVao(): WebGLVertexArrayObject {
-    const v = this.ctx.gl.createVertexArray();
+  private _allocVao(): WebGLVertexArrayObject {
+    const v = this._ctx.gl.createVertexArray();
     if (!v) throw new Error('Failed to create WebGLVertexArrayObject');
-    this.liveVaos.add(v);
+    this._liveVaos.add(v);
     return v;
   }
 
-  private freeBuffer(buf: WebGLBuffer | null): void {
+  private _freeBuffer(buf: WebGLBuffer | null): void {
     if (!buf) return;
-    const prev = this.bufferBytes.get(buf) ?? 0;
+    const prev = this._bufferBytes.get(buf) ?? 0;
     if (prev > 0) {
-      this.trackedBufferBytes = Math.max(0, this.trackedBufferBytes - prev);
-      this.bufferBytes.delete(buf);
+      this._trackedBufferBytes = Math.max(0, this._trackedBufferBytes - prev);
+      this._bufferBytes.delete(buf);
     }
-    if (this.liveBuffers.delete(buf)) {
-      this.ctx.gl.deleteBuffer(buf);
+    if (this._liveBuffers.delete(buf)) {
+      this._ctx.gl.deleteBuffer(buf);
     }
   }
 
-  private freeVao(vao: WebGLVertexArrayObject | null): void {
+  private _freeVao(vao: WebGLVertexArrayObject | null): void {
     if (!vao) return;
-    if (this.liveVaos.delete(vao)) {
-      this.ctx.gl.deleteVertexArray(vao);
+    if (this._liveVaos.delete(vao)) {
+      this._ctx.gl.deleteVertexArray(vao);
     }
   }
 
-  recordBufferBytes(buf: WebGLBuffer, byteLength: number): void {
+  _recordBufferBytes(buf: WebGLBuffer, byteLength: number): void {
     const safe = Math.max(0, Math.floor(byteLength));
-    const prev = this.bufferBytes.get(buf) ?? 0;
+    const prev = this._bufferBytes.get(buf) ?? 0;
     if (safe === prev) return;
-    this.trackedBufferBytes = Math.max(0, this.trackedBufferBytes - prev + safe);
+    this._trackedBufferBytes = Math.max(0, this._trackedBufferBytes - prev + safe);
     if (safe === 0) {
-      this.bufferBytes.delete(buf);
+      this._bufferBytes.delete(buf);
     } else {
-      this.bufferBytes.set(buf, safe);
+      this._bufferBytes.set(buf, safe);
     }
   }
 
-  uploadBufferData(
+  _uploadBufferData(
     target: number,
     buf: WebGLBuffer,
     data: ArrayBufferView | number,
     usage: number,
   ): void {
-    const gl = this.ctx.gl;
+    const gl = this._ctx.gl;
     gl.bindBuffer(target, buf);
     if (typeof data === 'number') {
       gl.bufferData(target, data, usage);
-      this.recordBufferBytes(buf, data);
+      this._recordBufferBytes(buf, data);
     } else {
       gl.bufferData(target, data, usage);
-      this.recordBufferBytes(buf, data.byteLength);
+      this._recordBufferBytes(buf, data.byteLength);
     }
   }
 
-  private allocateSlot(slotId: number, hairlineCutoff: number): TileGpuSlot {
-    const gl = this.ctx.gl;
-    const opaqueTriVbo = this.allocBuffer();
-    const opaqueTriVao = this.allocVao();
+  private _allocateSlot(slotId: number, hairlineCutoff: number): TileGpuSlot {
+    const gl = this._ctx.gl;
+    const opaqueTriVbo = this._allocBuffer();
+    const opaqueTriVao = this._allocVao();
     configureFlatVao(gl, opaqueTriVao, opaqueTriVbo);
 
-    const transTriVbo = this.allocBuffer();
-    const transTriVao = this.allocVao();
+    const transTriVbo = this._allocBuffer();
+    const transTriVao = this._allocVao();
     configureTriVao(gl, transTriVao, transTriVbo);
 
-    const opaqueHairlineVbo = this.allocBuffer();
-    const opaqueHairlineVao = this.allocVao();
+    const opaqueHairlineVbo = this._allocBuffer();
+    const opaqueHairlineVao = this._allocVao();
     configureFlatVao(gl, opaqueHairlineVao, opaqueHairlineVbo);
 
-    const opaqueDotVbo = this.allocBuffer();
-    const opaqueDotVao = this.allocVao();
+    const opaqueDotVbo = this._allocBuffer();
+    const opaqueDotVao = this._allocVao();
     configureFlatVao(gl, opaqueDotVao, opaqueDotVbo);
 
-    const opaqueLineVbo = this.allocBuffer();
-    const opaqueLineVao = this.allocVao();
+    const opaqueLineVbo = this._allocBuffer();
+    const opaqueLineVao = this._allocVao();
     configureLineVao(gl, opaqueLineVao, opaqueLineVbo);
 
-    const transLineVbo = this.allocBuffer();
-    const transLineVao = this.allocVao();
+    const transLineVbo = this._allocBuffer();
+    const transLineVao = this._allocVao();
     configureLineVao(gl, transLineVao, transLineVbo);
 
     return {
@@ -579,68 +479,68 @@ export class SceneGpuResident implements GpuResidentHandle {
     };
   }
 
-  private freeSlot(slot: TileGpuSlot): void {
-    this.freeVao(slot.opaqueTriVao);
-    this.freeBuffer(slot.opaqueTriVbo);
-    this.freeVao(slot.transTriVao);
-    this.freeBuffer(slot.transTriVbo);
-    this.freeVao(slot.opaqueHairlineVao);
-    this.freeBuffer(slot.opaqueHairlineVbo);
-    this.freeVao(slot.opaqueDotVao);
-    this.freeBuffer(slot.opaqueDotVbo);
-    this.freeVao(slot.opaqueLineVao);
-    this.freeBuffer(slot.opaqueLineVbo);
-    this.freeVao(slot.transLineVao);
-    this.freeBuffer(slot.transLineVbo);
+  private _freeSlot(slot: TileGpuSlot): void {
+    this._freeVao(slot.opaqueTriVao);
+    this._freeBuffer(slot.opaqueTriVbo);
+    this._freeVao(slot.transTriVao);
+    this._freeBuffer(slot.transTriVbo);
+    this._freeVao(slot.opaqueHairlineVao);
+    this._freeBuffer(slot.opaqueHairlineVbo);
+    this._freeVao(slot.opaqueDotVao);
+    this._freeBuffer(slot.opaqueDotVbo);
+    this._freeVao(slot.opaqueLineVao);
+    this._freeBuffer(slot.opaqueLineVbo);
+    this._freeVao(slot.transLineVao);
+    this._freeBuffer(slot.transLineVbo);
   }
 
-  private allocateCoreHandles(): void {
-    const gl = this.ctx.gl;
-    this.contextGenBuilt = this.ctx.getContextGeneration();
+  private _allocateCoreHandles(): void {
+    const gl = this._ctx.gl;
+    this._contextGenBuilt = this._ctx.getContextGeneration();
 
-    this.layerUbo = this.allocBuffer();
-    this.uploadBufferData(gl.UNIFORM_BUFFER, this.layerUbo, this.layerMaskWords, gl.DYNAMIC_DRAW);
-    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.layerUbo);
+    this._layerUbo = this._allocBuffer();
+    this._uploadBufferData(gl.UNIFORM_BUFFER, this._layerUbo, this._layerMaskWords, gl.DYNAMIC_DRAW);
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this._layerUbo);
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
 
-    this.baseSlot = this.allocateSlot(-1, HAIRLINE_LWT_MAX_01MM);
+    this.baseSlot = this._allocateSlot(-1, HAIRLINE_LWT_MAX_01MM);
 
-    this.textVbo = this.allocBuffer();
-    this.textVao = this.allocVao();
-    configureTextVao(gl, this.textVao, this.textVbo);
-    this.textVboByteCapacity = 0;
+    this._textVbo = this._allocBuffer();
+    this._textVao = this._allocVao();
+    configureTextVao(gl, this._textVao, this._textVbo);
+    this._textVboByteCapacity = 0;
 
-    this.clipVbo = this.allocBuffer();
-    this.clipVao = this.allocVao();
-    gl.bindVertexArray(this.clipVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.clipVbo);
+    this._clipVbo = this._allocBuffer();
+    this._clipVao = this._allocVao();
+    gl.bindVertexArray(this._clipVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._clipVbo);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
-    this.imageQuadVbo = this.allocBuffer();
-    this.imageQuadVao = this.allocVao();
-    configureImageQuadVao(gl, this.imageQuadVao, this.imageQuadVbo);
+    this._imageQuadVbo = this._allocBuffer();
+    this._imageQuadVao = this._allocVao();
+    configureImageQuadVao(gl, this._imageQuadVao, this._imageQuadVbo);
 
-    this.placeholderLineVbo = this.allocBuffer();
-    this.placeholderLineVao = this.allocVao();
-    configureFlatVao(gl, this.placeholderLineVao, this.placeholderLineVbo);
+    this._placeholderLineVbo = this._allocBuffer();
+    this._placeholderLineVao = this._allocVao();
+    configureFlatVao(gl, this._placeholderLineVao, this._placeholderLineVbo);
 
-    this.resident = true;
+    this._resident = true;
   }
 
   getAllocatedResourceCount(): number {
-    return this.liveVaos.size + this.liveBuffers.size + this.liveTextures.size;
+    return this._liveVaos.size + this._liveBuffers.size + this._liveTextures.size;
   }
 
   getTrackedGpuBytes(): number {
-    return this.trackedBufferBytes + this.trackedTextureBytes;
+    return this._trackedBufferBytes + this._trackedTextureBytes;
   }
 
   /** Returns live GPU bytes when resident, or a conservative retained-payload + raster estimate when LRU-evicted. */
   getEstimatedGpuBytes(): number {
-    if (this.resident && !this.disposed) {
+    if (this._resident && !this._disposed) {
       return this.getTrackedGpuBytes();
     }
     let rasterBytes = 0;
@@ -649,37 +549,37 @@ export class SceneGpuResident implements GpuResidentHandle {
       const effHash = resolveEffectiveImageHash(img, this.rasterBindings);
       if (effHash && !seenHashes.has(effHash)) {
         seenHashes.add(effHash);
-        rasterBytes += this.knownRasterBytesByHash.get(effHash) ?? 0;
+        rasterBytes += this._knownRasterBytesByHash.get(effHash) ?? 0;
       }
     }
     let estimated = LAYER_UBO_BYTE_LENGTH + rasterBytes;
-    if (this.retainedBasePayload) {
-      estimated += Math.max(64 * 1024, Math.ceil(this.retainedBasePayload.buffer.byteLength * 1.5));
+    if (this._retainedBasePayload) {
+      estimated += Math.max(64 * 1024, Math.ceil(this._retainedBasePayload.buffer.byteLength * 1.5));
     }
-    for (const tile of this.retainedTilePayloads.values()) {
+    for (const tile of this._retainedTilePayloads.values()) {
       estimated += Math.max(16 * 1024, Math.ceil(tile.buffer.byteLength * 1.5));
     }
     return estimated;
   }
 
   getSceneGen(): number {
-    return this.sceneGen;
+    return this._sceneGen;
   }
 
-  getCoverageCacheGen(): string {
-    return `${this.sceneGen}:${this.layerMaskGen}`;
+  _getCoverageCacheGen(): string {
+    return `${this._sceneGen}:${this._layerMaskGen}`;
   }
 
   isGpuResident(): boolean {
-    return this.resident && !this.disposed;
+    return this._resident && !this._disposed;
   }
 
   getContextGenerationBuilt(): number {
-    return this.contextGenBuilt;
+    return this._contextGenBuilt;
   }
 
-  getRetainedBasePayload(): XcfIndexedPayload | null {
-    return this.retainedBasePayload;
+  _getRetainedBasePayload(): XcfIndexedPayload | null {
+    return this._retainedBasePayload;
   }
 
   getMountedTileIds(): number[] {
@@ -697,67 +597,67 @@ export class SceneGpuResident implements GpuResidentHandle {
   }
 
   setLayerVisibility(layerId: number, visible: boolean): void {
-    if (this.disposed) return;
+    if (this._disposed) return;
     const id = layerId & 0xffff;
     const wordIdx = id >>> 5;
     const bitMask = (1 << (id & 31)) >>> 0;
-    const prev = this.layerMaskWords[wordIdx] ?? 0;
+    const prev = this._layerMaskWords[wordIdx] ?? 0;
     const next = visible ? (prev | bitMask) >>> 0 : (prev & ~bitMask) >>> 0;
     if (next === prev) return;
-    this.layerMaskWords[wordIdx] = next;
-    this.layerMaskGen += 1;
+    this._layerMaskWords[wordIdx] = next;
+    this._layerMaskGen += 1;
 
-    if (this.resident && this.layerUbo) {
-      const gl = this.ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this.layerUbo);
+    if (this._resident && this._layerUbo) {
+      const gl = this._ctx.gl;
+      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
       gl.bufferSubData(
         gl.UNIFORM_BUFFER,
         wordIdx * 4,
-        this.layerMaskWords.subarray(wordIdx, wordIdx + 1),
+        this._layerMaskWords.subarray(wordIdx, wordIdx + 1),
       );
       gl.bindBuffer(gl.UNIFORM_BUFFER, null);
     }
   }
 
   setAllLayersVisibility(visible: boolean): void {
-    if (this.disposed) return;
-    this.layerMaskWords.fill(visible ? 0xffffffff : 0x00000000);
-    this.layerMaskGen += 1;
-    if (this.resident && this.layerUbo) {
-      const gl = this.ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this.layerUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.layerMaskWords);
+    if (this._disposed) return;
+    this._layerMaskWords.fill(visible ? 0xffffffff : 0x00000000);
+    this._layerMaskGen += 1;
+    if (this._resident && this._layerUbo) {
+      const gl = this._ctx.gl;
+      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this._layerMaskWords);
       gl.bindBuffer(gl.UNIFORM_BUFFER, null);
     }
   }
 
   getLayerVisibleBitset(): Uint32Array {
-    return this.layerMaskWords;
+    return this._layerMaskWords;
   }
 
   setLayerVisibleBitset(words: Uint32Array): void {
-    if (this.disposed) return;
-    const len = Math.min(this.layerMaskWords.length, words.length);
+    if (this._disposed) return;
+    const len = Math.min(this._layerMaskWords.length, words.length);
     for (let i = 0; i < len; i += 1) {
-      this.layerMaskWords[i] = words[i]!;
+      this._layerMaskWords[i] = words[i]!;
     }
-    this.layerMaskGen += 1;
-    if (this.resident && this.layerUbo) {
-      const gl = this.ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this.layerUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.layerMaskWords);
+    this._layerMaskGen += 1;
+    if (this._resident && this._layerUbo) {
+      const gl = this._ctx.gl;
+      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this._layerMaskWords);
       gl.bindBuffer(gl.UNIFORM_BUFFER, null);
     }
   }
 
-  private packOpaqueLinesIntoSlot(
+  private _packOpaqueLinesIntoSlot(
     slot: TileGpuSlot,
     buf: ArrayBuffer,
     linSlices: readonly XcfChunkSlice[],
     hairlineCutoff: number,
     collectTransAndHist: boolean,
   ): Array<{ byteOff: number; drawOrder: number; viewportId: number }> {
-    const gl = this.ctx.gl;
+    const gl = this._ctx.gl;
     const dv = new DataView(buf);
     const srcU32 = (buf.byteLength & 3) === 0 ? new Uint32Array(buf) : null;
     const hairCounts = new Uint32Array(256);
@@ -1014,19 +914,19 @@ export class SceneGpuResident implements GpuResidentHandle {
       }
     }
 
-    this.uploadBufferData(
+    this._uploadBufferData(
       gl.ARRAY_BUFFER,
       slot.opaqueHairlineVbo,
       packedHair ?? 0,
       gl.STATIC_DRAW,
     );
-    this.uploadBufferData(
+    this._uploadBufferData(
       gl.ARRAY_BUFFER,
       slot.opaqueLineVbo,
       packedHeavy ?? 0,
       gl.STATIC_DRAW,
     );
-    this.uploadBufferData(
+    this._uploadBufferData(
       gl.ARRAY_BUFFER,
       slot.opaqueDotVbo,
       packedDot ?? 0,
@@ -1039,8 +939,8 @@ export class SceneGpuResident implements GpuResidentHandle {
     return transLines;
   }
 
-  private populateSlot(slot: TileGpuSlot, indexed: XcfIndexedPayload, hairlineCutoff: number): void {
-    const gl = this.ctx.gl;
+  private _populateSlot(slot: TileGpuSlot, indexed: XcfIndexedPayload, hairlineCutoff: number): void {
+    const gl = this._ctx.gl;
     const buf = indexed.buffer;
     const dv = new DataView(buf);
     const fullBytes = new Uint8Array(buf);
@@ -1048,7 +948,7 @@ export class SceneGpuResident implements GpuResidentHandle {
 
     // 1. LIN0
     const linSlices = getAllSlices(indexed, 'LIN0');
-    const transLines = this.packOpaqueLinesIntoSlot(slot, buf, linSlices, hairlineCutoff, true);
+    const transLines = this._packOpaqueLinesIntoSlot(slot, buf, linSlices, hairlineCutoff, true);
     transLines.sort((a, b) => a.drawOrder - b.drawOrder);
     if (transLines.length > 0) {
       const packedTrans = new Uint8Array(transLines.length * XCF_LIN0_RECORD_BYTES);
@@ -1060,13 +960,13 @@ export class SceneGpuResident implements GpuResidentHandle {
         );
       }
       slot.transLineMeta = transLines.map((t) => ({
-        drawOrder: t.drawOrder,
-        viewportId: t.viewportId,
+        _drawOrder: t.drawOrder,
+        _viewportId: t.viewportId,
       }));
-      this.uploadBufferData(gl.ARRAY_BUFFER, slot.transLineVbo, packedTrans, gl.STATIC_DRAW);
+      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transLineVbo, packedTrans, gl.STATIC_DRAW);
     } else {
       slot.transLineMeta = [];
-      this.uploadBufferData(gl.ARRAY_BUFFER, slot.transLineVbo, 0, gl.STATIC_DRAW);
+      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transLineVbo, 0, gl.STATIC_DRAW);
     }
 
     // 2. TRI0
@@ -1204,9 +1104,9 @@ export class SceneGpuResident implements GpuResidentHandle {
           }
         }
       }
-      this.uploadBufferData(gl.ARRAY_BUFFER, slot.opaqueTriVbo, packedTris, gl.STATIC_DRAW);
+      this._uploadBufferData(gl.ARRAY_BUFFER, slot.opaqueTriVbo, packedTris, gl.STATIC_DRAW);
     } else {
-      this.uploadBufferData(gl.ARRAY_BUFFER, slot.opaqueTriVbo, 0, gl.STATIC_DRAW);
+      this._uploadBufferData(gl.ARRAY_BUFFER, slot.opaqueTriVbo, 0, gl.STATIC_DRAW);
     }
 
     transTris.sort((a, b) => a.drawOrder - b.drawOrder);
@@ -1220,13 +1120,13 @@ export class SceneGpuResident implements GpuResidentHandle {
         );
       }
       slot.transTriMeta = transTris.map((t) => ({
-        drawOrder: t.drawOrder,
-        viewportId: t.viewportId,
+        _drawOrder: t.drawOrder,
+        _viewportId: t.viewportId,
       }));
-      this.uploadBufferData(gl.ARRAY_BUFFER, slot.transTriVbo, packedTrans, gl.STATIC_DRAW);
+      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transTriVbo, packedTrans, gl.STATIC_DRAW);
     } else {
       slot.transTriMeta = [];
-      this.uploadBufferData(gl.ARRAY_BUFFER, slot.transTriVbo, 0, gl.STATIC_DRAW);
+      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transTriVbo, 0, gl.STATIC_DRAW);
     }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -1271,11 +1171,11 @@ export class SceneGpuResident implements GpuResidentHandle {
           a: dv.getUint8(o + 27),
           layerId: dv.getUint16(o + 28, true),
           viewportId: dv.getUint8(o + 30),
-          decorFlags,
-          orderAndFlags,
+          decorFlags: decorFlags,
+          orderAndFlags: orderAndFlags,
           drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
-          text,
-          fontFamily,
+          text: text,
+          fontFamily: fontFamily,
         });
       }
     }
@@ -1288,54 +1188,54 @@ export class SceneGpuResident implements GpuResidentHandle {
     hairlineCutoff = HAIRLINE_LWT_MAX_01MM,
     preserveRasterBindings = false,
   ): void {
-    if (this.disposed) {
+    if (this._disposed) {
       throw new Error('SceneGpuResident has been disposed');
     }
-    if (!this.resident) {
-      this.allocateCoreHandles();
+    if (!this._resident) {
+      this._allocateCoreHandles();
     }
 
-    const gl = this.ctx.gl;
+    const gl = this._ctx.gl;
     const buf = indexed.buffer;
     const fullBytes = new Uint8Array(buf);
 
     // Clear previously mounted tiles when replacing base scene.
     for (const slot of this.tileSlots.values()) {
-      this.freeSlot(slot);
+      this._freeSlot(slot);
     }
     this.tileSlots.clear();
-    this.retainedTilePayloads.clear();
-    this.retainedBasePayload = indexed;
+    this._retainedTilePayloads.clear();
+    this._retainedBasePayload = indexed;
 
     if (!preserveRasterBindings) {
       this.rasterBindings = {};
       for (const entry of this.imageTextures.values()) {
-        if (this.liveTextures.delete(entry.texture)) {
-          gl.deleteTexture(entry.texture);
+        if (this._liveTextures.delete(entry._texture)) {
+          gl.deleteTexture(entry._texture);
         }
       }
       this.imageTextures.clear();
-      this.trackedTextureBytes = 0;
-      this.knownRasterBytesByHash.clear();
+      this._trackedTextureBytes = 0;
+      this._knownRasterBytesByHash.clear();
     }
 
-    this.sceneGen += 1;
-    this.textCacheKey = null;
-    this.textCacheSlices.clear();
+    this._sceneGen += 1;
+    this._textCacheKey = null;
+    this._textCacheSlices.clear();
 
     // 1. Initialize Layer UBO bits from LYR0 table.
-    this.layerMaskWords.fill(0xffffffff);
+    this._layerMaskWords.fill(0xffffffff);
     for (const lyr of indexed.layers) {
       const id = lyr.layerId & 0xffff;
       const wordIdx = id >>> 5;
       const bitMask = (1 << (id & 31)) >>> 0;
       const isVisible = lyr.visible && !lyr.frozen;
-      const cur = this.layerMaskWords[wordIdx] ?? 0;
-      this.layerMaskWords[wordIdx] = isVisible ? (cur | bitMask) >>> 0 : (cur & ~bitMask) >>> 0;
+      const cur = this._layerMaskWords[wordIdx] ?? 0;
+      this._layerMaskWords[wordIdx] = isVisible ? (cur | bitMask) >>> 0 : (cur & ~bitMask) >>> 0;
     }
-    if (this.layerUbo) {
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this.layerUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.layerMaskWords);
+    if (this._layerUbo) {
+      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this._layerMaskWords);
       gl.bindBuffer(gl.UNIFORM_BUFFER, null);
     }
 
@@ -1343,14 +1243,14 @@ export class SceneGpuResident implements GpuResidentHandle {
     const vpcSlices = getAllSlices(indexed, 'VPC0');
     let totalVpcBytes = 0;
     for (const s of vpcSlices) totalVpcBytes += s.byteLength;
-    if (this.clipVbo) {
+    if (this._clipVbo) {
       if (totalVpcBytes > 0) {
-        this.clipVertCount = Math.floor(totalVpcBytes / 8);
+        this._clipVertCount = Math.floor(totalVpcBytes / 8);
         if (vpcSlices.length === 1) {
           const s = vpcSlices[0]!;
-          this.uploadBufferData(
+          this._uploadBufferData(
             gl.ARRAY_BUFFER,
-            this.clipVbo,
+            this._clipVbo,
             fullBytes.subarray(s.byteOffset, s.byteOffset + s.byteLength),
             gl.STATIC_DRAW,
           );
@@ -1361,73 +1261,73 @@ export class SceneGpuResident implements GpuResidentHandle {
             merged.set(fullBytes.subarray(s.byteOffset, s.byteOffset + s.byteLength), off);
             off += s.byteLength;
           }
-          this.uploadBufferData(gl.ARRAY_BUFFER, this.clipVbo, merged, gl.STATIC_DRAW);
+          this._uploadBufferData(gl.ARRAY_BUFFER, this._clipVbo, merged, gl.STATIC_DRAW);
         }
       } else {
-        this.clipVertCount = 0;
-        this.uploadBufferData(gl.ARRAY_BUFFER, this.clipVbo, 0, gl.STATIC_DRAW);
+        this._clipVertCount = 0;
+        this._uploadBufferData(gl.ARRAY_BUFFER, this._clipVbo, 0, gl.STATIC_DRAW);
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
     }
 
     // 3. Populate base slot primitives (LIN0 / TRI0 / TXT0)
     if (this.baseSlot) {
-      this.populateSlot(this.baseSlot, indexed, hairlineCutoff);
+      this._populateSlot(this.baseSlot, indexed, hairlineCutoff);
     }
 
     // 4. Store viewports & IMG0 records
-    this.viewports = indexed.viewports.slice();
-    this.viewportById.clear();
-    for (const vp of this.viewports) {
-      this.viewportById.set(vp.viewportId, vp);
+    this._viewports = indexed.viewports.slice();
+    this._viewportById.clear();
+    for (const vp of this._viewports) {
+      this._viewportById.set(vp.viewportId, vp);
     }
     this.images = indexed.images ? indexed.images.slice() : [];
 
     // 5. Rebuild Pass-2 merged batch table immediately (once, not per-rAF).
     this.rebuildPass2Batches();
-    this.onBytesChanged?.(this.sceneKey);
+    this._onBytesChanged?.(this.sceneKey);
   }
 
   mountTile(tileId: number, indexedTile: XcfIndexedPayload, hairlineCutoff = HAIRLINE_LWT_MAX_01MM): void {
-    if (this.disposed) return;
-    this.retainedTilePayloads.set(tileId, indexedTile);
-    if (!this.resident) return;
+    if (this._disposed) return;
+    this._retainedTilePayloads.set(tileId, indexedTile);
+    if (!this._resident) return;
 
     const existing = this.tileSlots.get(tileId);
     if (existing) {
-      this.freeSlot(existing);
+      this._freeSlot(existing);
       this.tileSlots.delete(tileId);
     }
-    const slot = this.allocateSlot(tileId, hairlineCutoff);
-    this.populateSlot(slot, indexedTile, hairlineCutoff);
+    const slot = this._allocateSlot(tileId, hairlineCutoff);
+    this._populateSlot(slot, indexedTile, hairlineCutoff);
     this.tileSlots.set(tileId, slot);
 
-    this.sceneGen += 1;
-    this.textCacheKey = null;
-    this.textCacheSlices.clear();
+    this._sceneGen += 1;
+    this._textCacheKey = null;
+    this._textCacheSlices.clear();
     this.rebuildPass2Batches();
-    this.onBytesChanged?.(this.sceneKey);
+    this._onBytesChanged?.(this.sceneKey);
   }
 
   unmountTile(tileId: number): void {
-    this.retainedTilePayloads.delete(tileId);
+    this._retainedTilePayloads.delete(tileId);
     const existing = this.tileSlots.get(tileId);
     if (!existing) return;
-    this.freeSlot(existing);
+    this._freeSlot(existing);
     this.tileSlots.delete(tileId);
-    this.sceneGen += 1;
-    this.textCacheKey = null;
-    this.textCacheSlices.clear();
+    this._sceneGen += 1;
+    this._textCacheKey = null;
+    this._textCacheSlices.clear();
     this.rebuildPass2Batches();
-    this.onBytesChanged?.(this.sceneKey);
+    this._onBytesChanged?.(this.sceneKey);
   }
 
   /**
    * Selectively re-buckets retained `LIN0` slices ONLY when `newCutoff` crosses at least one
    * populated non-glyph-stroke hairline tier! Returns `true` if any slot was re-bucketed.
    */
-  reBucketHairlinesIfNeeded(newCutoff: number): boolean {
-    if (!this.resident || this.disposed) return false;
+  _reBucketHairlinesIfNeeded(newCutoff: number): boolean {
+    if (!this._resident || this._disposed) return false;
     let didRebucket = false;
     const allSlots: TileGpuSlot[] = [];
     if (this.baseSlot) allSlots.push(this.baseSlot);
@@ -1452,20 +1352,20 @@ export class SceneGpuResident implements GpuResidentHandle {
         slot.currentHairlineCutoff = newCutoff;
         continue;
       }
-      this.packOpaqueLinesIntoSlot(
+      this._packOpaqueLinesIntoSlot(
         slot,
         slot.retainedLinBuf,
         slot.retainedLinSlices,
         newCutoff,
         false,
       );
-      this.ctx.gl.bindBuffer(this.ctx.gl.ARRAY_BUFFER, null);
+      this._ctx.gl.bindBuffer(this._ctx.gl.ARRAY_BUFFER, null);
       this.reBucketCount += 1;
       didRebucket = true;
     }
 
     if (didRebucket) {
-      this.onBytesChanged?.(this.sceneKey);
+      this._onBytesChanged?.(this.sceneKey);
     }
     return didRebucket;
   }
@@ -1478,20 +1378,20 @@ export class SceneGpuResident implements GpuResidentHandle {
       | HTMLImageElement
       | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
   ): void {
-    if (this.disposed || !this.resident || !assetHashHex) return;
-    const gl = this.ctx.gl;
+    if (this._disposed || !this._resident || !assetHashHex) return;
+    const gl = this._ctx.gl;
     const prev = this.imageTextures.get(assetHashHex);
     if (prev) {
-      this.trackedTextureBytes = Math.max(0, this.trackedTextureBytes - prev.byteLength);
-      if (this.liveTextures.delete(prev.texture)) {
-        gl.deleteTexture(prev.texture);
+      this._trackedTextureBytes = Math.max(0, this._trackedTextureBytes - prev._byteLength);
+      if (this._liveTextures.delete(prev._texture)) {
+        gl.deleteTexture(prev._texture);
       }
       this.imageTextures.delete(assetHashHex);
     }
 
     const tex = gl.createTexture();
     if (!tex) return;
-    this.liveTextures.add(tex);
+    this._liveTextures.add(tex);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
@@ -1537,11 +1437,11 @@ export class SceneGpuResident implements GpuResidentHandle {
     gl.bindTexture(gl.TEXTURE_2D, null);
 
     const byteLength = Math.max(0, width * height * 4);
-    this.trackedTextureBytes += byteLength;
-    this.knownRasterBytesByHash.set(assetHashHex, byteLength);
-    this.imageTextures.set(assetHashHex, { texture: tex, width, height, byteLength });
-    this.sceneGen += 1;
-    this.onBytesChanged?.(this.sceneKey);
+    this._trackedTextureBytes += byteLength;
+    this._knownRasterBytesByHash.set(assetHashHex, byteLength);
+    this.imageTextures.set(assetHashHex, { _texture: tex, _width: width, _height: height, _byteLength: byteLength });
+    this._sceneGen += 1;
+    this._onBytesChanged?.(this.sceneKey);
   }
 
   /** Hot-updates `rasterBindings` (e.g. after Stage-2 companion image upload) without re-decoding XCF! */
@@ -1554,7 +1454,7 @@ export class SceneGpuResident implements GpuResidentHandle {
         newlyResolvedHashes.push(eff);
       }
     }
-    this.sceneGen += 1;
+    this._sceneGen += 1;
     this.rebuildPass2Batches();
     return newlyResolvedHashes;
   }
@@ -1575,139 +1475,139 @@ export class SceneGpuResident implements GpuResidentHandle {
       this.images,
       this.rasterBindings,
     );
-    this.pass2Dirty = false;
+    this._pass2Dirty = false;
     this.pass2MergeCount += 1;
-    this.textCacheKey = null;
-    this.textCacheSlices.clear();
+    this._textCacheKey = null;
+    this._textCacheSlices.clear();
   }
 
   /** Releases all GPU VBOs/VAOs/textures while retaining CPU `XcfIndexedPayload` for `< 150 ms` restore. */
   evictGpuResources(): void {
-    if (!this.resident || this.disposed) return;
-    const gl = this.ctx.gl;
+    if (!this._resident || this._disposed) return;
+    const gl = this._ctx.gl;
 
     if (this.baseSlot) {
-      this.freeSlot(this.baseSlot);
+      this._freeSlot(this.baseSlot);
       this.baseSlot = null;
     }
     for (const slot of this.tileSlots.values()) {
-      this.freeSlot(slot);
+      this._freeSlot(slot);
     }
     this.tileSlots.clear();
 
-    this.freeBuffer(this.layerUbo);
-    this.layerUbo = null;
-    this.freeVao(this.textVao);
-    this.textVao = null;
-    this.freeBuffer(this.textVbo);
-    this.textVbo = null;
-    this.textVboByteCapacity = 0;
+    this._freeBuffer(this._layerUbo);
+    this._layerUbo = null;
+    this._freeVao(this._textVao);
+    this._textVao = null;
+    this._freeBuffer(this._textVbo);
+    this._textVbo = null;
+    this._textVboByteCapacity = 0;
 
-    this.freeVao(this.clipVao);
-    this.clipVao = null;
-    this.freeBuffer(this.clipVbo);
-    this.clipVbo = null;
+    this._freeVao(this._clipVao);
+    this._clipVao = null;
+    this._freeBuffer(this._clipVbo);
+    this._clipVbo = null;
 
-    this.freeVao(this.imageQuadVao);
-    this.imageQuadVao = null;
-    this.freeBuffer(this.imageQuadVbo);
-    this.imageQuadVbo = null;
+    this._freeVao(this._imageQuadVao);
+    this._imageQuadVao = null;
+    this._freeBuffer(this._imageQuadVbo);
+    this._imageQuadVbo = null;
 
-    this.freeVao(this.placeholderLineVao);
-    this.placeholderLineVao = null;
-    this.freeBuffer(this.placeholderLineVbo);
-    this.placeholderLineVbo = null;
+    this._freeVao(this._placeholderLineVao);
+    this._placeholderLineVao = null;
+    this._freeBuffer(this._placeholderLineVbo);
+    this._placeholderLineVbo = null;
 
     for (const entry of this.imageTextures.values()) {
-      if (this.liveTextures.delete(entry.texture)) {
-        gl.deleteTexture(entry.texture);
+      if (this._liveTextures.delete(entry._texture)) {
+        gl.deleteTexture(entry._texture);
       }
     }
     this.imageTextures.clear();
-    this.trackedTextureBytes = 0;
-    this.trackedBufferBytes = 0;
-    this.bufferBytes.clear();
+    this._trackedTextureBytes = 0;
+    this._trackedBufferBytes = 0;
+    this._bufferBytes.clear();
 
-    this.textCacheKey = null;
-    this.textCacheSlices.clear();
-    this.resident = false;
+    this._textCacheKey = null;
+    this._textCacheSlices.clear();
+    this._resident = false;
   }
 
   /** Marks all GL handles invalid after `webglcontextlost` without issuing `gl.delete*` calls. */
-  invalidateForContextLoss(): void {
-    if (this.disposed) return;
-    this.liveVaos.clear();
-    this.liveBuffers.clear();
-    this.liveTextures.clear();
-    this.bufferBytes.clear();
+  _invalidateForContextLoss(): void {
+    if (this._disposed) return;
+    this._liveVaos.clear();
+    this._liveBuffers.clear();
+    this._liveTextures.clear();
+    this._bufferBytes.clear();
     this.imageTextures.clear();
     this.tileSlots.clear();
     this.baseSlot = null;
-    this.layerUbo = null;
-    this.textVao = null;
-    this.textVbo = null;
-    this.clipVao = null;
-    this.clipVbo = null;
-    this.imageQuadVao = null;
-    this.imageQuadVbo = null;
-    this.placeholderLineVao = null;
-    this.placeholderLineVbo = null;
-    this.trackedBufferBytes = 0;
-    this.trackedTextureBytes = 0;
-    this.textCacheKey = null;
-    this.textCacheSlices.clear();
-    this.resident = false;
-    this.sceneGen += 1;
+    this._layerUbo = null;
+    this._textVao = null;
+    this._textVbo = null;
+    this._clipVao = null;
+    this._clipVbo = null;
+    this._imageQuadVao = null;
+    this._imageQuadVbo = null;
+    this._placeholderLineVao = null;
+    this._placeholderLineVbo = null;
+    this._trackedBufferBytes = 0;
+    this._trackedTextureBytes = 0;
+    this._textCacheKey = null;
+    this._textCacheSlices.clear();
+    this._resident = false;
+    this._sceneGen += 1;
   }
 
   /** Restores GPU handles and re-uploads retained `LOD0`/`Compact` payload (+ retained tiles) in `< 150 ms`. */
   restoreGpuResources(hairlineCutoff = HAIRLINE_LWT_MAX_01MM): boolean {
-    if (this.disposed) return false;
-    const needsRebuildForContext = this.contextGenBuilt !== this.ctx.getContextGeneration();
+    if (this._disposed) return false;
+    const needsRebuildForContext = this._contextGenBuilt !== this._ctx.getContextGeneration();
     if (needsRebuildForContext) {
-      this.invalidateForContextLoss();
+      this._invalidateForContextLoss();
     }
 
-    if (!this.resident) {
-      this.allocateCoreHandles();
+    if (!this._resident) {
+      this._allocateCoreHandles();
     }
 
-    const base = this.retainedBasePayload;
+    const base = this._retainedBasePayload;
     if (!base) {
-      this.sceneGen += 1;
+      this._sceneGen += 1;
       return true;
     }
 
-    const savedLayerMask = new Uint32Array(this.layerMaskWords);
-    const savedTiles = Array.from(this.retainedTilePayloads.entries());
+    const savedLayerMask = new Uint32Array(this._layerMaskWords);
+    const savedTiles = Array.from(this._retainedTilePayloads.entries());
 
     this.uploadBaseScene(base, hairlineCutoff, true);
 
     // Restore runtime layer visibility mask modified by user prior to eviction/context-loss.
-    this.layerMaskWords.set(savedLayerMask);
-    if (this.layerUbo) {
-      const gl = this.ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this.layerUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.layerMaskWords);
+    this._layerMaskWords.set(savedLayerMask);
+    if (this._layerUbo) {
+      const gl = this._ctx.gl;
+      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this._layerMaskWords);
       gl.bindBuffer(gl.UNIFORM_BUFFER, null);
     }
 
     for (const [tileId, tilePayload] of savedTiles) {
       this.mountTile(tileId, tilePayload, hairlineCutoff);
     }
-    this.sceneGen += 1;
+    this._sceneGen += 1;
     return true;
   }
 
   dispose(): void {
-    if (this.disposed) return;
+    if (this._disposed) return;
     this.evictGpuResources();
-    this.disposed = true;
-    this.knownRasterBytesByHash.clear();
-    this.retainedBasePayload = null;
-    this.retainedTilePayloads.clear();
-    this.viewports = [];
-    this.viewportById.clear();
+    this._disposed = true;
+    this._knownRasterBytesByHash.clear();
+    this._retainedBasePayload = null;
+    this._retainedTilePayloads.clear();
+    this._viewports = [];
+    this._viewportById.clear();
     this.images = [];
     this.rasterBindings = {};
     this.pass2Batches = [];
@@ -1723,48 +1623,48 @@ let nextRendererInstanceId = 1;
  *   (strictly 1 `WebGL2RenderingContext` total across the entire application!).
  */
 export class XCadWebGL2Renderer {
-  private readonly gl: WebGL2RenderingContext;
-  private readonly ctx: SharedGpuContext;
-  private readonly ownsSharedContext: boolean;
-  private readonly resourcePool: GpuResourcePool | null;
-  private readonly defaultSceneKey: string;
-  private disposed = false;
+  private readonly _gl: WebGL2RenderingContext;
+  private readonly _ctx: SharedGpuContext;
+  private readonly _ownsSharedContext: boolean;
+  private readonly _resourcePool: GpuResourcePool | null;
+  private readonly _defaultSceneKey: string;
+  private _disposed = false;
 
-  private theme: BackgroundTheme;
-  private showLineweight: boolean;
-  private lineweightScale: number;
-  private showText: boolean;
+  private _theme: BackgroundTheme;
+  private _showLineweight: boolean;
+  private _lineweightScale: number;
+  private _showText: boolean;
 
-  private activeScene: SceneGpuResident;
-  private readonly ownedScenes = new Map<string, SceneGpuResident>();
-  private readonly rteToClipMat = new Float32Array(9);
-  private readonly alignedRteToClipMat = new Float32Array(9);
-  private readonly rectClipScratch = new Float32Array(8);
-  private frameCounter = 1;
-  private pendingHotspotUnionExtents: [number, number, number, number] | null = null;
-  private pendingHotspotSyncFallbackRgba: Uint8Array | null = null;
-  private hotspotScanToken = 0;
-  private pendingHotspotToken = 0;
-  private compareCoverageCacheHits = 0;
+  private _activeScene: SceneGpuResident;
+  private readonly _ownedScenes = new Map<string, SceneGpuResident>();
+  private readonly _rteToClipMat = new Float32Array(9);
+  private readonly _alignedRteToClipMat = new Float32Array(9);
+  private readonly _rectClipScratch = new Float32Array(8);
+  private _frameCounter = 1;
+  private _pendingHotspotUnionExtents: [number, number, number, number] | null = null;
+  private _pendingHotspotSyncFallbackRgba: Uint8Array | null = null;
+  private _hotspotScanToken = 0;
+  private _pendingHotspotToken = 0;
+  private _compareCoverageCacheHits = 0;
 
   // Bounded scratch buffer for streaming text vertices (never grows unbounded).
-  private textScratchBytes = new ArrayBuffer(64 * 1024);
+  private _textScratchBytes = new ArrayBuffer(64 * 1024);
 
-  private onGlyphAtlasInvalidated: (() => void) | null = null;
-  private unsubscribeAtlas: (() => void) | null = null;
-  private unsubscribeContextLost: (() => void) | null = null;
-  private unsubscribeContextRestored: (() => void) | null = null;
-  private unsubscribeSharedBytes: (() => void) | null = null;
+  private _onGlyphAtlasInvalidated: (() => void) | null = null;
+  private _unsubscribeAtlas: (() => void) | null = null;
+  private _unsubscribeContextLost: (() => void) | null = null;
+  private _unsubscribeContextRestored: (() => void) | null = null;
+  private _unsubscribeSharedBytes: (() => void) | null = null;
 
   constructor(glOrCtx: WebGL2RenderingContext | SharedGpuContext, options: RendererOptions = {}) {
     if (options.sharedContext) {
-      this.ctx = options.sharedContext;
-      this.ownsSharedContext = false;
+      this._ctx = options.sharedContext;
+      this._ownsSharedContext = false;
     } else if (glOrCtx instanceof SharedGpuContext) {
-      this.ctx = glOrCtx;
-      this.ownsSharedContext = false;
+      this._ctx = glOrCtx;
+      this._ownsSharedContext = false;
     } else {
-      this.ctx = new SharedGpuContext(glOrCtx, {
+      this._ctx = new SharedGpuContext(glOrCtx, {
         ...(options.fontFamily !== undefined ? { fontFamily: options.fontFamily } : {}),
         ...(options.preserveDrawingBuffer !== undefined
           ? { preserveDrawingBuffer: options.preserveDrawingBuffer }
@@ -1773,179 +1673,179 @@ export class XCadWebGL2Renderer {
           ? { loseContextOnDispose: options.loseContextOnDispose }
           : {}),
       });
-      this.ownsSharedContext = true;
+      this._ownsSharedContext = true;
     }
 
-    this.gl = this.ctx.gl;
-    this.resourcePool = options.resourcePool ?? null;
-    this.theme = options.theme ?? 'dark';
-    this.showLineweight = options.showLineweight ?? true;
-    this.lineweightScale = Math.min(3.0, Math.max(0.5, options.lineweightScale ?? 1.0));
-    this.showText = options.showText ?? true;
+    this._gl = this._ctx.gl;
+    this._resourcePool = options.resourcePool ?? null;
+    this._theme = options.theme ?? 'dark';
+    this._showLineweight = options.showLineweight ?? true;
+    this._lineweightScale = Math.min(3.0, Math.max(0.5, options.lineweightScale ?? 1.0));
+    this._showText = options.showText ?? true;
 
-    if (this.resourcePool) {
-      this.unsubscribeSharedBytes = this.ctx.onSharedBytesChanged((key, bytes) => {
-        this.resourcePool?.trackSharedBytes(key, bytes);
+    if (this._resourcePool) {
+      this._unsubscribeSharedBytes = this._ctx.onSharedBytesChanged((key, bytes) => {
+        this._resourcePool?.trackSharedBytes(key, bytes);
       });
     }
 
-    this.unsubscribeAtlas = this.ctx.onGlyphAtlasInvalidated(() => {
-      if (!this.disposed) {
-        this.ctx.invalidateCompareCoverageCache();
-        for (const scene of this.ownedScenes.values()) {
-          scene.textCacheKey = null;
-          scene.textCacheSlices.clear();
+    this._unsubscribeAtlas = this._ctx.onGlyphAtlasInvalidated(() => {
+      if (!this._disposed) {
+        this._ctx.invalidateCompareCoverageCache();
+        for (const scene of this._ownedScenes.values()) {
+          scene._textCacheKey = null;
+          scene._textCacheSlices.clear();
         }
-        this.onGlyphAtlasInvalidated?.();
+        this._onGlyphAtlasInvalidated?.();
       }
     });
 
-    this.unsubscribeContextLost = this.ctx.onContextLost(() => {
-      if (!this.disposed) {
-        this.ctx.invalidateCompareCoverageCache();
-        this.pendingHotspotUnionExtents = null;
-        this.pendingHotspotSyncFallbackRgba = null;
-        this.pendingHotspotToken = 0;
-        for (const scene of this.ownedScenes.values()) {
-          scene.invalidateForContextLoss();
+    this._unsubscribeContextLost = this._ctx.onContextLost(() => {
+      if (!this._disposed) {
+        this._ctx.invalidateCompareCoverageCache();
+        this._pendingHotspotUnionExtents = null;
+        this._pendingHotspotSyncFallbackRgba = null;
+        this._pendingHotspotToken = 0;
+        for (const scene of this._ownedScenes.values()) {
+          scene._invalidateForContextLoss();
         }
       }
     });
 
-    this.unsubscribeContextRestored = this.ctx.onContextRestored(() => {
-      if (!this.disposed) {
-        this.ctx.invalidateCompareCoverageCache();
-        const curGen = this.ctx.getContextGeneration();
-        for (const scene of this.ownedScenes.values()) {
+    this._unsubscribeContextRestored = this._ctx.onContextRestored(() => {
+      if (!this._disposed) {
+        this._ctx.invalidateCompareCoverageCache();
+        const curGen = this._ctx.getContextGeneration();
+        for (const scene of this._ownedScenes.values()) {
           if (scene.getContextGenerationBuilt() !== curGen) {
-            scene.invalidateForContextLoss();
+            scene._invalidateForContextLoss();
           }
         }
-        this.activeScene.restoreGpuResources(computeHairlineCutoff01mm(this.lineweightScale));
+        this._activeScene.restoreGpuResources(computeHairlineCutoff01mm(this._lineweightScale));
       }
     });
 
-    this.defaultSceneKey = `__default__:${nextRendererInstanceId++}`;
-    const defaultScene = new SceneGpuResident(this.defaultSceneKey, this.ctx, (key) => {
-      this.resourcePool?.notifySceneBytesChanged(key);
+    this._defaultSceneKey = `__default__:${nextRendererInstanceId++}`;
+    const defaultScene = new SceneGpuResident(this._defaultSceneKey, this._ctx, (key) => {
+      this._resourcePool?.notifySceneBytesChanged(key);
     });
-    this.ownedScenes.set(this.defaultSceneKey, defaultScene);
-    this.activeScene = defaultScene;
-    this.resourcePool?.registerScene(defaultScene, true);
+    this._ownedScenes.set(this._defaultSceneKey, defaultScene);
+    this._activeScene = defaultScene;
+    this._resourcePool?.registerScene(defaultScene, true);
   }
 
   getDefaultSceneKey(): string {
-    return this.defaultSceneKey;
+    return this._defaultSceneKey;
   }
 
   getSharedGpuContext(): SharedGpuContext {
-    return this.ctx;
+    return this._ctx;
   }
 
   getResourcePool(): GpuResourcePool | null {
-    return this.resourcePool;
+    return this._resourcePool;
   }
 
   getActiveScene(): SceneGpuResident {
-    return this.activeScene;
+    return this._activeScene;
   }
 
   getFrameCounter(): number {
-    return this.frameCounter;
+    return this._frameCounter;
   }
 
   /** Gets or creates a named `SceneGpuResident` for multi-tab/multi-layout switching on the same WebGL2 context. */
   getOrCreateScene(sceneKey: string): SceneGpuResident {
-    if (this.disposed) {
+    if (this._disposed) {
       throw new Error('XCadWebGL2Renderer has been disposed');
     }
-    let scene = this.ownedScenes.get(sceneKey) ?? this.resourcePool?.getScene<SceneGpuResident>(sceneKey) ?? null;
+    let scene = this._ownedScenes.get(sceneKey) ?? this._resourcePool?.getScene<SceneGpuResident>(sceneKey) ?? null;
     if (!scene) {
-      scene = new SceneGpuResident(sceneKey, this.ctx, (key) => {
-        this.resourcePool?.notifySceneBytesChanged(key);
+      scene = new SceneGpuResident(sceneKey, this._ctx, (key) => {
+        this._resourcePool?.notifySceneBytesChanged(key);
       });
-      this.ownedScenes.set(sceneKey, scene);
-      this.resourcePool?.registerScene(scene, false);
+      this._ownedScenes.set(sceneKey, scene);
+      this._resourcePool?.registerScene(scene, false);
     }
     return scene;
   }
 
   /** Switches active scene in `< 16 ms` (zero VBO re-upload when hot; auto-restores if LRU-evicted or context-lost). */
   setActiveScene(sceneKey: string): SceneGpuResident {
-    if (this.disposed) {
+    if (this._disposed) {
       throw new Error('XCadWebGL2Renderer has been disposed');
     }
     const scene = this.getOrCreateScene(sceneKey);
-    this.activeScene = scene;
-    const cutoff = computeHairlineCutoff01mm(this.lineweightScale);
-    const needsContextRestore = scene.getContextGenerationBuilt() !== this.ctx.getContextGeneration();
+    this._activeScene = scene;
+    const cutoff = computeHairlineCutoff01mm(this._lineweightScale);
+    const needsContextRestore = scene.getContextGenerationBuilt() !== this._ctx.getContextGeneration();
     if (needsContextRestore) {
-      scene.invalidateForContextLoss();
+      scene._invalidateForContextLoss();
     }
-    if (this.resourcePool) {
-      this.resourcePool.activateScene(sceneKey);
+    if (this._resourcePool) {
+      this._resourcePool.activateScene(sceneKey);
     }
-    if (!scene.isGpuResident() || scene.getContextGenerationBuilt() !== this.ctx.getContextGeneration()) {
+    if (!scene.isGpuResident() || scene.getContextGenerationBuilt() !== this._ctx.getContextGeneration()) {
       scene.restoreGpuResources(cutoff);
-      this.resourcePool?.notifySceneBytesChanged(sceneKey);
+      this._resourcePool?.notifySceneBytesChanged(sceneKey);
     } else {
-      scene.reBucketHairlinesIfNeeded(cutoff);
+      scene._reBucketHairlinesIfNeeded(cutoff);
     }
     return scene;
   }
 
   removeScene(sceneKey: string): void {
-    const scene = this.ownedScenes.get(sceneKey);
+    const scene = this._ownedScenes.get(sceneKey);
     if (!scene) return;
-    if (this.resourcePool) {
-      this.resourcePool.removeScene(sceneKey);
+    if (this._resourcePool) {
+      this._resourcePool.removeScene(sceneKey);
     } else {
       scene.dispose();
     }
-    this.ownedScenes.delete(sceneKey);
-    if (this.activeScene === scene) {
-      const fallback = this.getOrCreateScene(this.defaultSceneKey);
-      this.activeScene = fallback;
+    this._ownedScenes.delete(sceneKey);
+    if (this._activeScene === scene) {
+      const fallback = this.getOrCreateScene(this._defaultSceneKey);
+      this._activeScene = fallback;
     }
   }
 
   /** Returns the total number of live WebGL2 handles owned by this renderer (must be `0` after `dispose()`). */
   getAllocatedResourceCount(): number {
-    let total = this.ownsSharedContext ? this.ctx.getAllocatedResourceCount() : 0;
-    for (const scene of this.ownedScenes.values()) {
+    let total = this._ownsSharedContext ? this._ctx.getAllocatedResourceCount() : 0;
+    for (const scene of this._ownedScenes.values()) {
       total += scene.getAllocatedResourceCount();
     }
     return total;
   }
 
   isDisposed(): boolean {
-    return this.disposed;
+    return this._disposed;
   }
 
   setTheme(theme: BackgroundTheme): void {
-    this.theme = theme;
+    this._theme = theme;
   }
 
   getTheme(): BackgroundTheme {
-    return this.theme;
+    return this._theme;
   }
 
   setShowLineweight(show: boolean): void {
-    this.showLineweight = show;
+    this._showLineweight = show;
   }
 
   getShowLineweight(): boolean {
-    return this.showLineweight;
+    return this._showLineweight;
   }
 
   /** Live drag update (`0.00 ms`, updates `u_lwtScale` only — zero VBO rebuild!). */
   setLineweightScale(factor: number): void {
     if (!Number.isFinite(factor)) return;
-    this.lineweightScale = Math.min(3.0, Math.max(0.5, factor));
+    this._lineweightScale = Math.min(3.0, Math.max(0.5, factor));
   }
 
   getLineweightScale(): number {
-    return this.lineweightScale;
+    return this._lineweightScale;
   }
 
   /**
@@ -1953,98 +1853,98 @@ export class XCadWebGL2Renderer {
    * crosses a populated hairline tier! Keeps `effLwt <= 25` on 2-vertex `gl.LINES` fast path.
    */
   commitLineweightScale(): boolean {
-    if (this.disposed) return false;
-    const cutoff = computeHairlineCutoff01mm(this.lineweightScale);
-    return this.activeScene.reBucketHairlinesIfNeeded(cutoff);
+    if (this._disposed) return false;
+    const cutoff = computeHairlineCutoff01mm(this._lineweightScale);
+    return this._activeScene._reBucketHairlinesIfNeeded(cutoff);
   }
 
   /** Toggles both Pass-2 `TXT0` rendering AND `u_showText` SHX `LINE_FLAG_GLYPH_STROKE` culling (`0.00 ms`). */
   setShowText(visible: boolean): void {
-    this.showText = visible;
+    this._showText = visible;
   }
 
   getShowText(): boolean {
-    return this.showText;
+    return this._showText;
   }
 
   hasTextContent(): boolean {
-    return this.activeScene.hasTextContent();
+    return this._activeScene.hasTextContent();
   }
 
   setOnGlyphAtlasInvalidated(cb: (() => void) | null): void {
-    this.onGlyphAtlasInvalidated = cb;
+    this._onGlyphAtlasInvalidated = cb;
   }
 
   /** Registers a dynamic WebFont CSS family for a canonical CAD font family (hot-swaps cached glyphs). */
   registerWebFontFamily(canonicalName: string, cssFamily: string): void {
-    if (!this.disposed) {
-      this.ctx.registerWebFontFamily(canonicalName, cssFamily);
+    if (!this._disposed) {
+      this._ctx.registerWebFontFamily(canonicalName, cssFamily);
     }
   }
 
   resetGlyphAtlas(): void {
-    if (!this.disposed) {
-      this.ctx.glyphAtlas.reset();
-      this.ctx.invalidateCompareCoverageCache();
-      for (const scene of this.ownedScenes.values()) {
-        scene.textCacheKey = null;
-        scene.textCacheSlices.clear();
+    if (!this._disposed) {
+      this._ctx.glyphAtlas.reset();
+      this._ctx.invalidateCompareCoverageCache();
+      for (const scene of this._ownedScenes.values()) {
+        scene._textCacheKey = null;
+        scene._textCacheSlices.clear();
       }
     }
   }
 
   setLayerVisibility(layerId: number, visible: boolean, sceneKey?: string): void {
-    if (this.disposed) return;
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    if (this._disposed) return;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     target?.setLayerVisibility(layerId, visible);
   }
 
   setAllLayersVisibility(visible: boolean, sceneKey?: string): void {
-    if (this.disposed) return;
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    if (this._disposed) return;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     target?.setAllLayersVisibility(visible);
   }
 
   getLayerVisibleBitset(sceneKey?: string): Uint32Array | null {
-    if (this.disposed) return null;
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    if (this._disposed) return null;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     return target ? target.getLayerVisibleBitset() : null;
   }
 
   setLayerVisibleBitset(words: Uint32Array, sceneKey?: string): void {
-    if (this.disposed) return;
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    if (this._disposed) return;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     target?.setLayerVisibleBitset(words);
   }
 
   /** Uploads a validated/indexed `XCF Raw(0)` payload into the active (or specified) scene. */
   uploadScene(indexed: XcfIndexedPayload, sceneKey?: string, activate = true): void {
-    if (this.disposed) {
+    if (this._disposed) {
       throw new Error('XCadWebGL2Renderer has been disposed');
     }
     const target = sceneKey
       ? activate
         ? this.setActiveScene(sceneKey)
         : this.getOrCreateScene(sceneKey)
-      : this.activeScene;
-    target.uploadBaseScene(indexed, computeHairlineCutoff01mm(this.lineweightScale));
+      : this._activeScene;
+    target.uploadBaseScene(indexed, computeHairlineCutoff01mm(this._lineweightScale));
   }
 
   /** Mounts a validated `ProgressiveTile(2)` into an independent `TileGpuSlot` on the active (or specified) scene. */
   mountTile(tileId: number, indexedTile: XcfIndexedPayload, sceneKey?: string): void {
-    if (this.disposed) return;
-    const target = sceneKey ? this.getOrCreateScene(sceneKey) : this.activeScene;
-    target.mountTile(tileId, indexedTile, computeHairlineCutoff01mm(this.lineweightScale));
+    if (this._disposed) return;
+    const target = sceneKey ? this.getOrCreateScene(sceneKey) : this._activeScene;
+    target.mountTile(tileId, indexedTile, computeHairlineCutoff01mm(this._lineweightScale));
   }
 
   unmountTile(tileId: number, sceneKey?: string): void {
-    if (this.disposed) return;
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    if (this._disposed) return;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     target?.unmountTile(tileId);
   }
 
   updateRasterBindings(newBindings: Readonly<Record<string, string>>, sceneKey?: string): string[] {
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     if (!target) return [];
     return target.updateRasterBindings(newBindings);
   }
@@ -2057,7 +1957,7 @@ export class XCadWebGL2Renderer {
       | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
     sceneKey?: string,
   ): void {
-    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    const target = sceneKey ? this._ownedScenes.get(sceneKey) : this._activeScene;
     target?.uploadImageTexture(assetHashHex, source);
   }
 
@@ -2074,20 +1974,20 @@ export class XCadWebGL2Renderer {
     const scene =
       typeof sceneOrKey === 'string'
         ? this.getOrCreateScene(sceneOrKey)
-        : sceneOrKey ?? this.activeScene;
+        : sceneOrKey ?? this._activeScene;
 
-    const cutoff = computeHairlineCutoff01mm(this.lineweightScale);
-    this.resourcePool?.pinScene(scene.sceneKey);
+    const cutoff = computeHairlineCutoff01mm(this._lineweightScale);
+    this._resourcePool?.pinScene(scene.sceneKey);
     try {
-      if (!scene.isGpuResident() || scene.getContextGenerationBuilt() !== this.ctx.getContextGeneration()) {
+      if (!scene.isGpuResident() || scene.getContextGenerationBuilt() !== this._ctx.getContextGeneration()) {
         scene.restoreGpuResources(cutoff);
       } else {
-        scene.reBucketHairlinesIfNeeded(cutoff);
+        scene._reBucketHairlinesIfNeeded(cutoff);
       }
 
       const thumbCam = new CadCamera();
       thumbCam.setViewport(width, height, 1);
-      const base = scene.getRetainedBasePayload();
+      const base = scene._getRetainedBasePayload();
       if (base) {
         thumbCam.setOrigin(base.head.originF64);
         thumbCam.fitExtents(extents ?? base.head.wcsExtents, 0.06);
@@ -2101,15 +2001,15 @@ export class XCadWebGL2Renderer {
         thumbCam.scale = scene.camera.scale;
       }
 
-      return await this.ctx.renderThumbnailToBitmap(
+      return await this._ctx.renderThumbnailToBitmap(
         (fbo, w, h) => {
-          this.renderSceneToTargetFbo(scene, thumbCam, fbo, w, h, false);
+          this._renderSceneToTargetFbo(scene, thumbCam, fbo, w, h, false);
         },
         width,
         height,
       );
     } finally {
-      this.resourcePool?.unpinScene(scene.sceneKey);
+      this._resourcePool?.unpinScene(scene.sceneKey);
     }
   }
 
@@ -2130,7 +2030,7 @@ export class XCadWebGL2Renderer {
     height: number,
     options: CaptureSceneRenderOptions = {},
   ): { width: number; height: number; samples: number; pixels: Uint8ClampedArray } {
-    if (this.disposed || this.ctx.isContextLost()) {
+    if (this._disposed || this._ctx.isContextLost()) {
       throw new Error('XCadWebGL2Renderer is unavailable for capture');
     }
 
@@ -2162,9 +2062,9 @@ export class XCadWebGL2Renderer {
       if (!options.plottableOnly) {
         return fn();
       }
-      const savedMask = new Uint32Array(scene.layerMaskWords);
+      const savedMask = new Uint32Array(scene._layerMaskWords);
       const filteredMask = new Uint32Array(savedMask);
-      const layers = scene.getRetainedBasePayload()?.layers ?? [];
+      const layers = scene._getRetainedBasePayload()?.layers ?? [];
       for (const lyr of layers) {
         if (!lyr.plottable) {
           const id = lyr.layerId & 0xffff;
@@ -2181,7 +2081,7 @@ export class XCadWebGL2Renderer {
       }
     };
 
-    const gl = this.gl;
+    const gl = this._gl;
     const makeTransientRgbaTex = (w: number, h: number): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
       const tex = gl.createTexture();
       const fbo = gl.createFramebuffer();
@@ -2219,27 +2119,27 @@ export class XCadWebGL2Renderer {
     };
 
     let usedOverlayComposite = false;
-    const result = this.ctx.withTransientCaptureFbo(width, height, options.samples, (targetFbo, w, h) => {
+    const result = this._ctx.withTransientCaptureFbo(width, height, options.samples, (targetFbo, w, h) => {
       const capCam = buildCaptureCamera(w, h);
       const effDpr = Math.max(1, w / Math.max(1, options.logicalViewportWidth ?? camera.viewportWidth));
 
       // Compare Diff capture (color & monochrome): isolate temporary compare textures so main compare cache & VRAM pool are untouched.
       if (compareMode === 'diff' && options.diffConfig) {
         const diffCfg = options.diffConfig;
-        const sceneA = this.ensureSceneReadyForComposite(diffCfg.baseSceneKey);
-        const sceneB = this.ensureSceneReadyForComposite(diffCfg.targetSceneKey);
+        const sceneA = this._ensureSceneReadyForComposite(diffCfg.baseSceneKey);
+        const sceneB = this._ensureSceneReadyForComposite(diffCfg.targetSceneKey);
         if (sceneA && sceneB) {
-          const progs = this.ctx.ensureComparePrograms();
+          const progs = this._ctx.ensureComparePrograms();
           let tmpA: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
           let tmpB: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
           try {
             tmpA = makeTransientRgbaTex(w, h);
             tmpB = makeTransientRgbaTex(w, h);
-            const originA: [number, number] = sceneA.getRetainedBasePayload()?.head.originF64 ?? [
+            const originA: [number, number] = sceneA._getRetainedBasePayload()?.head.originF64 ?? [
               capCam.originX,
               capCam.originY,
             ];
-            const originB: [number, number] = sceneB.getRetainedBasePayload()?.head.originF64 ?? [
+            const originB: [number, number] = sceneB._getRetainedBasePayload()?.head.originF64 ?? [
               sceneB.camera.originX,
               sceneB.camera.originY,
             ];
@@ -2248,17 +2148,17 @@ export class XCadWebGL2Renderer {
               originA,
               originA,
               createIdentityAlignment(),
-              this.rteToClipMat,
+              this._rteToClipMat,
             );
             withPlottableMask(sceneA, () => {
-              this.renderSceneToTargetFbo(sceneA, capCam, targetFbo, w, h, false, {
+              this._renderSceneToTargetFbo(sceneA, capCam, targetFbo, w, h, false, {
                 renderMode: 'coverage-diff',
                 clearColor: TRANSPARENT_CLEAR_RGBA,
                 rteToClipOverride: matA,
                 effectiveDpr: effDpr,
               });
             });
-            this.disableClip();
+            this._disableClip();
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, targetFbo);
             gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpA.fbo);
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
@@ -2268,10 +2168,10 @@ export class XCadWebGL2Renderer {
               originA,
               originB,
               diffCfg.alignment,
-              this.alignedRteToClipMat,
+              this._alignedRteToClipMat,
             );
             withPlottableMask(sceneB, () => {
-              this.renderSceneToTargetFbo(sceneB, capCam, targetFbo, w, h, false, {
+              this._renderSceneToTargetFbo(sceneB, capCam, targetFbo, w, h, false, {
                 renderMode: 'coverage-diff',
                 clearColor: TRANSPARENT_CLEAR_RGBA,
                 rteToClipOverride: matB,
@@ -2281,7 +2181,7 @@ export class XCadWebGL2Renderer {
                 skipGlyphFrameTick: true,
               });
             });
-            this.disableClip();
+            this._disableClip();
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, targetFbo);
             gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpB.fbo);
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
@@ -2289,7 +2189,7 @@ export class XCadWebGL2Renderer {
             const bg: readonly [number, number, number, number] =
               monochrome || paperThemeOverride === 'light'
                 ? [1, 1, 1, 1]
-                : this.getThemeBackgroundRgba();
+                : this._getThemeBackgroundRgba();
             const added: readonly [number, number, number, number] = monochrome
               ? [0.06, 0.06, 0.06, 1]
               : (diffCfg.palette?.addedRgba ?? DEFAULT_DIFF_PALETTE.addedRgba);
@@ -2302,7 +2202,7 @@ export class XCadWebGL2Renderer {
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
             gl.viewport(0, 0, w, h);
-            this.disableClip();
+            this._disableClip();
             gl.disable(gl.DEPTH_TEST);
             gl.depthMask(false);
             gl.disable(gl.BLEND);
@@ -2352,7 +2252,7 @@ export class XCadWebGL2Renderer {
       if (compareMode === 'overlay' && options.overlayConfig) {
         usedOverlayComposite = true;
         const overlayCfg = options.overlayConfig;
-        const progs = this.ctx.ensureComparePrograms();
+        const progs = this._ctx.ensureComparePrograms();
         let tmpScratch: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
         let tmpAccum: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
         try {
@@ -2361,17 +2261,17 @@ export class XCadWebGL2Renderer {
           const bg: readonly [number, number, number, number] =
             monochrome || paperThemeOverride === 'light'
               ? [1, 1, 1, 1]
-              : this.getThemeBackgroundRgba();
+              : this._getThemeBackgroundRgba();
           gl.bindFramebuffer(gl.FRAMEBUFFER, tmpAccum.fbo);
           gl.viewport(0, 0, w, h);
-          this.disableClip();
+          this._disableClip();
           gl.colorMask(true, true, true, true);
           gl.clearColor(bg[0], bg[1], bg[2], 1.0);
           gl.clear(gl.COLOR_BUFFER_BIT);
 
           const baseSheet = overlayCfg.sheets[0];
-          const baseScene = baseSheet ? this.ensureSceneReadyForComposite(baseSheet.sceneKey) : null;
-          const originA: [number, number] = baseScene?.getRetainedBasePayload()?.head.originF64 ?? [
+          const baseScene = baseSheet ? this._ensureSceneReadyForComposite(baseSheet.sceneKey) : null;
+          const originA: [number, number] = baseScene?._getRetainedBasePayload()?.head.originF64 ?? [
             capCam.originX,
             capCam.originY,
           ];
@@ -2381,9 +2281,9 @@ export class XCadWebGL2Renderer {
           for (let k = 0; k < maxSheets; k += 1) {
             const sheetCfg = overlayCfg.sheets[k]!;
             if (!sheetCfg.visible || sheetCfg.opacity <= 0.001) continue;
-            const scene = this.ensureSceneReadyForComposite(sheetCfg.sceneKey);
+            const scene = this._ensureSceneReadyForComposite(sheetCfg.sceneKey);
             if (!scene) continue;
-            const originK: [number, number] = scene.getRetainedBasePayload()?.head.originF64 ?? [
+            const originK: [number, number] = scene._getRetainedBasePayload()?.head.originF64 ?? [
               scene.camera.originX,
               scene.camera.originY,
             ];
@@ -2394,18 +2294,18 @@ export class XCadWebGL2Renderer {
                     originA,
                     originA,
                     createIdentityAlignment(),
-                    this.rteToClipMat,
+                    this._rteToClipMat,
                   )
                 : computeAlignedRteToClipMatrix3(
                     capCam,
                     originA,
                     originK,
                     sheetCfg.alignment,
-                    this.alignedRteToClipMat,
+                    this._alignedRteToClipMat,
                   );
 
             withPlottableMask(scene, () => {
-              this.renderSceneToTargetFbo(scene, capCam, targetFbo, w, h, false, {
+              this._renderSceneToTargetFbo(scene, capCam, targetFbo, w, h, false, {
                 renderMode: 'normal',
                 clearColor: TRANSPARENT_CLEAR_RGBA,
                 wipeoutEraseAlpha: k > 0,
@@ -2425,14 +2325,14 @@ export class XCadWebGL2Renderer {
                 skipGlyphFrameTick: k > 0,
               });
             });
-            this.disableClip();
+            this._disableClip();
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, targetFbo);
             gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpScratch.fbo);
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, tmpAccum.fbo);
             gl.viewport(0, 0, w, h);
-            this.disableClip();
+            this._disableClip();
             gl.disable(gl.DEPTH_TEST);
             gl.depthMask(false);
             gl.enable(gl.BLEND);
@@ -2483,10 +2383,10 @@ export class XCadWebGL2Renderer {
 
       // Single-scene capture (color or monochrome CAD plot style).
       const targetScene = options.sceneKey
-        ? this.ensureSceneReadyForComposite(options.sceneKey) ?? this.activeScene
-        : this.ensureSceneReadyForComposite(this.activeScene.sceneKey) ?? this.activeScene;
+        ? this._ensureSceneReadyForComposite(options.sceneKey) ?? this._activeScene
+        : this._ensureSceneReadyForComposite(this._activeScene.sceneKey) ?? this._activeScene;
       withPlottableMask(targetScene, () => {
-        this.renderSceneToTargetFbo(targetScene, capCam, targetFbo, w, h, false, {
+        this._renderSceneToTargetFbo(targetScene, capCam, targetFbo, w, h, false, {
           paperThemeOverride,
           monochrome,
           effectiveDpr: effDpr,
@@ -2517,7 +2417,7 @@ export class XCadWebGL2Renderer {
         const bgRgba =
           monochrome || paperThemeOverride === 'light'
             ? [1, 1, 1, 1]
-            : this.getThemeBackgroundRgba();
+            : this._getThemeBackgroundRgba();
         const bgR = Math.round(bgRgba[0]! * 255);
         const bgG = Math.round(bgRgba[1]! * 255);
         const bgB = Math.round(bgRgba[2]! * 255);
@@ -2541,13 +2441,13 @@ export class XCadWebGL2Renderer {
     return result;
   }
 
-  private disableClip(): void {
-    const gl = this.gl;
+  private _disableClip(): void {
+    const gl = this._gl;
     gl.disable(gl.SCISSOR_TEST);
     gl.disable(gl.STENCIL_TEST);
   }
 
-  private activateViewportClip(
+  private _activateViewportClip(
     scene: SceneGpuResident,
     vp: XcfViewportMeta,
     camera: CadCamera,
@@ -2557,12 +2457,12 @@ export class XCadWebGL2Renderer {
     restoreDepthMask: boolean,
     rotationSin = 0,
   ): { visible: boolean; stencilActive: boolean } {
-    const gl = this.gl;
+    const gl = this._gl;
 
     if (
       vp.clipVertCount >= 3 &&
-      vp.clipVertStart + vp.clipVertCount <= scene.clipVertCount &&
-      scene.clipVao
+      vp.clipVertStart + vp.clipVertCount <= scene._clipVertCount &&
+      scene._clipVao
     ) {
       gl.disable(gl.SCISSOR_TEST);
       gl.disable(gl.STENCIL_TEST);
@@ -2578,9 +2478,9 @@ export class XCadWebGL2Renderer {
       gl.stencilFunc(gl.ALWAYS, 0, 0x01);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
 
-      gl.useProgram(this.ctx.clipProg.program);
-      gl.uniformMatrix3fv(this.ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.bindVertexArray(scene.clipVao);
+      gl.useProgram(this._ctx.clipProg.program);
+      gl.uniformMatrix3fv(this._ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+      gl.bindVertexArray(scene._clipVao);
       gl.drawArrays(gl.TRIANGLE_FAN, vp.clipVertStart, vp.clipVertCount);
       gl.bindVertexArray(null);
 
@@ -2600,18 +2500,18 @@ export class XCadWebGL2Renderer {
       const halfH = vp.paperSize[1] * 0.5;
       const cx = vp.paperCenterRte[0];
       const cy = vp.paperCenterRte[1];
-      this.rectClipScratch[0] = cx - halfW;
-      this.rectClipScratch[1] = cy - halfH;
-      this.rectClipScratch[2] = cx + halfW;
-      this.rectClipScratch[3] = cy - halfH;
-      this.rectClipScratch[4] = cx + halfW;
-      this.rectClipScratch[5] = cy + halfH;
-      this.rectClipScratch[6] = cx - halfW;
-      this.rectClipScratch[7] = cy + halfH;
+      this._rectClipScratch[0] = cx - halfW;
+      this._rectClipScratch[1] = cy - halfH;
+      this._rectClipScratch[2] = cx + halfW;
+      this._rectClipScratch[3] = cy - halfH;
+      this._rectClipScratch[4] = cx + halfW;
+      this._rectClipScratch[5] = cy + halfH;
+      this._rectClipScratch[6] = cx - halfW;
+      this._rectClipScratch[7] = cy + halfH;
 
-      const { vao, vbo } = this.ctx.ensureRectClipResources();
+      const { vao, vbo } = this._ctx.ensureRectClipResources();
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      gl.bufferData(gl.ARRAY_BUFFER, this.rectClipScratch, gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, this._rectClipScratch, gl.DYNAMIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
       gl.disable(gl.SCISSOR_TEST);
@@ -2628,8 +2528,8 @@ export class XCadWebGL2Renderer {
       gl.stencilFunc(gl.ALWAYS, 0, 0x01);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
 
-      gl.useProgram(this.ctx.clipProg.program);
-      gl.uniformMatrix3fv(this.ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+      gl.useProgram(this._ctx.clipProg.program);
+      gl.uniformMatrix3fv(this._ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
       gl.bindVertexArray(vao);
       gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
       gl.bindVertexArray(null);
@@ -2692,7 +2592,7 @@ export class XCadWebGL2Renderer {
     return { visible: true, stencilActive: false };
   }
 
-  private drawImageRecord(
+  private _drawImageRecord(
     scene: SceneGpuResident,
     img: XcfImageMeta,
     rteToClip: Float32Array,
@@ -2705,13 +2605,13 @@ export class XCadWebGL2Renderer {
     colorOverride: readonly [number, number, number, number] = ZERO_COLOR_OVERRIDE,
     monochrome = false,
   ): void {
-    const gl = this.gl;
+    const gl = this._gl;
     const hasClip =
       img.clipVertCount >= 3 &&
-      img.clipVertStart + img.clipVertCount <= scene.clipVertCount &&
-      scene.clipVao !== null;
+      img.clipVertStart + img.clipVertCount <= scene._clipVertCount &&
+      scene._clipVao !== null;
 
-    if (hasClip && scene.clipVao) {
+    if (hasClip && scene._clipVao) {
       // Clear ONLY stencil bit 0x02 (NEVER touch viewport bit 0x01!).
       gl.stencilMask(0x02);
       gl.clearStencil(0);
@@ -2725,9 +2625,9 @@ export class XCadWebGL2Renderer {
       gl.stencilFunc(gl.ALWAYS, 0, 0x02);
       gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
 
-      gl.useProgram(this.ctx.clipProg.program);
-      gl.uniformMatrix3fv(this.ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.bindVertexArray(scene.clipVao);
+      gl.useProgram(this._ctx.clipProg.program);
+      gl.uniformMatrix3fv(this._ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+      gl.bindVertexArray(scene._clipVao);
       gl.drawArrays(gl.TRIANGLE_FAN, img.clipVertStart, img.clipVertCount);
       gl.bindVertexArray(null);
 
@@ -2761,7 +2661,7 @@ export class XCadWebGL2Renderer {
     const p01x = ox + vx;
     const p01y = oy + vy;
 
-    if (texEntry && scene.imageQuadVao && scene.imageQuadVbo) {
+    if (texEntry && scene._imageQuadVao && scene._imageQuadVbo) {
       const quadVerts = new Float32Array([
         p00x, p00y, 0, 0,
         p10x, p10y, 1, 0,
@@ -2770,33 +2670,33 @@ export class XCadWebGL2Renderer {
         p11x, p11y, 1, 1,
         p01x, p01y, 0, 1,
       ]);
-      scene.uploadBufferData(gl.ARRAY_BUFFER, scene.imageQuadVbo, quadVerts, gl.DYNAMIC_DRAW);
+      scene._uploadBufferData(gl.ARRAY_BUFFER, scene._imageQuadVbo, quadVerts, gl.DYNAMIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
-      gl.useProgram(this.ctx.imageProg.program);
-      gl.uniformMatrix3fv(this.ctx.imageProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.uniform1ui(this.ctx.imageProg.uniforms['u_layerId'] ?? null, img.layerId);
-      gl.uniform1ui(this.ctx.imageProg.uniforms['u_orderAndFlags'] ?? null, img.orderAndFlags);
-      gl.uniform1f(this.ctx.imageProg.uniforms['u_alpha'] ?? null, img.alpha / 255);
-      gl.uniform1i(this.ctx.imageProg.uniforms['u_forceOpaque'] ?? null, isOpaquePass ? 1 : 0);
-      gl.uniform1i(this.ctx.imageProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 1 : 0);
-      gl.uniform1i(this.ctx.imageProg.uniforms['u_monochrome'] ?? null, monochrome ? 1 : 0);
+      gl.useProgram(this._ctx.imageProg.program);
+      gl.uniformMatrix3fv(this._ctx.imageProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+      gl.uniform1ui(this._ctx.imageProg.uniforms['u_layerId'] ?? null, img.layerId);
+      gl.uniform1ui(this._ctx.imageProg.uniforms['u_orderAndFlags'] ?? null, img.orderAndFlags);
+      gl.uniform1f(this._ctx.imageProg.uniforms['u_alpha'] ?? null, img.alpha / 255);
+      gl.uniform1i(this._ctx.imageProg.uniforms['u_forceOpaque'] ?? null, isOpaquePass ? 1 : 0);
+      gl.uniform1i(this._ctx.imageProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 1 : 0);
+      gl.uniform1i(this._ctx.imageProg.uniforms['u_monochrome'] ?? null, monochrome ? 1 : 0);
       gl.uniform4f(
-        this.ctx.imageProg.uniforms['u_colorOverride'] ?? null,
+        this._ctx.imageProg.uniforms['u_colorOverride'] ?? null,
         colorOverride[0],
         colorOverride[1],
         colorOverride[2],
         colorOverride[3],
       );
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texEntry.texture);
-      gl.uniform1i(this.ctx.imageProg.uniforms['u_imageTex'] ?? null, 0);
+      gl.bindTexture(gl.TEXTURE_2D, texEntry._texture);
+      gl.uniform1i(this._ctx.imageProg.uniforms['u_imageTex'] ?? null, 0);
 
-      gl.bindVertexArray(scene.imageQuadVao);
+      gl.bindVertexArray(scene._imageQuadVao);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       gl.bindVertexArray(null);
       gl.bindTexture(gl.TEXTURE_2D, null);
-    } else if (scene.placeholderLineVao && scene.placeholderLineVbo) {
+    } else if (scene._placeholderLineVao && scene._placeholderLineVbo) {
       // Missing image placeholder: 1 px outer frame + X diagonals using flatProg (stroke channel in coverage diff).
       const verts = new ArrayBuffer(12 * FLAT_VERTEX_STRIDE);
       const dv = new DataView(verts);
@@ -2833,34 +2733,30 @@ export class XCadWebGL2Renderer {
         dv.setUint32(v1 + 12, layerVp, true);
         dv.setUint32(v1 + 16, ord, true);
       }
-      scene.uploadBufferData(
+      scene._uploadBufferData(
         gl.ARRAY_BUFFER,
-        scene.placeholderLineVbo,
+        scene._placeholderLineVbo,
         new Uint8Array(verts),
         gl.DYNAMIC_DRAW,
       );
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
-      gl.useProgram(this.ctx.flatProg.program);
-      gl.uniformMatrix3fv(this.ctx.flatProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_lightBg'] ?? null, lightBg);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-      gl.uniform4f(this.ctx.flatProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-      gl.uniform1ui(this.ctx.flatProg.uniforms['u_activeViewportId'] ?? null, img.viewportId);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_allowWipeout'] ?? null, 0);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_showText'] ?? null, 1);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_forceOpaque'] ?? null, 1);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_wipeoutEraseAlpha'] ?? null, 0);
-      gl.uniform4f(
-        this.ctx.flatProg.uniforms['u_colorOverride'] ?? null,
-        colorOverride[0],
-        colorOverride[1],
-        colorOverride[2],
-        colorOverride[3],
+      const u = this._useSceneProg(
+        this._ctx.flatProg,
+        rteToClip,
+        lightBg,
+        enforceContrast,
+        bg,
+        colorOverride,
+        img.viewportId,
+        1,
+        isCoverageDiff ? 2 : 0,
       );
+      gl.uniform1i(u['u_allowWipeout'] ?? null, 0);
+      gl.uniform1i(u['u_showText'] ?? null, 1);
+      gl.uniform1i(u['u_wipeoutEraseAlpha'] ?? null, 0);
 
-      gl.bindVertexArray(scene.placeholderLineVao);
+      gl.bindVertexArray(scene._placeholderLineVao);
       gl.drawArrays(gl.LINES ?? 0x0001, 0, 12);
       gl.bindVertexArray(null);
     }
@@ -2877,7 +2773,40 @@ export class XCadWebGL2Renderer {
     }
   }
 
-  private drawOpaqueSlotForViewport(
+  private _useSceneProg(
+    prog: { program: WebGLProgram; uniforms: Record<string, WebGLUniformLocation | null> },
+    rteToClip: Float32Array,
+    lightBg: number,
+    enforceContrast: number,
+    bg: readonly [number, number, number, number],
+    colorOverride: readonly [number, number, number, number],
+    viewportId?: number,
+    forceOpaque?: number,
+    renderMode?: number,
+  ): Record<string, WebGLUniformLocation | null> {
+    const gl = this._gl;
+    const u = prog.uniforms;
+    gl.useProgram(prog.program);
+    gl.uniformMatrix3fv(u['u_rteToClip'] ?? null, false, rteToClip);
+    gl.uniform1i(u['u_lightBg'] ?? null, lightBg);
+    gl.uniform1i(u['u_enforceContrast'] ?? null, enforceContrast);
+    gl.uniform4f(u['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
+    gl.uniform4f(u['u_colorOverride'] ?? null, colorOverride[0], colorOverride[1], colorOverride[2], colorOverride[3]);
+    if (viewportId !== undefined) gl.uniform1ui(u['u_activeViewportId'] ?? null, viewportId);
+    if (forceOpaque !== undefined) gl.uniform1i(u['u_forceOpaque'] ?? null, forceOpaque);
+    if (renderMode !== undefined) gl.uniform1i(u['u_renderMode'] ?? null, renderMode);
+    return u;
+  }
+
+  private _bindLwtUniforms(u: Record<string, WebGLUniformLocation | null>, effectiveDpr: number): void {
+    const gl = this._gl;
+    gl.uniform1f(u['u_dpr'] ?? null, effectiveDpr);
+    gl.uniform1i(u['u_showLineweight'] ?? null, this._showLineweight ? 1 : 0);
+    gl.uniform1f(u['u_lwtScale'] ?? null, this._lineweightScale);
+    gl.uniform1i(u['u_showText'] ?? null, this._showText ? 1 : 0);
+  }
+
+  private _drawOpaqueSlotForViewport(
     slot: TileGpuSlot,
     viewportId: number,
     rteToClip: Float32Array,
@@ -2891,40 +2820,27 @@ export class XCadWebGL2Renderer {
     wipeoutEraseAlpha = false,
     colorOverride: readonly [number, number, number, number] = ZERO_COLOR_OVERRIDE,
   ): void {
-    const gl = this.gl;
-    const showTextInt = this.showText ? 1 : 0;
+    const gl = this._gl;
+    const showTextInt = this._showText ? 1 : 0;
 
     const triSlice = slot.opaqueTriRanges.get(viewportId);
     const hairSlice = slot.opaqueHairlineRanges.get(viewportId);
     if ((triSlice && triSlice.count > 0) || (hairSlice && hairSlice.count > 0)) {
-      gl.useProgram(this.ctx.flatProg.program);
-      gl.uniformMatrix3fv(this.ctx.flatProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_lightBg'] ?? null, lightBg);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-      gl.uniform4f(this.ctx.flatProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-      gl.uniform1ui(this.ctx.flatProg.uniforms['u_activeViewportId'] ?? null, viewportId);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_showText'] ?? null, showTextInt);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_forceOpaque'] ?? null, 1);
-      gl.uniform1i(this.ctx.flatProg.uniforms['u_wipeoutEraseAlpha'] ?? null, wipeoutEraseAlpha ? 1 : 0);
-      gl.uniform4f(
-        this.ctx.flatProg.uniforms['u_colorOverride'] ?? null,
-        colorOverride[0],
-        colorOverride[1],
-        colorOverride[2],
-        colorOverride[3],
-      );
+      const u = this._useSceneProg(this._ctx.flatProg, rteToClip, lightBg, enforceContrast, bg, colorOverride, viewportId, 1);
+      gl.uniform1i(u['u_showText'] ?? null, showTextInt);
+      gl.uniform1i(u['u_wipeoutEraseAlpha'] ?? null, wipeoutEraseAlpha ? 1 : 0);
 
       if (triSlice && triSlice.count > 0) {
-        gl.uniform1i(this.ctx.flatProg.uniforms['u_allowWipeout'] ?? null, 1);
-        gl.uniform1i(this.ctx.flatProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 1 : 0);
+        gl.uniform1i(u['u_allowWipeout'] ?? null, 1);
+        gl.uniform1i(u['u_renderMode'] ?? null, isCoverageDiff ? 1 : 0);
         gl.bindVertexArray(slot.opaqueTriVao);
         gl.drawArrays(gl.TRIANGLES, triSlice.start * 3, triSlice.count * 3);
         gl.bindVertexArray(null);
       }
 
       if (hairSlice && hairSlice.count > 0) {
-        gl.uniform1i(this.ctx.flatProg.uniforms['u_allowWipeout'] ?? null, 0);
-        gl.uniform1i(this.ctx.flatProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
+        gl.uniform1i(u['u_allowWipeout'] ?? null, 0);
+        gl.uniform1i(u['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
         gl.bindVertexArray(slot.opaqueHairlineVao);
         gl.drawArrays(gl.LINES ?? 0x0001, hairSlice.start * 2, hairSlice.count * 2);
         gl.bindVertexArray(null);
@@ -2933,28 +2849,8 @@ export class XCadWebGL2Renderer {
 
     const dotSlice = slot.opaqueDotRanges.get(viewportId);
     if (dotSlice && dotSlice.count > 0) {
-      gl.useProgram(this.ctx.dotProg.program);
-      gl.uniformMatrix3fv(this.ctx.dotProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.uniform1f(this.ctx.dotProg.uniforms['u_dpr'] ?? null, effectiveDpr);
-      gl.uniform1i(this.ctx.dotProg.uniforms['u_lightBg'] ?? null, lightBg);
-      gl.uniform1i(this.ctx.dotProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-      gl.uniform4f(this.ctx.dotProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-      gl.uniform1i(
-        this.ctx.dotProg.uniforms['u_showLineweight'] ?? null,
-        this.showLineweight ? 1 : 0,
-      );
-      gl.uniform1f(this.ctx.dotProg.uniforms['u_lwtScale'] ?? null, this.lineweightScale);
-      gl.uniform1i(this.ctx.dotProg.uniforms['u_showText'] ?? null, showTextInt);
-      gl.uniform1ui(this.ctx.dotProg.uniforms['u_activeViewportId'] ?? null, viewportId);
-      gl.uniform1i(this.ctx.dotProg.uniforms['u_forceOpaque'] ?? null, 1);
-      gl.uniform1i(this.ctx.dotProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
-      gl.uniform4f(
-        this.ctx.dotProg.uniforms['u_colorOverride'] ?? null,
-        colorOverride[0],
-        colorOverride[1],
-        colorOverride[2],
-        colorOverride[3],
-      );
+      const u = this._useSceneProg(this._ctx.dotProg, rteToClip, lightBg, enforceContrast, bg, colorOverride, viewportId, 1, isCoverageDiff ? 2 : 0);
+      this._bindLwtUniforms(u, effectiveDpr);
 
       gl.bindVertexArray(slot.opaqueDotVao);
       gl.drawArrays(gl.POINTS ?? 0x0000, dotSlice.start, dotSlice.count);
@@ -2963,35 +2859,15 @@ export class XCadWebGL2Renderer {
 
     const lineSlice = slot.opaqueLineRanges.get(viewportId);
     if (lineSlice && lineSlice.count > 0) {
-      gl.useProgram(this.ctx.lineProg.program);
-      gl.uniformMatrix3fv(this.ctx.lineProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.uniform2f(this.ctx.lineProg.uniforms['u_viewportPx'] ?? null, fbWidth, fbHeight);
-      gl.uniform1f(this.ctx.lineProg.uniforms['u_dpr'] ?? null, effectiveDpr);
-      gl.uniform1i(this.ctx.lineProg.uniforms['u_lightBg'] ?? null, lightBg);
-      gl.uniform1i(this.ctx.lineProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-      gl.uniform4f(this.ctx.lineProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-      gl.uniform1i(
-        this.ctx.lineProg.uniforms['u_showLineweight'] ?? null,
-        this.showLineweight ? 1 : 0,
-      );
-      gl.uniform1f(this.ctx.lineProg.uniforms['u_lwtScale'] ?? null, this.lineweightScale);
-      gl.uniform1i(this.ctx.lineProg.uniforms['u_showText'] ?? null, showTextInt);
-      gl.uniform1ui(this.ctx.lineProg.uniforms['u_activeViewportId'] ?? null, viewportId);
-      gl.uniform1i(this.ctx.lineProg.uniforms['u_forceOpaque'] ?? null, 1);
-      gl.uniform1i(this.ctx.lineProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
-      gl.uniform4f(
-        this.ctx.lineProg.uniforms['u_colorOverride'] ?? null,
-        colorOverride[0],
-        colorOverride[1],
-        colorOverride[2],
-        colorOverride[3],
-      );
+      const u = this._useSceneProg(this._ctx.lineProg, rteToClip, lightBg, enforceContrast, bg, colorOverride, viewportId, 1, isCoverageDiff ? 2 : 0);
+      gl.uniform2f(u['u_viewportPx'] ?? null, fbWidth, fbHeight);
+      this._bindLwtUniforms(u, effectiveDpr);
 
       gl.bindVertexArray(slot.opaqueLineVao);
       if (lineSlice.start > 0) {
-        this.rebindLineOffset(slot.opaqueLineVbo, lineSlice.start * XCF_LIN0_RECORD_BYTES);
+        this._rebindLineOffset(slot.opaqueLineVbo, lineSlice.start * XCF_LIN0_RECORD_BYTES);
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, lineSlice.count);
-        this.rebindLineOffset(slot.opaqueLineVbo, 0);
+        this._rebindLineOffset(slot.opaqueLineVbo, 0);
       } else {
         gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, lineSlice.count);
       }
@@ -2999,7 +2875,7 @@ export class XCadWebGL2Renderer {
     }
   }
 
-  private drawOpaqueForViewport(
+  private _drawOpaqueForViewport(
     scene: SceneGpuResident,
     viewportId: number,
     rteToClip: Float32Array,
@@ -3021,7 +2897,7 @@ export class XCadWebGL2Renderer {
       if (img.viewportId !== viewportId) continue;
       const isOpaque = img.alpha === 255 && (img.flags & IMG_FLAG_TRANSPARENT) === 0;
       if (!isOpaque) continue;
-      this.drawImageRecord(
+      this._drawImageRecord(
         scene,
         img,
         rteToClip,
@@ -3038,7 +2914,7 @@ export class XCadWebGL2Renderer {
 
     // 2. Base slot (Compact or LOD0)
     if (scene.baseSlot) {
-      this.drawOpaqueSlotForViewport(
+      this._drawOpaqueSlotForViewport(
         scene.baseSlot,
         viewportId,
         rteToClip,
@@ -3057,7 +2933,7 @@ export class XCadWebGL2Renderer {
     // 3. All mounted ProgressiveTile slots (skipped when `baseSlotOnly` requests symmetric LOD0 hotspot diff).
     if (!baseSlotOnly) {
       for (const slot of scene.tileSlots.values()) {
-        this.drawOpaqueSlotForViewport(
+        this._drawOpaqueSlotForViewport(
           slot,
           viewportId,
           rteToClip,
@@ -3075,34 +2951,34 @@ export class XCadWebGL2Renderer {
     }
   }
 
-  private ensureTextScratchBytes(neededBytes: number): void {
+  private _ensureTextScratchBytes(neededBytes: number): void {
     const capped = Math.min(MAX_TEXT_SCRATCH_BYTES, neededBytes);
-    if (this.textScratchBytes.byteLength >= capped) return;
-    let next = Math.max(64 * 1024, this.textScratchBytes.byteLength);
+    if (this._textScratchBytes.byteLength >= capped) return;
+    let next = Math.max(64 * 1024, this._textScratchBytes.byteLength);
     while (next < capped) next = Math.min(MAX_TEXT_SCRATCH_BYTES, next * 2);
-    this.textScratchBytes = new ArrayBuffer(next);
+    this._textScratchBytes = new ArrayBuffer(next);
   }
 
-  private ensureTextVboCapacity(scene: SceneGpuResident, byteLen: number): void {
-    if (!scene.textVbo || byteLen <= scene.textVboByteCapacity) return;
-    const gl = this.gl;
-    scene.textVboByteCapacity = Math.max(byteLen, scene.textVboByteCapacity * 2, 65536);
-    scene.uploadBufferData(gl.ARRAY_BUFFER, scene.textVbo, scene.textVboByteCapacity, gl.DYNAMIC_DRAW);
+  private _ensureTextVboCapacity(scene: SceneGpuResident, byteLen: number): void {
+    if (!scene._textVbo || byteLen <= scene._textVboByteCapacity) return;
+    const gl = this._gl;
+    scene._textVboByteCapacity = Math.max(byteLen, scene._textVboByteCapacity * 2, 65536);
+    scene._uploadBufferData(gl.ARRAY_BUFFER, scene._textVbo, scene._textVboByteCapacity, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
-  private tryPrepareTextCache(
+  private _tryPrepareTextCache(
     scene: SceneGpuResident,
     camera: CadCamera,
     effectiveScale = camera.scale,
   ): boolean {
-    const atlas = this.ctx.glyphAtlas;
+    const atlas = this._ctx.glyphAtlas;
     const atlasTex = atlas.getTexture();
-    if (!atlasTex || !scene.textVbo) return false;
+    if (!atlasTex || !scene._textVbo) return false;
 
     const scaleKey = effectiveScale.toPrecision(6);
-    const baseKey = `${scene.sceneGen}:${scaleKey}:${camera.dpr}:${atlas.getGeneration()}`;
-    if (scene.textCacheKey === baseKey) {
+    const baseKey = `${scene._sceneGen}:${scaleKey}:${camera.dpr}:${atlas.getGeneration()}`;
+    if (scene._textCacheKey === baseKey) {
       return true;
     }
 
@@ -3118,24 +2994,24 @@ export class XCadWebGL2Renderer {
     }
 
     if (totalVisibleChars > MAX_QUADS_PER_FLUSH) {
-      scene.textCacheKey = null;
-      scene.textCacheSlices.clear();
+      scene._textCacheKey = null;
+      scene._textCacheSlices.clear();
       return false;
     }
 
     if (totalVisibleChars === 0) {
-      scene.textCacheSlices.clear();
-      scene.textCacheKey = baseKey;
+      scene._textCacheSlices.clear();
+      scene._textCacheKey = baseKey;
       return true;
     }
 
-    this.ensureTextScratchBytes(totalVisibleChars * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
+    this._ensureTextScratchBytes(totalVisibleChars * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
 
     // Retry once if 4->8 expansion or LRU eviction incremented atlas generation mid-build.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const startGen = atlas.getGeneration();
-      const dv = new DataView(this.textScratchBytes);
-      const u8 = new Uint8Array(this.textScratchBytes);
+      const dv = new DataView(this._textScratchBytes);
+      const u8 = new Uint8Array(this._textScratchBytes);
       const slices = new Map<number, CachedTextBatchSlice>();
       let totalVerts = 0;
       let generationChanged = false;
@@ -3163,8 +3039,8 @@ export class XCadWebGL2Renderer {
               break outer;
             }
             if (res.status === 'atlas-full') {
-              scene.textCacheKey = null;
-              scene.textCacheSlices.clear();
+              scene._textCacheKey = null;
+              scene._textCacheSlices.clear();
               return false;
             }
             if (res.status !== 'ok') continue;
@@ -3186,7 +3062,7 @@ export class XCadWebGL2Renderer {
             cursorU += cadAdvance;
           }
         }
-        slices.set(batch.batchIdx, { startVert, vertCount: totalVerts - startVert });
+        slices.set(batch.batchIdx, { _startVert: startVert, _vertCount: totalVerts - startVert });
       }
 
       if (generationChanged) {
@@ -3195,24 +3071,24 @@ export class XCadWebGL2Renderer {
 
       if (totalVerts > 0) {
         const byteLen = totalVerts * TEXT_VERTEX_STRIDE;
-        this.ensureTextVboCapacity(scene, byteLen);
-        const gl = this.gl;
-        gl.bindBuffer(gl.ARRAY_BUFFER, scene.textVbo);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(this.textScratchBytes, 0, byteLen));
+        this._ensureTextVboCapacity(scene, byteLen);
+        const gl = this._gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, scene._textVbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(this._textScratchBytes, 0, byteLen));
         gl.bindBuffer(gl.ARRAY_BUFFER, null);
       }
 
-      scene.textCacheSlices = slices;
-      scene.textCacheKey = `${scene.sceneGen}:${scaleKey}:${camera.dpr}:${atlas.getGeneration()}`;
+      scene._textCacheSlices = slices;
+      scene._textCacheKey = `${scene._sceneGen}:${scaleKey}:${camera.dpr}:${atlas.getGeneration()}`;
       return true;
     }
 
-    scene.textCacheKey = null;
-    scene.textCacheSlices.clear();
+    scene._textCacheKey = null;
+    scene._textCacheSlices.clear();
     return false;
   }
 
-  private drawTextVertices(
+  private _drawTextVertices(
     scene: SceneGpuResident,
     startVert: number,
     vertCount: number,
@@ -3223,38 +3099,26 @@ export class XCadWebGL2Renderer {
     isCoverageDiff = false,
     colorOverride: readonly [number, number, number, number] = ZERO_COLOR_OVERRIDE,
   ): void {
-    const atlas = this.ctx.glyphAtlas;
+    const atlas = this._ctx.glyphAtlas;
     const atlasTex = atlas.getTexture();
-    if (!atlasTex || vertCount <= 0 || !scene.textVao) return;
-    const gl = this.gl;
+    if (!atlasTex || vertCount <= 0 || !scene._textVao) return;
+    const gl = this._gl;
     const texTarget = atlas.isArrayTexture()
       ? (gl.TEXTURE_2D_ARRAY ?? 0x8c1a)
       : gl.TEXTURE_2D;
 
-    gl.useProgram(this.ctx.textProg.program);
-    gl.uniformMatrix3fv(this.ctx.textProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-    gl.uniform1i(this.ctx.textProg.uniforms['u_lightBg'] ?? null, lightBg);
-    gl.uniform1i(this.ctx.textProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-    gl.uniform4f(this.ctx.textProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-    gl.uniform1i(this.ctx.textProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
-    gl.uniform4f(
-      this.ctx.textProg.uniforms['u_colorOverride'] ?? null,
-      colorOverride[0],
-      colorOverride[1],
-      colorOverride[2],
-      colorOverride[3],
-    );
+    const u = this._useSceneProg(this._ctx.textProg, rteToClip, lightBg, enforceContrast, bg, colorOverride, undefined, undefined, isCoverageDiff ? 2 : 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(texTarget, atlasTex);
-    gl.uniform1i(this.ctx.textProg.uniforms['u_atlas'] ?? null, 0);
+    gl.uniform1i(u['u_atlas'] ?? null, 0);
 
-    gl.bindVertexArray(scene.textVao);
+    gl.bindVertexArray(scene._textVao);
     gl.drawArrays(gl.TRIANGLES, startVert, vertCount);
     gl.bindVertexArray(null);
     gl.bindTexture(texTarget, null);
   }
 
-  private flushDynamicTextChunk(
+  private _flushDynamicTextChunk(
     scene: SceneGpuResident,
     vertCount: number,
     rteToClip: Float32Array,
@@ -3264,14 +3128,14 @@ export class XCadWebGL2Renderer {
     isCoverageDiff = false,
     colorOverride: readonly [number, number, number, number] = ZERO_COLOR_OVERRIDE,
   ): void {
-    if (vertCount <= 0 || !scene.textVbo) return;
+    if (vertCount <= 0 || !scene._textVbo) return;
     const byteLen = vertCount * TEXT_VERTEX_STRIDE;
-    this.ensureTextVboCapacity(scene, byteLen);
-    const gl = this.gl;
-    gl.bindBuffer(gl.ARRAY_BUFFER, scene.textVbo);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(this.textScratchBytes, 0, byteLen));
+    this._ensureTextVboCapacity(scene, byteLen);
+    const gl = this._gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, scene._textVbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Uint8Array(this._textScratchBytes, 0, byteLen));
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    this.drawTextVertices(
+    this._drawTextVertices(
       scene,
       0,
       vertCount,
@@ -3296,7 +3160,7 @@ export class XCadWebGL2Renderer {
     isCoverageDiff = false,
     colorOverride: readonly [number, number, number, number] = ZERO_COLOR_OVERRIDE,
   ): void {
-    const atlas = this.ctx.glyphAtlas;
+    const atlas = this._ctx.glyphAtlas;
     if (!atlas.getTexture() || runs.length === 0) return;
 
     let visibleChars = 0;
@@ -3310,12 +3174,12 @@ export class XCadWebGL2Renderer {
 
     const STREAM_CHUNK_QUADS = 256;
     const chunkMaxQuads = Math.min(visibleChars, Math.min(MAX_QUADS_PER_FLUSH, STREAM_CHUNK_QUADS));
-    this.ensureTextScratchBytes(chunkMaxQuads * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
-    const dv = new DataView(this.textScratchBytes);
-    const u8 = new Uint8Array(this.textScratchBytes);
+    this._ensureTextScratchBytes(chunkMaxQuads * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
+    const dv = new DataView(this._textScratchBytes);
+    const u8 = new Uint8Array(this._textScratchBytes);
     const maxVerts = Math.min(
       chunkMaxQuads * TEXT_VERTS_PER_QUAD,
-      Math.floor(this.textScratchBytes.byteLength / TEXT_VERTEX_STRIDE),
+      Math.floor(this._textScratchBytes.byteLength / TEXT_VERTEX_STRIDE),
     );
 
     // Pre-split visible runs into scalar arrays so chunk replays index Unicode scalars accurately.
@@ -3369,8 +3233,8 @@ export class XCadWebGL2Renderer {
       let res = atlas.lookupOrRasterize(ch, entry.bucket, entry.fontStyle);
 
       if (atlas.getGeneration() !== prevGen) {
-        scene.textCacheKey = null;
-        scene.textCacheSlices.clear();
+        scene._textCacheKey = null;
+        scene._textCacheSlices.clear();
         if (vertCount > 0 && chunkReplays < 2) {
           // Both 4->8 layer expansion (re-creates cleared 8-layer texture) and 8-page LRU eviction
           // invalidate buffered quads in this unflushed chunk: replay cleanly from chunk start.
@@ -3385,7 +3249,7 @@ export class XCadWebGL2Renderer {
 
       if (res.status === 'atlas-full') {
         if (vertCount > 0) {
-          this.flushDynamicTextChunk(
+          this._flushDynamicTextChunk(
             scene,
             vertCount,
             rteToClip,
@@ -3398,8 +3262,8 @@ export class XCadWebGL2Renderer {
           vertCount = 0;
         }
         atlas.reset();
-        scene.textCacheKey = null;
-        scene.textCacheSlices.clear();
+        scene._textCacheKey = null;
+        scene._textCacheSlices.clear();
         chunkStartRunIdx = runIdx;
         chunkStartCharIdx = charIdx;
         chunkStartCursorU = cursorU;
@@ -3412,7 +3276,7 @@ export class XCadWebGL2Renderer {
         const cadAdvance = computeCadCharAdvanceNorm(entry.run.fontFamily, ch);
         if (m.widthNorm > 0 && m.heightNorm > 0) {
           if (vertCount + TEXT_VERTS_PER_QUAD > maxVerts) {
-            this.flushDynamicTextChunk(
+            this._flushDynamicTextChunk(
               scene,
               vertCount,
               rteToClip,
@@ -3447,7 +3311,7 @@ export class XCadWebGL2Renderer {
     }
 
     if (vertCount > 0) {
-      this.flushDynamicTextChunk(
+      this._flushDynamicTextChunk(
         scene,
         vertCount,
         rteToClip,
@@ -3460,31 +3324,31 @@ export class XCadWebGL2Renderer {
     }
   }
 
-  private getThemeBackgroundRgba(): readonly [number, number, number, number] {
-    return this.theme === 'light'
+  private _getThemeBackgroundRgba(): readonly [number, number, number, number] {
+    return this._theme === 'light'
       ? LIGHT_BG_RGBA
-      : this.theme === 'gray'
+      : this._theme === 'gray'
         ? GRAY_BG_RGBA
         : DARK_BG_RGBA;
   }
 
-  private ensureSceneReadyForComposite(sceneKey: string): SceneGpuResident | null {
-    const scene = this.ownedScenes.get(sceneKey) ?? this.resourcePool?.getScene<SceneGpuResident>(sceneKey) ?? null;
+  private _ensureSceneReadyForComposite(sceneKey: string): SceneGpuResident | null {
+    const scene = this._ownedScenes.get(sceneKey) ?? this._resourcePool?.getScene<SceneGpuResident>(sceneKey) ?? null;
     if (!scene) return null;
-    const cutoff = computeHairlineCutoff01mm(this.lineweightScale);
-    if (scene.getContextGenerationBuilt() !== this.ctx.getContextGeneration()) {
-      scene.invalidateForContextLoss();
+    const cutoff = computeHairlineCutoff01mm(this._lineweightScale);
+    if (scene.getContextGenerationBuilt() !== this._ctx.getContextGeneration()) {
+      scene._invalidateForContextLoss();
     }
     if (!scene.isGpuResident()) {
       scene.restoreGpuResources(cutoff);
-      this.resourcePool?.notifySceneBytesChanged(sceneKey);
+      this._resourcePool?.notifySceneBytesChanged(sceneKey);
     } else {
-      scene.reBucketHairlinesIfNeeded(cutoff);
+      scene._reBucketHairlinesIfNeeded(cutoff);
     }
     return scene;
   }
 
-  private renderSceneToTargetFbo(
+  private _renderSceneToTargetFbo(
     scene: SceneGpuResident,
     camera: CadCamera,
     targetFbo: WebGLFramebuffer,
@@ -3493,12 +3357,12 @@ export class XCadWebGL2Renderer {
     resolveToCanvas: boolean,
     passOpts?: SceneRenderPassOptions,
   ): void {
-    const gl = this.gl;
-    if (this.ctx.isContextLost() || !scene.isGpuResident()) return;
+    const gl = this._gl;
+    if (this._ctx.isContextLost() || !scene.isGpuResident()) return;
 
     if (!passOpts?.skipGlyphFrameTick) {
-      this.frameCounter += 1;
-      this.ctx.glyphAtlas.setCurrentFrame(this.frameCounter);
+      this._frameCounter += 1;
+      this._ctx.glyphAtlas.setCurrentFrame(this._frameCounter);
     }
 
     const isCoverageDiff = passOpts?.renderMode === 'coverage-diff';
@@ -3512,18 +3376,18 @@ export class XCadWebGL2Renderer {
     const effectiveDpr = passOpts?.effectiveDpr ?? camera.dpr;
     const rotationSin = passOpts?.rotationSin ?? Math.sin(camera.rotationRad);
 
-    const rteToClip = passOpts?.rteToClipOverride ?? camera.getRteToClipMatrix3(this.rteToClipMat);
+    const rteToClip = passOpts?.rteToClipOverride ?? camera.getRteToClipMatrix3(this._rteToClipMat);
     const bg: readonly [number, number, number, number] = usePaperLight
       ? [1, 1, 1, 1]
-      : this.getThemeBackgroundRgba();
+      : this._getThemeBackgroundRgba();
     const clearRgba = passOpts?.clearColor ?? (isCoverageDiff ? TRANSPARENT_CLEAR_RGBA : bg);
-    const lightBg = usePaperLight ? 1 : this.theme === 'light' ? 1 : 0;
-    const enforceContrast = usePaperLight ? 0 : this.theme === 'gray' ? 1 : 0;
+    const lightBg = usePaperLight ? 1 : this._theme === 'light' ? 1 : 0;
+    const enforceContrast = usePaperLight ? 0 : this._theme === 'gray' ? 1 : 0;
 
     // Bind target FBO and explicitly disable SCISSOR_TEST & STENCIL_TEST immediately before clear.
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     gl.viewport(0, 0, w, h);
-    this.disableClip();
+    this._disableClip();
     gl.colorMask(true, true, true, true);
     gl.depthMask(true);
     gl.stencilMask(0xff);
@@ -3532,8 +3396,8 @@ export class XCadWebGL2Renderer {
     gl.clearStencil(0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
 
-    if (scene.layerUbo) {
-      gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, scene.layerUbo);
+    if (scene._layerUbo) {
+      gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, scene._layerUbo);
     }
 
     // ==================== PASS 1: OPAQUE (depthTest=true, depthMask=true) ====================
@@ -3542,7 +3406,7 @@ export class XCadWebGL2Renderer {
     gl.depthMask(true);
     gl.disable(gl.BLEND);
 
-    this.drawOpaqueForViewport(
+    this._drawOpaqueForViewport(
       scene,
       0,
       rteToClip,
@@ -3560,10 +3424,10 @@ export class XCadWebGL2Renderer {
       monochrome,
     );
 
-    for (const vp of scene.viewports) {
-      const clip = this.activateViewportClip(scene, vp, camera, rteToClip, w, h, true, rotationSin);
+    for (const vp of scene._viewports) {
+      const clip = this._activateViewportClip(scene, vp, camera, rteToClip, w, h, true, rotationSin);
       if (clip.visible) {
-        this.drawOpaqueForViewport(
+        this._drawOpaqueForViewport(
           scene,
           vp.viewportId,
           rteToClip,
@@ -3581,16 +3445,16 @@ export class XCadWebGL2Renderer {
           monochrome,
         );
       }
-      this.disableClip();
+      this._disableClip();
     }
 
     // ==================== PASS 2: BLENDED on SAME FBO (depthTest=true, depthMask=false) ====================
-    if (scene.pass2Dirty) {
+    if (scene._pass2Dirty) {
       scene.rebuildPass2Batches();
     }
     if (scene.pass2Batches.length > 0) {
-      const useCachedText = this.showText
-        ? this.tryPrepareTextCache(scene, camera, effectiveScale)
+      const useCachedText = this._showText
+        ? this._tryPrepareTextCache(scene, camera, effectiveScale)
         : false;
 
       gl.enable(gl.DEPTH_TEST);
@@ -3615,7 +3479,7 @@ export class XCadWebGL2Renderer {
         let vpStencilActive = false;
 
         for (const batch of scene.pass2Batches) {
-          if (batch.kind === 'text' && !this.showText) {
+          if (batch.kind === 'text' && !this._showText) {
             continue;
           }
           if (
@@ -3626,15 +3490,15 @@ export class XCadWebGL2Renderer {
             continue;
           }
           if (batch.viewportId !== activeClipVp) {
-            this.disableClip();
+            this._disableClip();
             activeClipVp = batch.viewportId;
             if (batch.viewportId === 0) {
               clipVisible = true;
               vpStencilActive = false;
             } else {
-              const vp = scene.viewportById.get(batch.viewportId);
+              const vp = scene._viewportById.get(batch.viewportId);
               if (vp) {
-                const clip = this.activateViewportClip(
+                const clip = this._activateViewportClip(
                   scene,
                   vp,
                   camera,
@@ -3657,31 +3521,14 @@ export class XCadWebGL2Renderer {
           if (batch.kind === 'tri') {
             const slot = batch.slotId === -1 ? scene.baseSlot : scene.tileSlots.get(batch.slotId);
             if (!slot || slot.transTriMeta.length === 0) continue;
-            gl.useProgram(this.ctx.triProg.program);
-            gl.uniformMatrix3fv(this.ctx.triProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-            gl.uniform1i(this.ctx.triProg.uniforms['u_lightBg'] ?? null, lightBg);
-            gl.uniform1i(this.ctx.triProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-            gl.uniform4f(this.ctx.triProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-            gl.uniform1ui(this.ctx.triProg.uniforms['u_activeViewportId'] ?? null, batch.viewportId);
-            gl.uniform1i(this.ctx.triProg.uniforms['u_forceOpaque'] ?? null, 0);
-            gl.uniform1i(this.ctx.triProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 1 : 0);
-            gl.uniform1i(
-              this.ctx.triProg.uniforms['u_wipeoutEraseAlpha'] ?? null,
-              wipeoutEraseAlpha ? 1 : 0,
-            );
-            gl.uniform4f(
-              this.ctx.triProg.uniforms['u_colorOverride'] ?? null,
-              colorOverride[0],
-              colorOverride[1],
-              colorOverride[2],
-              colorOverride[3],
-            );
+            const u = this._useSceneProg(this._ctx.triProg, rteToClip, lightBg, enforceContrast, bg, colorOverride, batch.viewportId, 0, isCoverageDiff ? 1 : 0);
+            gl.uniform1i(u['u_wipeoutEraseAlpha'] ?? null, wipeoutEraseAlpha ? 1 : 0);
 
             gl.bindVertexArray(slot.transTriVao);
             if (batch.start > 0) {
-              this.rebindTriOffset(slot.transTriVbo, batch.start * XCF_TRI0_RECORD_BYTES);
+              this._rebindTriOffset(slot.transTriVbo, batch.start * XCF_TRI0_RECORD_BYTES);
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, batch.count);
-              this.rebindTriOffset(slot.transTriVbo, 0);
+              this._rebindTriOffset(slot.transTriVbo, 0);
             } else {
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, batch.count);
             }
@@ -3689,35 +3536,15 @@ export class XCadWebGL2Renderer {
           } else if (batch.kind === 'line') {
             const slot = batch.slotId === -1 ? scene.baseSlot : scene.tileSlots.get(batch.slotId);
             if (!slot || slot.transLineMeta.length === 0) continue;
-            gl.useProgram(this.ctx.lineProg.program);
-            gl.uniformMatrix3fv(this.ctx.lineProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-            gl.uniform2f(this.ctx.lineProg.uniforms['u_viewportPx'] ?? null, w, h);
-            gl.uniform1f(this.ctx.lineProg.uniforms['u_dpr'] ?? null, effectiveDpr);
-            gl.uniform1i(this.ctx.lineProg.uniforms['u_lightBg'] ?? null, lightBg);
-            gl.uniform1i(this.ctx.lineProg.uniforms['u_enforceContrast'] ?? null, enforceContrast);
-            gl.uniform4f(this.ctx.lineProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-            gl.uniform1i(
-              this.ctx.lineProg.uniforms['u_showLineweight'] ?? null,
-              this.showLineweight ? 1 : 0,
-            );
-            gl.uniform1f(this.ctx.lineProg.uniforms['u_lwtScale'] ?? null, this.lineweightScale);
-            gl.uniform1i(this.ctx.lineProg.uniforms['u_showText'] ?? null, this.showText ? 1 : 0);
-            gl.uniform1ui(this.ctx.lineProg.uniforms['u_activeViewportId'] ?? null, batch.viewportId);
-            gl.uniform1i(this.ctx.lineProg.uniforms['u_forceOpaque'] ?? null, 0);
-            gl.uniform1i(this.ctx.lineProg.uniforms['u_renderMode'] ?? null, isCoverageDiff ? 2 : 0);
-            gl.uniform4f(
-              this.ctx.lineProg.uniforms['u_colorOverride'] ?? null,
-              colorOverride[0],
-              colorOverride[1],
-              colorOverride[2],
-              colorOverride[3],
-            );
+            const u = this._useSceneProg(this._ctx.lineProg, rteToClip, lightBg, enforceContrast, bg, colorOverride, batch.viewportId, 0, isCoverageDiff ? 2 : 0);
+            gl.uniform2f(u['u_viewportPx'] ?? null, w, h);
+            this._bindLwtUniforms(u, effectiveDpr);
 
             gl.bindVertexArray(slot.transLineVao);
             if (batch.start > 0) {
-              this.rebindLineOffset(slot.transLineVbo, batch.start * XCF_LIN0_RECORD_BYTES);
+              this._rebindLineOffset(slot.transLineVbo, batch.start * XCF_LIN0_RECORD_BYTES);
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.count);
-              this.rebindLineOffset(slot.transLineVbo, 0);
+              this._rebindLineOffset(slot.transLineVbo, 0);
             } else {
               gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, batch.count);
             }
@@ -3725,7 +3552,7 @@ export class XCadWebGL2Renderer {
           } else if (batch.kind === 'image') {
             const img = scene.images[batch.imageIdx];
             if (img) {
-              this.drawImageRecord(
+              this._drawImageRecord(
                 scene,
                 img,
                 rteToClip,
@@ -3741,12 +3568,12 @@ export class XCadWebGL2Renderer {
             }
           } else if (batch.kind === 'text') {
             if (useCachedText) {
-              const slice = scene.textCacheSlices.get(batch.batchIdx);
-              if (slice && slice.vertCount > 0) {
-                this.drawTextVertices(
+              const slice = scene._textCacheSlices.get(batch.batchIdx);
+              if (slice && slice._vertCount > 0) {
+                this._drawTextVertices(
                   scene,
-                  slice.startVert,
-                  slice.vertCount,
+                  slice._startVert,
+                  slice._vertCount,
                   rteToClip,
                   bg,
                   lightBg,
@@ -3775,7 +3602,7 @@ export class XCadWebGL2Renderer {
         if (isCoverageDiff) {
           gl.blendEquation?.(gl.FUNC_ADD ?? 0x8006);
         }
-        this.disableClip();
+        this._disableClip();
         gl.disable(gl.BLEND);
         gl.depthMask(true);
       }
@@ -3783,12 +3610,12 @@ export class XCadWebGL2Renderer {
 
     if (resolveToCanvas) {
       // ==================== SINGLE RESOLVE BLIT: fboMsaa -> fboResolve -> canvas ====================
-      this.disableClip();
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.ctx.fboResolve);
+      this._disableClip();
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._ctx.fboMsaa);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._ctx.fboResolve);
       gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboResolve);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._ctx.fboResolve);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
       gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     }
@@ -3800,21 +3627,21 @@ export class XCadWebGL2Renderer {
 
   /** Renders a complete frame through Pass 1 (opaque) + Pass 2 (blended) on shared `fboMsaa`, then resolves. */
   render(camera: CadCamera, pixelWidth: number, pixelHeight: number): void {
-    if (this.disposed || this.ctx.isContextLost()) return;
+    if (this._disposed || this._ctx.isContextLost()) return;
     const w = Math.max(1, Math.floor(pixelWidth));
     const h = Math.max(1, Math.floor(pixelHeight));
-    this.ctx.ensureFramebuffers(w, h);
-    this.renderSceneToTargetFbo(this.activeScene, camera, this.ctx.fboMsaa, w, h, true);
+    this._ctx.ensureFramebuffers(w, h);
+    this._renderSceneToTargetFbo(this._activeScene, camera, this._ctx.fboMsaa, w, h, true);
   }
 
   /** Returns the number of `renderDiffCompare` frames served from cached `texCompareA/B` coverage. */
   getCompareCoverageCacheHits(): number {
-    return this.compareCoverageCacheHits;
+    return this._compareCoverageCacheHits;
   }
 
   /** Returns true while an async GPU hotspot PBO readback is pending completion. */
   isHotspotScanInFlight(): boolean {
-    return this.pendingHotspotUnionExtents !== null && !this.disposed && !this.ctx.isContextLost();
+    return this._pendingHotspotUnionExtents !== null && !this._disposed && !this._ctx.isContextLost();
   }
 
   /**
@@ -3829,7 +3656,7 @@ export class XCadWebGL2Renderer {
     config: DiffCompareConfig,
     compareDprScale?: number,
   ): void {
-    if (this.disposed || this.ctx.isContextLost()) return;
+    if (this._disposed || this._ctx.isContextLost()) return;
     const canvasW = Math.max(1, Math.floor(pixelWidth));
     const canvasH = Math.max(1, Math.floor(pixelHeight));
     const effDpr =
@@ -3839,14 +3666,14 @@ export class XCadWebGL2Renderer {
     const fboW = Math.max(1, Math.round(camera.viewportWidth * effDpr));
     const fboH = Math.max(1, Math.round(camera.viewportHeight * effDpr));
 
-    const sceneA = this.ensureSceneReadyForComposite(config.baseSceneKey);
-    const sceneB = this.ensureSceneReadyForComposite(config.targetSceneKey);
+    const sceneA = this._ensureSceneReadyForComposite(config.baseSceneKey);
+    const sceneB = this._ensureSceneReadyForComposite(config.targetSceneKey);
     if (!sceneA || !sceneB) return;
 
-    this.ctx.ensureFramebuffers(fboW, fboH);
-    const compareBufs = this.ctx.ensureCompareTextures(fboW, fboH);
-    const progs = this.ctx.ensureComparePrograms();
-    const gl = this.gl;
+    this._ctx.ensureFramebuffers(fboW, fboH);
+    const compareBufs = this._ctx.ensureCompareTextures(fboW, fboH);
+    const progs = this._ctx.ensureComparePrograms();
+    const gl = this._gl;
 
     const coverageKeyBase = [
       config.baseSceneKey,
@@ -3860,31 +3687,31 @@ export class XCadWebGL2Renderer {
       camera.rotationRad,
       camera.viewportWidth,
       camera.viewportHeight,
-      sceneA.getCoverageCacheGen(),
-      sceneB.getCoverageCacheGen(),
+      sceneA._getCoverageCacheGen(),
+      sceneB._getCoverageCacheGen(),
       config.alignment.scale,
       config.alignment.rotationRad,
       config.alignment.translationWcs[0],
       config.alignment.translationWcs[1],
-      this.theme,
-      this.showLineweight ? 1 : 0,
-      this.lineweightScale,
-      this.showText ? 1 : 0,
+      this._theme,
+      this._showLineweight ? 1 : 0,
+      this._lineweightScale,
+      this._showText ? 1 : 0,
     ].join('|');
-    const prePassCoverageKey = `${coverageKeyBase}|${this.ctx.glyphAtlas.getGeneration()}`;
+    const prePassCoverageKey = `${coverageKeyBase}|${this._ctx.glyphAtlas.getGeneration()}`;
 
-    if (this.ctx.matchesCompareCoverageCache(this, prePassCoverageKey)) {
-      this.compareCoverageCacheHits += 1;
+    if (this._ctx.matchesCompareCoverageCache(this, prePassCoverageKey)) {
+      this._compareCoverageCacheHits += 1;
     } else {
-      this.frameCounter += 1;
-      this.ctx.glyphAtlas.setCurrentFrame(this.frameCounter);
+      this._frameCounter += 1;
+      this._ctx.glyphAtlas.setCurrentFrame(this._frameCounter);
 
       // 1. Render Sheet A coverage into fboMsaa -> resolve & copy to texCompareA.
-      const originA: [number, number] = sceneA.getRetainedBasePayload()?.head.originF64 ?? [
+      const originA: [number, number] = sceneA._getRetainedBasePayload()?.head.originF64 ?? [
         camera.originX,
         camera.originY,
       ];
-      const originB: [number, number] = sceneB.getRetainedBasePayload()?.head.originF64 ?? [
+      const originB: [number, number] = sceneB._getRetainedBasePayload()?.head.originF64 ?? [
         sceneB.camera.originX,
         sceneB.camera.originY,
       ];
@@ -3893,31 +3720,16 @@ export class XCadWebGL2Renderer {
         originA,
         originA,
         createIdentityAlignment(),
-        this.rteToClipMat,
+        this._rteToClipMat,
       );
-      this.renderSceneToTargetFbo(sceneA, camera, this.ctx.fboMsaa, fboW, fboH, false, {
+      this._renderSceneToTargetFbo(sceneA, camera, this._ctx.fboMsaa, fboW, fboH, false, {
         renderMode: 'coverage-diff',
         clearColor: TRANSPARENT_CLEAR_RGBA,
         rteToClipOverride: matA,
         effectiveDpr: effDpr,
         skipGlyphFrameTick: true,
       });
-      this.disableClip();
-      if (typeof gl.copyTexSubImage2D === 'function') {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.ctx.fboResolve);
-        gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboResolve);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, compareBufs.texCompareA);
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, fboW, fboH);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-      } else {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, compareBufs.fboCompareResolveA);
-        gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this._resolveMsaaToCompareTex(fboW, fboH, compareBufs.texCompareA, compareBufs.fboCompareResolveA);
 
       // 2. Render Sheet B coverage with CPU f64 RTE alignment -> resolve & copy to texCompareB.
       const matB = computeAlignedRteToClipMatrix3(
@@ -3925,9 +3737,9 @@ export class XCadWebGL2Renderer {
         originA,
         originB,
         config.alignment,
-        this.alignedRteToClipMat,
+        this._alignedRteToClipMat,
       );
-      this.renderSceneToTargetFbo(sceneB, camera, this.ctx.fboMsaa, fboW, fboH, false, {
+      this._renderSceneToTargetFbo(sceneB, camera, this._ctx.fboMsaa, fboW, fboH, false, {
         renderMode: 'coverage-diff',
         clearColor: TRANSPARENT_CLEAR_RGBA,
         rteToClipOverride: matB,
@@ -3936,86 +3748,36 @@ export class XCadWebGL2Renderer {
         rotationSin: Math.sin(camera.rotationRad + config.alignment.rotationRad),
         skipGlyphFrameTick: true,
       });
-      this.disableClip();
-      if (typeof gl.copyTexSubImage2D === 'function') {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.ctx.fboResolve);
-        gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboResolve);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, compareBufs.texCompareB);
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, fboW, fboH);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-      } else {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, compareBufs.fboCompareResolveB);
-        gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      this.ctx.setCompareCoverageCache(
+      this._resolveMsaaToCompareTex(fboW, fboH, compareBufs.texCompareB, compareBufs.fboCompareResolveB);
+      this._ctx.setCompareCoverageCache(
         this,
-        `${coverageKeyBase}|${this.ctx.glyphAtlas.getGeneration()}`,
+        `${coverageKeyBase}|${this._ctx.glyphAtlas.getGeneration()}`,
       );
     }
 
     // 3. Fullscreen DPR-adaptive Diff Composite pass -> canvas.
-    const bg = this.getThemeBackgroundRgba();
+    const bg = this._getThemeBackgroundRgba();
     const added = config.palette?.addedRgba ?? DEFAULT_DIFF_PALETTE.addedRgba;
     const removed = config.palette?.removedRgba ?? DEFAULT_DIFF_PALETTE.removedRgba;
     const unchanged = config.palette?.unchangedRgba ?? DEFAULT_DIFF_PALETTE.unchangedRgba;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, canvasW, canvasH);
-    this.disableClip();
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.disable(gl.BLEND);
+    this._beginFullscreenPass(null, canvasW, canvasH, false);
 
     const diffProg = progs.diffCompositeProg;
-    gl.useProgram(diffProg.program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, compareBufs.texCompareA);
-    gl.uniform1i(diffProg.uniforms['u_texA'] ?? null, 0);
-    gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
-    gl.bindTexture(gl.TEXTURE_2D, compareBufs.texCompareB);
-    gl.uniform1i(diffProg.uniforms['u_texB'] ?? null, 1);
-
-    gl.uniform2f(diffProg.uniforms['u_texSize'] ?? null, fboW, fboH);
-    gl.uniform1f(diffProg.uniforms['u_dpr'] ?? null, effDpr);
+    this._bindDiffInputs(diffProg, compareBufs.texCompareA, compareBufs.texCompareB, fboW, fboH, effDpr);
     gl.uniform4f(diffProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
     gl.uniform4f(diffProg.uniforms['u_colorAdded'] ?? null, added[0], added[1], added[2], added[3]);
-    gl.uniform4f(
-      diffProg.uniforms['u_colorRemoved'] ?? null,
-      removed[0],
-      removed[1],
-      removed[2],
-      removed[3],
-    );
-    gl.uniform4f(
-      diffProg.uniforms['u_colorUnchanged'] ?? null,
-      unchanged[0],
-      unchanged[1],
-      unchanged[2],
-      unchanged[3],
-    );
+    gl.uniform4f(diffProg.uniforms['u_colorRemoved'] ?? null, removed[0], removed[1], removed[2], removed[3]);
+    gl.uniform4f(diffProg.uniforms['u_colorUnchanged'] ?? null, unchanged[0], unchanged[1], unchanged[2], unchanged[3]);
     gl.uniform1i(diffProg.uniforms['u_showAdded'] ?? null, config.visibility.added ? 1 : 0);
     gl.uniform1i(diffProg.uniforms['u_showRemoved'] ?? null, config.visibility.removed ? 1 : 0);
     gl.uniform1i(diffProg.uniforms['u_showUnchanged'] ?? null, config.visibility.unchanged ? 1 : 0);
     gl.uniform1i(diffProg.uniforms['u_curtainEnabled'] ?? null, config.curtainEnabled ? 1 : 0);
-    gl.uniform1f(
-      diffProg.uniforms['u_curtainX'] ?? null,
-      Math.min(1, Math.max(0, config.curtainX)),
-    );
+    gl.uniform1f(diffProg.uniforms['u_curtainX'] ?? null, Math.min(1, Math.max(0, config.curtainX)));
     gl.uniform1i(diffProg.uniforms['u_hotspotEncode'] ?? null, 0);
 
-    gl.bindVertexArray(progs.fullscreenVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
-
-    gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    this._drawFullscreenTri(progs.fullscreenVao);
+    this._unbindDiffTextures();
     gl.depthMask(true);
   }
 
@@ -4032,7 +3794,7 @@ export class XCadWebGL2Renderer {
     config: MultiOverlayConfig,
     compareDprScale?: number,
   ): void {
-    if (this.disposed || this.ctx.isContextLost()) return;
+    if (this._disposed || this._ctx.isContextLost()) return;
     const canvasW = Math.max(1, Math.floor(pixelWidth));
     const canvasH = Math.max(1, Math.floor(pixelHeight));
     const effDpr =
@@ -4043,28 +3805,28 @@ export class XCadWebGL2Renderer {
     const fboH = Math.max(1, Math.round(camera.viewportHeight * effDpr));
 
     // Invalidate diff coverage cache because Multi-Overlay reuses texCompareA/texCompareB.
-    this.ctx.invalidateCompareCoverageCache();
+    this._ctx.invalidateCompareCoverageCache();
 
-    this.frameCounter += 1;
-    this.ctx.glyphAtlas.setCurrentFrame(this.frameCounter);
+    this._frameCounter += 1;
+    this._ctx.glyphAtlas.setCurrentFrame(this._frameCounter);
 
-    this.ctx.ensureFramebuffers(fboW, fboH);
-    const bufs = this.ctx.ensureCompareTextures(fboW, fboH);
-    const progs = this.ctx.ensureComparePrograms();
-    const gl = this.gl;
-    const bg = this.getThemeBackgroundRgba();
+    this._ctx.ensureFramebuffers(fboW, fboH);
+    const bufs = this._ctx.ensureCompareTextures(fboW, fboH);
+    const progs = this._ctx.ensureComparePrograms();
+    const gl = this._gl;
+    const bg = this._getThemeBackgroundRgba();
 
     // Clear texOverlayAccum (`fboCompareResolveB`) to background color.
     gl.bindFramebuffer(gl.FRAMEBUFFER, bufs.fboCompareResolveB);
     gl.viewport(0, 0, fboW, fboH);
-    this.disableClip();
+    this._disableClip();
     gl.colorMask(true, true, true, true);
     gl.clearColor(bg[0], bg[1], bg[2], 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     const baseSheet = config.sheets[0];
-    const baseScene = baseSheet ? this.ensureSceneReadyForComposite(baseSheet.sceneKey) : null;
-    const originA: [number, number] = baseScene?.getRetainedBasePayload()?.head.originF64 ?? [
+    const baseScene = baseSheet ? this._ensureSceneReadyForComposite(baseSheet.sceneKey) : null;
+    const originA: [number, number] = baseScene?._getRetainedBasePayload()?.head.originF64 ?? [
       camera.originX,
       camera.originY,
     ];
@@ -4075,10 +3837,10 @@ export class XCadWebGL2Renderer {
     for (let k = 0; k < maxSheets; k += 1) {
       const sheetCfg = config.sheets[k]!;
       if (!sheetCfg.visible || sheetCfg.opacity <= 0.001) continue;
-      const scene = this.ensureSceneReadyForComposite(sheetCfg.sceneKey);
+      const scene = this._ensureSceneReadyForComposite(sheetCfg.sceneKey);
       if (!scene) continue;
 
-      const originK: [number, number] = scene.getRetainedBasePayload()?.head.originF64 ?? [
+      const originK: [number, number] = scene._getRetainedBasePayload()?.head.originF64 ?? [
         scene.camera.originX,
         scene.camera.originY,
       ];
@@ -4089,17 +3851,17 @@ export class XCadWebGL2Renderer {
               originA,
               originA,
               createIdentityAlignment(),
-              this.rteToClipMat,
+              this._rteToClipMat,
             )
           : computeAlignedRteToClipMatrix3(
               camera,
               originA,
               originK,
               sheetCfg.alignment,
-              this.alignedRteToClipMat,
+              this._alignedRteToClipMat,
             );
 
-      this.renderSceneToTargetFbo(scene, camera, this.ctx.fboMsaa, fboW, fboH, false, {
+      this._renderSceneToTargetFbo(scene, camera, this._ctx.fboMsaa, fboW, fboH, false, {
         renderMode: 'normal',
         clearColor: TRANSPARENT_CLEAR_RGBA,
         wipeoutEraseAlpha: k > 0,
@@ -4118,69 +3880,19 @@ export class XCadWebGL2Renderer {
       });
 
       // Resolve sheet k via fboMsaa -> fboResolve -> copyTexSubImage2D into texSheetScratch (`texCompareA`).
-      this.disableClip();
-      if (typeof gl.copyTexSubImage2D === 'function') {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.ctx.fboResolve);
-        gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboResolve);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, bufs.texCompareA);
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, fboW, fboH);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-      } else {
-        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.ctx.fboMsaa);
-        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, bufs.fboCompareResolveA);
-        gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this._resolveMsaaToCompareTex(fboW, fboH, bufs.texCompareA, bufs.fboCompareResolveA);
 
       // Composite premultiplied texSheetScratch onto texOverlayAccum (`fboCompareResolveB`) with u_opacityScale.
-      gl.bindFramebuffer(gl.FRAMEBUFFER, bufs.fboCompareResolveB);
-      gl.viewport(0, 0, fboW, fboH);
-      this.disableClip();
-      gl.disable(gl.DEPTH_TEST);
-      gl.depthMask(false);
-      gl.enable(gl.BLEND);
+      this._beginFullscreenPass(bufs.fboCompareResolveB, fboW, fboH, true);
       gl.blendEquation?.(gl.FUNC_ADD ?? 0x8006);
-      gl.blendFuncSeparate(
-        gl.ONE,
-        gl.ONE_MINUS_SRC_ALPHA,
-        gl.ONE,
-        gl.ONE_MINUS_SRC_ALPHA,
-      );
-
-      gl.useProgram(overlayProg.program);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, bufs.texCompareA);
-      gl.uniform1i(overlayProg.uniforms['u_sheetTex'] ?? null, 0);
-      gl.uniform1f(
-        overlayProg.uniforms['u_opacityScale'] ?? null,
-        Math.min(1, Math.max(0, sheetCfg.opacity)),
-      );
-      gl.bindVertexArray(progs.fullscreenVao);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindVertexArray(null);
-      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this._drawOverlayQuad(overlayProg, progs.fullscreenVao, bufs.texCompareA, Math.min(1, Math.max(0, sheetCfg.opacity)));
       gl.disable(gl.BLEND);
     }
 
     // Present texOverlayAccum (`fboCompareResolveB`) to default canvas framebuffer.
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, canvasW, canvasH);
-    this.disableClip();
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.disable(gl.BLEND);
-    gl.useProgram(overlayProg.program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, bufs.texCompareB);
-    gl.uniform1i(overlayProg.uniforms['u_sheetTex'] ?? null, 0);
-    gl.uniform1f(overlayProg.uniforms['u_opacityScale'] ?? null, 1.0);
-    gl.bindVertexArray(progs.fullscreenVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    this._beginFullscreenPass(null, canvasW, canvasH, false);
+    this._drawOverlayQuad(overlayProg, progs.fullscreenVao, bufs.texCompareB, 1.0);
     gl.depthMask(true);
   }
 
@@ -4195,20 +3907,20 @@ export class XCadWebGL2Renderer {
     unionExtentsWcs: readonly [number, number, number, number],
     baseSlotOnly = false,
   ): boolean {
-    if (this.disposed || this.ctx.isContextLost()) return false;
-    const sceneA = this.ensureSceneReadyForComposite(baseSceneKey);
-    const sceneB = this.ensureSceneReadyForComposite(targetSceneKey);
+    if (this._disposed || this._ctx.isContextLost()) return false;
+    const sceneA = this._ensureSceneReadyForComposite(baseSceneKey);
+    const sceneB = this._ensureSceneReadyForComposite(targetSceneKey);
     if (!sceneA || !sceneB) return false;
 
-    const hs = this.ctx.ensureHotspotFramebuffers();
-    const progs = this.ctx.ensureComparePrograms();
-    const gl = this.gl;
+    const hs = this._ctx.ensureHotspotFramebuffers();
+    const progs = this._ctx.ensureComparePrograms();
+    const gl = this._gl;
 
-    const originA: [number, number] = sceneA.getRetainedBasePayload()?.head.originF64 ?? [
+    const originA: [number, number] = sceneA._getRetainedBasePayload()?.head.originF64 ?? [
       sceneA.camera.originX,
       sceneA.camera.originY,
     ];
-    const originB: [number, number] = sceneB.getRetainedBasePayload()?.head.originF64 ?? [
+    const originB: [number, number] = sceneB._getRetainedBasePayload()?.head.originF64 ?? [
       sceneB.camera.originX,
       sceneB.camera.originY,
     ];
@@ -4218,13 +3930,13 @@ export class XCadWebGL2Renderer {
     hsCam.setOrigin(originA);
     hsCam.fitExtents(unionExtentsWcs, 0.0);
 
-    this.frameCounter += 1;
-    this.ctx.glyphAtlas.setCurrentFrame(this.frameCounter);
+    this._frameCounter += 1;
+    this._ctx.glyphAtlas.setCurrentFrame(this._frameCounter);
 
     // 1. Render Sheet A full-extent coverage into texHotspotA (512x512).
     gl.bindFramebuffer(gl.FRAMEBUFFER, hs.fboHotspot512);
     gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hs.texHotspotA, 0);
-    this.renderSceneToTargetFbo(sceneA, hsCam, hs.fboHotspot512, hs.renderSize, hs.renderSize, false, {
+    this._renderSceneToTargetFbo(sceneA, hsCam, hs.fboHotspot512, hs.renderSize, hs.renderSize, false, {
       renderMode: 'coverage-diff',
       clearColor: TRANSPARENT_CLEAR_RGBA,
       effectiveDpr: 1,
@@ -4240,9 +3952,9 @@ export class XCadWebGL2Renderer {
       originA,
       originB,
       alignment,
-      this.alignedRteToClipMat,
+      this._alignedRteToClipMat,
     );
-    this.renderSceneToTargetFbo(sceneB, hsCam, hs.fboHotspot512, hs.renderSize, hs.renderSize, false, {
+    this._renderSceneToTargetFbo(sceneB, hsCam, hs.fboHotspot512, hs.renderSize, hs.renderSize, false, {
       renderMode: 'coverage-diff',
       clearColor: TRANSPARENT_CLEAR_RGBA,
       rteToClipOverride: matB,
@@ -4255,35 +3967,15 @@ export class XCadWebGL2Renderer {
 
     // 3. Encode 512x512 diff mask into texHotspotDiff512 using diffCompositeProg (u_hotspotEncode = 1).
     gl.bindFramebuffer(gl.FRAMEBUFFER, hs.fboHotspot512);
-    gl.framebufferTexture2D?.(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.TEXTURE_2D,
-      hs.texHotspotDiff512,
-      0,
-    );
-    gl.viewport(0, 0, hs.renderSize, hs.renderSize);
-    this.disableClip();
-    gl.disable(gl.DEPTH_TEST);
-    gl.depthMask(false);
-    gl.disable(gl.BLEND);
+    gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hs.texHotspotDiff512, 0);
+    this._beginFullscreenPass(hs.fboHotspot512, hs.renderSize, hs.renderSize, false);
 
     const diffProg = progs.diffCompositeProg;
-    gl.useProgram(diffProg.program);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, hs.texHotspotA);
-    gl.uniform1i(diffProg.uniforms['u_texA'] ?? null, 0);
-    gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
-    gl.bindTexture(gl.TEXTURE_2D, hs.texHotspotB);
-    gl.uniform1i(diffProg.uniforms['u_texB'] ?? null, 1);
-    gl.uniform2f(diffProg.uniforms['u_texSize'] ?? null, hs.renderSize, hs.renderSize);
-    gl.uniform1f(diffProg.uniforms['u_dpr'] ?? null, 1.0);
+    this._bindDiffInputs(diffProg, hs.texHotspotA, hs.texHotspotB, hs.renderSize, hs.renderSize, 1.0);
     gl.uniform1i(diffProg.uniforms['u_hotspotEncode'] ?? null, 1);
     gl.uniform1i(diffProg.uniforms['u_curtainEnabled'] ?? null, 0);
     gl.uniform1f(diffProg.uniforms['u_curtainX'] ?? null, 0.5);
-    gl.bindVertexArray(progs.fullscreenVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
+    this._drawFullscreenTri(progs.fullscreenVao);
 
     // 4. GPU 8x8 Max-Reduction from 512x512 -> 64x64 fboHotspot64.
     gl.bindFramebuffer(gl.FRAMEBUFFER, hs.fboHotspot64);
@@ -4292,27 +3984,21 @@ export class XCadWebGL2Renderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, hs.texHotspotDiff512);
     gl.uniform1i(progs.hotspotReduceProg.uniforms['u_sourceTex'] ?? null, 0);
-    gl.bindVertexArray(progs.fullscreenVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindVertexArray(null);
-
-    gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    this._drawFullscreenTri(progs.fullscreenVao);
+    this._unbindDiffTextures();
 
     // 5. Async WebGL2 PIXEL_PACK_BUFFER + gl.fenceSync readback (zero blocking stall).
     // Store the exact square-fitted `hsCam` f64 world bounds so non-square drawings decode accurately.
     const halfSpanWcs = (HOTSPOT_RENDER_SIZE * 0.5) / Math.max(1e-9, hsCam.scale);
-    const scanToken = ++this.hotspotScanToken;
-    this.pendingHotspotToken = scanToken;
-    this.pendingHotspotUnionExtents = [
+    const scanToken = ++this._hotspotScanToken;
+    this._pendingHotspotToken = scanToken;
+    this._pendingHotspotUnionExtents = [
       hsCam.centerX - halfSpanWcs,
       hsCam.centerY - halfSpanWcs,
       hsCam.centerX + halfSpanWcs,
       hsCam.centerY + halfSpanWcs,
     ];
-    this.pendingHotspotSyncFallbackRgba = null;
+    this._pendingHotspotSyncFallbackRgba = null;
 
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, hs.fboHotspot64);
     if (
@@ -4325,10 +4011,10 @@ export class XCadWebGL2Renderer {
       gl.readPixels(0, 0, hs.gridSize, hs.gridSize, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, 0);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE ?? 0x9117, 0);
-      this.ctx.setPendingHotspotSync(sync);
+      this._ctx.setPendingHotspotSync(sync);
       if (!sync) {
-        this.pendingHotspotUnionExtents = null;
-        this.pendingHotspotToken = 0;
+        this._pendingHotspotUnionExtents = null;
+        this._pendingHotspotToken = 0;
       }
       gl.flush?.();
     } else {
@@ -4336,12 +4022,12 @@ export class XCadWebGL2Renderer {
       if (typeof gl.readPixels === 'function') {
         gl.readPixels(0, 0, hs.gridSize, hs.gridSize, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, rgba);
       }
-      this.pendingHotspotSyncFallbackRgba = rgba;
+      this._pendingHotspotSyncFallbackRgba = rgba;
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.depthMask(true);
-    return this.pendingHotspotUnionExtents !== null;
+    return this._pendingHotspotUnionExtents !== null;
   }
 
   /**
@@ -4350,39 +4036,39 @@ export class XCadWebGL2Renderer {
    * or `null` while still in flight.
    */
   pollHotspotScanResult(): DiffHotspot[] | null {
-    if (this.disposed || this.ctx.isContextLost()) {
-      this.pendingHotspotUnionExtents = null;
-      this.pendingHotspotSyncFallbackRgba = null;
-      this.pendingHotspotToken = 0;
+    if (this._disposed || this._ctx.isContextLost()) {
+      this._pendingHotspotUnionExtents = null;
+      this._pendingHotspotSyncFallbackRgba = null;
+      this._pendingHotspotToken = 0;
       return [];
     }
-    if (!this.pendingHotspotUnionExtents || this.pendingHotspotToken !== this.hotspotScanToken) {
+    if (!this._pendingHotspotUnionExtents || this._pendingHotspotToken !== this._hotspotScanToken) {
       return null;
     }
-    const extents = this.pendingHotspotUnionExtents;
+    const extents = this._pendingHotspotUnionExtents;
 
-    if (this.pendingHotspotSyncFallbackRgba) {
-      const rgba = this.pendingHotspotSyncFallbackRgba;
-      this.pendingHotspotSyncFallbackRgba = null;
-      this.pendingHotspotUnionExtents = null;
-      this.pendingHotspotToken = 0;
+    if (this._pendingHotspotSyncFallbackRgba) {
+      const rgba = this._pendingHotspotSyncFallbackRgba;
+      this._pendingHotspotSyncFallbackRgba = null;
+      this._pendingHotspotUnionExtents = null;
+      this._pendingHotspotToken = 0;
       return extractHotspotsFromGrid64(rgba, extents, HOTSPOT_GRID_SIZE);
     }
 
-    const sync = this.ctx.getPendingHotspotSync();
+    const sync = this._ctx.getPendingHotspotSync();
     if (!sync) {
-      this.pendingHotspotUnionExtents = null;
-      this.pendingHotspotToken = 0;
+      this._pendingHotspotUnionExtents = null;
+      this._pendingHotspotToken = 0;
       return [];
     }
 
-    const gl = this.gl;
+    const gl = this._gl;
     const status = gl.clientWaitSync?.(sync, 0, 0);
     const waitFailed = status === (gl.WAIT_FAILED ?? 0x911d);
     if (waitFailed) {
-      this.ctx.setPendingHotspotSync(null);
-      this.pendingHotspotUnionExtents = null;
-      this.pendingHotspotToken = 0;
+      this._ctx.setPendingHotspotSync(null);
+      this._pendingHotspotUnionExtents = null;
+      this._pendingHotspotToken = 0;
       return [];
     }
     const signaled =
@@ -4392,34 +4078,125 @@ export class XCadWebGL2Renderer {
       return null;
     }
 
-    const hs = this.ctx.ensureHotspotFramebuffers();
+    const hs = this._ctx.ensureHotspotFramebuffers();
     const rgba = new Uint8Array(hs.gridSize * hs.gridSize * 4);
     if (hs.pboHotspot64 && typeof gl.PIXEL_PACK_BUFFER === 'number') {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, hs.pboHotspot64);
       gl.getBufferSubData?.(gl.PIXEL_PACK_BUFFER, 0, rgba);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     }
-    this.ctx.setPendingHotspotSync(null);
-    this.pendingHotspotUnionExtents = null;
-    this.pendingHotspotToken = 0;
+    this._ctx.setPendingHotspotSync(null);
+    this._pendingHotspotUnionExtents = null;
+    this._pendingHotspotToken = 0;
     return extractHotspotsFromGrid64(rgba, extents, HOTSPOT_GRID_SIZE);
   }
 
   /** Immediately releases lazy compare/overlay and hotspot GPU buffers (`0` bytes in resource pool). */
   releaseCompareResources(): void {
-    this.ctx.invalidateCompareCoverageCache();
-    this.pendingHotspotUnionExtents = null;
-    this.pendingHotspotSyncFallbackRgba = null;
-    this.pendingHotspotToken = 0;
-    this.hotspotScanToken += 1;
-    if (!this.ctx.isDisposed()) {
-      this.ctx.releaseCompareTextures();
-      this.ctx.releaseHotspotFramebuffers();
+    this._ctx.invalidateCompareCoverageCache();
+    this._pendingHotspotUnionExtents = null;
+    this._pendingHotspotSyncFallbackRgba = null;
+    this._pendingHotspotToken = 0;
+    this._hotspotScanToken += 1;
+    if (!this._ctx.isDisposed()) {
+      this._ctx.releaseCompareTextures();
+      this._ctx.releaseHotspotFramebuffers();
     }
   }
 
-  private rebindTriOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
-    const gl = this.gl;
+  private _resolveMsaaToCompareTex(
+    w: number,
+    h: number,
+    targetTex: WebGLTexture,
+    fallbackFbo: WebGLFramebuffer,
+  ): void {
+    const gl = this._gl;
+    this._disableClip();
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._ctx.fboMsaa);
+    if (typeof gl.copyTexSubImage2D === 'function') {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._ctx.fboResolve);
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._ctx.fboResolve);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, targetTex);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    } else {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fallbackFbo);
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private _beginFullscreenPass(
+    fbo: WebGLFramebuffer | null,
+    w: number,
+    h: number,
+    blend: boolean,
+  ): void {
+    const gl = this._gl;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, w, h);
+    this._disableClip();
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    if (blend) gl.enable(gl.BLEND);
+    else gl.disable(gl.BLEND);
+  }
+
+  private _drawFullscreenTri(vao: WebGLVertexArrayObject): void {
+    const gl = this._gl;
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindVertexArray(null);
+  }
+
+  private _bindDiffInputs(
+    prog: ProgramInfo,
+    texA: WebGLTexture,
+    texB: WebGLTexture,
+    w: number,
+    h: number,
+    dpr: number,
+  ): void {
+    const gl = this._gl;
+    gl.useProgram(prog.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texA);
+    gl.uniform1i(prog.uniforms['u_texA'] ?? null, 0);
+    gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
+    gl.bindTexture(gl.TEXTURE_2D, texB);
+    gl.uniform1i(prog.uniforms['u_texB'] ?? null, 1);
+    gl.uniform2f(prog.uniforms['u_texSize'] ?? null, w, h);
+    gl.uniform1f(prog.uniforms['u_dpr'] ?? null, dpr);
+  }
+
+  private _unbindDiffTextures(): void {
+    const gl = this._gl;
+    gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private _drawOverlayQuad(
+    prog: ProgramInfo,
+    vao: WebGLVertexArrayObject,
+    tex: WebGLTexture,
+    opacity: number,
+  ): void {
+    const gl = this._gl;
+    gl.useProgram(prog.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(prog.uniforms['u_sheetTex'] ?? null, 0);
+    gl.uniform1f(prog.uniforms['u_opacityScale'] ?? null, opacity);
+    this._drawFullscreenTri(vao);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private _rebindTriOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
+    const gl = this._gl;
     const stride = XCF_TRI0_RECORD_BYTES;
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, baseByteOffset);
@@ -4431,8 +4208,8 @@ export class XCadWebGL2Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
-  private rebindLineOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
-    const gl = this.gl;
+  private _rebindLineOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
+    const gl = this._gl;
     const stride = XCF_LIN0_RECORD_BYTES;
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, baseByteOffset);
@@ -4444,19 +4221,19 @@ export class XCadWebGL2Renderer {
   }
 
   dispose(): void {
-    if (this.disposed) return;
+    if (this._disposed) return;
     this.releaseCompareResources();
-    this.disposed = true;
-    const gl = this.gl;
+    this._disposed = true;
+    const gl = this._gl;
 
-    this.unsubscribeAtlas?.();
-    this.unsubscribeAtlas = null;
-    this.unsubscribeContextLost?.();
-    this.unsubscribeContextLost = null;
-    this.unsubscribeContextRestored?.();
-    this.unsubscribeContextRestored = null;
-    this.unsubscribeSharedBytes?.();
-    this.unsubscribeSharedBytes = null;
+    this._unsubscribeAtlas?.();
+    this._unsubscribeAtlas = null;
+    this._unsubscribeContextLost?.();
+    this._unsubscribeContextLost = null;
+    this._unsubscribeContextRestored?.();
+    this._unsubscribeContextRestored = null;
+    this._unsubscribeSharedBytes?.();
+    this._unsubscribeSharedBytes = null;
 
     gl.useProgram(null);
     gl.bindVertexArray(null);
@@ -4471,17 +4248,17 @@ export class XCadWebGL2Renderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
 
-    for (const [key, scene] of this.ownedScenes) {
-      if (this.resourcePool) {
-        this.resourcePool.removeScene(key);
+    for (const [key, scene] of this._ownedScenes) {
+      if (this._resourcePool) {
+        this._resourcePool.removeScene(key);
       } else {
         scene.dispose();
       }
     }
-    this.ownedScenes.clear();
+    this._ownedScenes.clear();
 
-    if (this.ownsSharedContext) {
-      this.ctx.dispose();
+    if (this._ownsSharedContext) {
+      this._ctx.dispose();
     }
   }
 
@@ -4568,15 +4345,15 @@ function writeGlyphQuadVertices(
 }
 
 interface MergeStream {
-  kind: 'tri' | 'line' | 'text' | 'image';
-  slotId: number;
-  cursor: number;
-  length: number;
+  _kind: 'tri' | 'line' | 'text' | 'image';
+  _slotId: number;
+  _cursor: number;
+  _length: number;
   peekOrder(): number;
   peekViewport(): number;
-  triOrLineIndex?: () => number;
-  textRun?: () => ParsedTextRun;
-  imageIdx?: () => number;
+  _triOrLineIndex?: () => number;
+  _textRun?: () => ParsedTextRun;
+  _imageIdx?: () => number;
 }
 
 /**
@@ -4598,39 +4375,39 @@ export function buildGlobalPass2KWayMerge(
     if (slot.transTriMeta.length > 0) {
       const meta = slot.transTriMeta;
       const s: MergeStream = {
-        kind: 'tri',
-        slotId: slot.slotId,
-        cursor: 0,
-        length: meta.length,
-        peekOrder: () => meta[s.cursor]!.drawOrder,
-        peekViewport: () => meta[s.cursor]!.viewportId,
-        triOrLineIndex: () => s.cursor,
+        _kind: 'tri',
+        _slotId: slot.slotId,
+        _cursor: 0,
+        _length: meta.length,
+        peekOrder: () => meta[s._cursor]!._drawOrder,
+        peekViewport: () => meta[s._cursor]!._viewportId,
+        _triOrLineIndex: () => s._cursor,
       };
       streams.push(s);
     }
     if (slot.transLineMeta.length > 0) {
       const meta = slot.transLineMeta;
       const s: MergeStream = {
-        kind: 'line',
-        slotId: slot.slotId,
-        cursor: 0,
-        length: meta.length,
-        peekOrder: () => meta[s.cursor]!.drawOrder,
-        peekViewport: () => meta[s.cursor]!.viewportId,
-        triOrLineIndex: () => s.cursor,
+        _kind: 'line',
+        _slotId: slot.slotId,
+        _cursor: 0,
+        _length: meta.length,
+        peekOrder: () => meta[s._cursor]!._drawOrder,
+        peekViewport: () => meta[s._cursor]!._viewportId,
+        _triOrLineIndex: () => s._cursor,
       };
       streams.push(s);
     }
     if (slot.textRuns.length > 0) {
       const runs = slot.textRuns;
       const s: MergeStream = {
-        kind: 'text',
-        slotId: slot.slotId,
-        cursor: 0,
-        length: runs.length,
-        peekOrder: () => runs[s.cursor]!.drawOrder,
-        peekViewport: () => runs[s.cursor]!.viewportId,
-        textRun: () => runs[s.cursor]!,
+        _kind: 'text',
+        _slotId: slot.slotId,
+        _cursor: 0,
+        _length: runs.length,
+        peekOrder: () => runs[s._cursor]!.drawOrder,
+        peekViewport: () => runs[s._cursor]!.viewportId,
+        _textRun: () => runs[s._cursor]!,
       };
       streams.push(s);
     }
@@ -4679,13 +4456,13 @@ export function buildGlobalPass2KWayMerge(
   if (translucentImgs.length > 0) {
     translucentImgs.sort((a, b) => a.drawOrder - b.drawOrder);
     const s: MergeStream = {
-      kind: 'image',
-      slotId: -1,
-      cursor: 0,
-      length: translucentImgs.length,
-      peekOrder: () => translucentImgs[s.cursor]!.drawOrder,
-      peekViewport: () => translucentImgs[s.cursor]!.viewportId,
-      imageIdx: () => translucentImgs[s.cursor]!.idx,
+      _kind: 'image',
+      _slotId: -1,
+      _cursor: 0,
+      _length: translucentImgs.length,
+      peekOrder: () => translucentImgs[s._cursor]!.drawOrder,
+      peekViewport: () => translucentImgs[s._cursor]!.viewportId,
+      _imageIdx: () => translucentImgs[s._cursor]!.idx,
     };
     streams.push(s);
   }
@@ -4693,13 +4470,13 @@ export function buildGlobalPass2KWayMerge(
   if (missingHintRuns.length > 0) {
     missingHintRuns.sort((a, b) => a.drawOrder - b.drawOrder);
     const s: MergeStream = {
-      kind: 'text',
-      slotId: -2,
-      cursor: 0,
-      length: missingHintRuns.length,
-      peekOrder: () => missingHintRuns[s.cursor]!.drawOrder,
-      peekViewport: () => missingHintRuns[s.cursor]!.viewportId,
-      textRun: () => missingHintRuns[s.cursor]!,
+      _kind: 'text',
+      _slotId: -2,
+      _cursor: 0,
+      _length: missingHintRuns.length,
+      peekOrder: () => missingHintRuns[s._cursor]!.drawOrder,
+      peekViewport: () => missingHintRuns[s._cursor]!.viewportId,
+      _textRun: () => missingHintRuns[s._cursor]!,
     };
     streams.push(s);
   }
@@ -4739,12 +4516,12 @@ export function buildGlobalPass2KWayMerge(
     const vp = chosen.peekViewport();
     const last = batches[batches.length - 1];
 
-    if (chosen.kind === 'tri') {
-      const idx = chosen.triOrLineIndex!();
+    if (chosen._kind === 'tri') {
+      const idx = chosen._triOrLineIndex!();
       if (
         last &&
         last.kind === 'tri' &&
-        last.slotId === chosen.slotId &&
+        last.slotId === chosen._slotId &&
         last.viewportId === vp &&
         last.start + last.count === idx
       ) {
@@ -4753,7 +4530,7 @@ export function buildGlobalPass2KWayMerge(
       } else {
         batches.push({
           kind: 'tri',
-          slotId: chosen.slotId,
+          slotId: chosen._slotId,
           viewportId: vp,
           start: idx,
           count: 1,
@@ -4761,12 +4538,12 @@ export function buildGlobalPass2KWayMerge(
           maxDrawOrder: bestOrder,
         });
       }
-    } else if (chosen.kind === 'line') {
-      const idx = chosen.triOrLineIndex!();
+    } else if (chosen._kind === 'line') {
+      const idx = chosen._triOrLineIndex!();
       if (
         last &&
         last.kind === 'line' &&
-        last.slotId === chosen.slotId &&
+        last.slotId === chosen._slotId &&
         last.viewportId === vp &&
         last.start + last.count === idx
       ) {
@@ -4775,7 +4552,7 @@ export function buildGlobalPass2KWayMerge(
       } else {
         batches.push({
           kind: 'line',
-          slotId: chosen.slotId,
+          slotId: chosen._slotId,
           viewportId: vp,
           start: idx,
           count: 1,
@@ -4783,9 +4560,9 @@ export function buildGlobalPass2KWayMerge(
           maxDrawOrder: bestOrder,
         });
       }
-    } else if (chosen.kind === 'text') {
-      const run = chosen.textRun!();
-      const textSlotGroup = chosen.slotId < 0 ? -1 : 0;
+    } else if (chosen._kind === 'text') {
+      const run = chosen._textRun!();
+      const textSlotGroup = chosen._slotId < 0 ? -1 : 0;
       if (last && last.kind === 'text' && last.slotId === textSlotGroup && last.viewportId === vp) {
         last.runs.push(run);
         last.maxDrawOrder = bestOrder;
@@ -4803,14 +4580,14 @@ export function buildGlobalPass2KWayMerge(
     } else {
       batches.push({
         kind: 'image',
-        imageIdx: chosen.imageIdx!(),
+        imageIdx: chosen._imageIdx!(),
         viewportId: vp,
         drawOrder: bestOrder,
       });
     }
 
-    chosen.cursor += 1;
-    if (chosen.cursor >= chosen.length) {
+    chosen._cursor += 1;
+    if (chosen._cursor >= chosen._length) {
       const popped = heap.pop()!;
       if (heap.length > 0) {
         heap[0] = popped;

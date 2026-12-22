@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -62,6 +64,8 @@ export function createMockHostSandbox(options = {}) {
 
   const drawings = new Map();
   const xcfBlobs = new Map();
+  const xcfUpstreams = new Map();
+  const sourceBlobs = new Map();
   const annotations = new Map();
   const webhookEvents = [];
   let failNextSave = false;
@@ -111,6 +115,8 @@ export function createMockHostSandbox(options = {}) {
         if (cfg.reset) {
           drawings.clear();
           xcfBlobs.clear();
+          xcfUpstreams.clear();
+          sourceBlobs.clear();
           annotations.clear();
           webhookEvents.length = 0;
           failNextSave = false;
@@ -145,13 +151,10 @@ export function createMockHostSandbox(options = {}) {
           const fetchUrl = /^https?:\/\//i.test(xcfRel)
             ? xcfRel
             : `${xcadOrigin}${xcfRel.startsWith('/') ? '' : '/'}${xcfRel}`;
-          const dl = await fetch(fetchUrl);
-          if (!dl.ok) {
-            throw new Error(`Failed downloading layout XCF (${dl.status}) from ${fetchUrl}`);
-          }
-          const bytes = Buffer.from(await dl.arrayBuffer());
           const storageKey = `${jobId}-lay-${i}.xcf`;
-          xcfBlobs.set(storageKey, bytes);
+          const byteLen = Number(lay.byteLen) || 0;
+          const etag = String(lay.etag || '');
+          xcfUpstreams.set(storageKey, { fetchUrl, byteLen, etag });
           layoutsOut.push({
             layoutIndex: typeof lay.layoutIndex === 'number' ? lay.layoutIndex : i,
             nickName: String(lay.layoutNickName || lay.nickName || lay.layoutName || `Layout${i}`),
@@ -163,8 +166,55 @@ export function createMockHostSandbox(options = {}) {
             handle: String(lay.layoutHandleHex || lay.handle || lay.layoutHandle || '0').toUpperCase(),
             storageKey,
             fileUrl: `/biz-api/files/${encodeURIComponent(storageKey)}`,
-            byteLen: bytes.byteLength,
+            byteLen,
           });
+        }
+
+        let appendToFileId = '';
+        if (typeof payload.extData === 'string' && payload.extData.trim().startsWith('{')) {
+          try {
+            const parsedExt = JSON.parse(payload.extData);
+            if (parsedExt && typeof parsedExt.appendToFileId === 'string' && parsedExt.appendToFileId) {
+              appendToFileId = parsedExt.appendToFileId;
+            }
+          } catch {
+            // Non-JSON extData; keep verbatim
+          }
+        } else if (
+          payload.extData &&
+          typeof payload.extData === 'object' &&
+          typeof payload.extData.appendToFileId === 'string'
+        ) {
+          appendToFileId = payload.extData.appendToFileId;
+        }
+
+        if (appendToFileId && drawings.has(appendToFileId)) {
+          const target = drawings.get(appendToFileId);
+          if (layoutsOut.length > 0) {
+            const mergedLayouts = Array.isArray(target.layouts) ? target.layouts.slice() : [];
+            for (const nextLay of layoutsOut) {
+              const nextGlobal = String(nextLay.globalName || '').toLowerCase();
+              const existingIdx = mergedLayouts.findIndex(
+                (item) =>
+                  (nextGlobal && String(item.globalName || '').toLowerCase() === nextGlobal) ||
+                  (!nextGlobal && String(item.nickName || '') === String(nextLay.nickName || '')),
+              );
+              if (existingIdx >= 0) {
+                mergedLayouts[existingIdx] = nextLay;
+              } else {
+                mergedLayouts.push(nextLay);
+              }
+            }
+            target.layouts = mergedLayouts;
+            target.receivedAtMs = Date.now();
+          }
+          sendJson(res, 200, {
+            ok: true,
+            fileId: appendToFileId,
+            appendedFromJobId: jobId,
+            layoutCount: target.layouts.length,
+          });
+          return;
         }
 
         drawings.set(jobId, {
@@ -177,6 +227,37 @@ export function createMockHostSandbox(options = {}) {
         });
 
         sendJson(res, 200, { ok: true, fileId: jobId, layoutCount: layoutsOut.length });
+        return;
+      }
+
+      // Retain uploaded CAD source bytes on the business host so secondary Paper layouts can be converted on demand even after page reloads
+      if (method === 'POST' && pathname === '/biz-api/sources') {
+        const fileId = reqUrl.searchParams.get('fileId') || '';
+        if (!fileId) {
+          sendJson(res, 400, { error: 'missing_file_id' });
+          return;
+        }
+        const fileName = reqUrl.searchParams.get('fileName') || `${fileId}.dwg`;
+        const bytes = await readBodyBuffer(req, 128 * 1024 * 1024);
+        sourceBlobs.set(fileId, { bytes, fileName });
+        sendJson(res, 201, { ok: true, fileId, byteLen: bytes.byteLength });
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/biz-api/sources/')) {
+        const fileId = decodeURIComponent(pathname.slice('/biz-api/sources/'.length));
+        const entry = sourceBlobs.get(fileId);
+        if (!entry) {
+          sendJson(res, 404, { error: 'not_found', message: `CAD source "${fileId}" not found` });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': entry.bytes.byteLength,
+          'X-Source-Filename': encodeURIComponent(entry.fileName),
+          'Cache-Control': 'no-store',
+        });
+        res.end(entry.bytes);
         return;
       }
 
@@ -221,11 +302,70 @@ export function createMockHostSandbox(options = {}) {
       if (method === 'GET' && pathname.startsWith('/biz-api/files/')) {
         const key = decodeURIComponent(pathname.slice('/biz-api/files/'.length));
         const blob = xcfBlobs.get(key);
+        const noRange = reqUrl.searchParams.get('noRange') === '1';
+
         if (!blob) {
-          sendJson(res, 404, { error: 'not_found', message: `XCF file "${key}" not found` });
+          const upstream = xcfUpstreams.get(key);
+          if (!upstream) {
+            sendJson(res, 404, { error: 'not_found', message: `XCF file "${key}" not found` });
+            return;
+          }
+          const forwardHeaders = {};
+          if (!noRange && req.headers.range) {
+            forwardHeaders.Range = req.headers.range;
+          }
+          if (req.headers['if-none-match']) {
+            forwardHeaders['If-None-Match'] = req.headers['if-none-match'];
+          }
+          const upstreamRes = await fetch(upstream.fetchUrl, {
+            method: 'GET',
+            headers: forwardHeaders,
+          });
+          const respHeaders = {
+            'Cache-Control': 'no-store',
+          };
+          const passthroughHeaderNames = [
+            'content-type',
+            'accept-ranges',
+            'content-range',
+            'content-length',
+            'etag',
+          ];
+          for (const hName of passthroughHeaderNames) {
+            if (noRange && (hName === 'accept-ranges' || hName === 'content-range')) {
+              continue;
+            }
+            const val = upstreamRes.headers.get(hName);
+            if (val !== null) {
+              respHeaders[hName] = val;
+            }
+          }
+          if (!respHeaders['content-type']) {
+            respHeaders['content-type'] = 'application/octet-stream';
+          }
+          if (noRange) {
+            respHeaders['x-xcad-stream-mode'] = '200-no-range';
+          }
+          if (res.destroyed) {
+            if (upstreamRes.body) {
+              await upstreamRes.body.cancel().catch(() => {});
+            }
+            return;
+          }
+          res.writeHead(upstreamRes.status, respHeaders);
+          if (!upstreamRes.body) {
+            res.end();
+            return;
+          }
+          try {
+            await pipeline(Readable.fromWeb(upstreamRes.body), res);
+          } catch (pipeErr) {
+            if (!pipeErr || pipeErr.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+              throw pipeErr;
+            }
+          }
           return;
         }
-        const noRange = reqUrl.searchParams.get('noRange') === '1';
         const chunkDelayMs = Math.max(0, Math.min(200, Number(reqUrl.searchParams.get('chunkDelayMs') || 0)));
         const rangeHeader = !noRange ? req.headers.range : undefined;
 
@@ -357,10 +497,14 @@ export function createMockHostSandbox(options = {}) {
 
       sendJson(res, 404, { error: 'not_found', path: pathname });
     } catch (err) {
-      sendJson(res, 500, {
-        error: 'internal_error',
-        message: err instanceof Error ? err.message : String(err),
-      });
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          error: 'internal_error',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 
