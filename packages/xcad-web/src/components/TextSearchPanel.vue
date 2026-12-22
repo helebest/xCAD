@@ -1,13 +1,7 @@
 <script setup lang="ts">
-import {
-  RiArrowDownSLine,
-  RiArrowUpSLine,
-  RiSearchLine,
-} from '@remixicon/vue';
+import { RiSearchLine } from '@remixicon/vue';
 import type { TextSearchMatch } from '@xcad/sdk';
-import { nextTick, ref, watch } from 'vue';
-import { Badge } from './ui/badge';
-import { Button, IconButton } from './ui/button';
+import { computed, nextTick, ref, watch } from 'vue';
 import { FloatingPanel } from './ui/floating-panel';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
@@ -16,7 +10,7 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     query: string;
-    caseSensitive: boolean;
+    caseSensitive?: boolean;
     loadingIndex: boolean;
     searching: boolean;
     indexError: string | null;
@@ -29,10 +23,20 @@ const props = withDefaults(
     suppressOpenFocus?: boolean;
   }>(),
   {
+    caseSensitive: false,
     activeLayoutName: null,
     layerNamesById: () => ({}),
     suppressOpenFocus: false,
   },
+);
+
+const showBody = computed(
+  () =>
+    !props.hasActiveDrawing ||
+    props.loadingIndex ||
+    Boolean(props.indexError) ||
+    props.searching ||
+    props.query.trim().length > 0,
 );
 
 function formatSpaceLabel(match: TextSearchMatch): string {
@@ -137,63 +141,24 @@ watch(
       <RiSearchLine class="w-[15px] h-[15px] text-foreground shrink-0" aria-hidden="true" />
     </template>
 
-    <template #actions>
-      <Badge mono class="mr-1" data-testid="search-count">
-        <template v-if="results.length > 0 && activeResultIndex >= 0">
-          {{ activeResultIndex + 1 }}/{{ results.length }}
-        </template>
-        <template v-else-if="results.length > 0">
-          0/{{ results.length }}
-        </template>
-        <template v-else>0</template>
-      </Badge>
-      <IconButton
-        label="上一个结果"
-        :disabled="results.length === 0"
-        class="min-w-[26px] min-h-[26px]"
-        data-testid="search-prev"
-        @click="emit('prevResult')"
-      >
-        <RiArrowUpSLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-      </IconButton>
-      <IconButton
-        label="下一个结果"
-        :disabled="results.length === 0"
-        class="min-w-[26px] min-h-[26px]"
-        data-testid="search-next"
-        @click="emit('nextResult')"
-      >
-        <RiArrowDownSLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-      </IconButton>
-    </template>
-
-    <div class="flex items-center gap-1.5 px-3 py-2 border-b border-border shrink-0">
+    <div
+      class="flex items-center px-3 py-2 shrink-0"
+      :class="showBody ? 'border-b border-border' : ''"
+    >
       <Input
         ref="inputCompRef"
         type="search"
         :model-value="query"
-        placeholder="输入关键字搜索文字 (Ctrl+F)"
+        placeholder="搜索图纸文字"
         aria-label="搜索图纸文字"
         :disabled="!hasActiveDrawing"
         data-testid="search-input"
         @update:model-value="emit('update:query', $event)"
         @keydown="handleKeyDown"
       />
-      <Button
-        variant="outline"
-        size="sm"
-        :pressed="caseSensitive"
-        aria-label="区分大小写"
-        title="区分大小写"
-        class="min-w-[30px] min-h-[30px] px-1.5 font-mono text-meta aria-[pressed=true]:border-accent"
-        data-testid="search-case-toggle"
-        @click="emit('update:caseSensitive', !caseSensitive)"
-      >
-        Aa
-      </Button>
     </div>
 
-    <ScrollArea class="flex-1 min-h-0 flex flex-col">
+    <ScrollArea v-if="showBody" class="flex-1 min-h-0 flex flex-col">
 
     <div v-if="!hasActiveDrawing" class="px-3 py-4 text-center text-meta text-text-secondary">
       请先打开图纸后再搜索文字
@@ -221,12 +186,6 @@ watch(
       data-testid="search-empty"
     >
       未找到匹配文字
-    </div>
-    <div
-      v-else-if="query.trim().length === 0"
-      class="px-3 py-4 text-center text-meta text-text-secondary"
-    >
-      输入关键字即时检索中英文标注与说明
     </div>
 
     <div v-else class="flex-1">
@@ -258,7 +217,7 @@ watch(
                 <span>{{ splitHighlight(item).after }}</span>
               </span>
               <span
-                class="font-mono text-meta shrink-0 tabular-nums text-focus-accent"
+                class="font-sans text-meta shrink-0 text-focus-accent"
                 :data-testid="`search-locate-${idx}`"
               >
                 定位
@@ -266,7 +225,7 @@ watch(
             </div>
             <div class="flex items-center justify-between gap-2 w-full text-meta text-text-secondary">
               <span class="truncate">{{ formatLayerOrEntityLabel(item) }} · {{ formatSpaceLabel(item) }}</span>
-              <span class="font-mono shrink-0 tabular-nums">#{{ idx + 1 }}</span>
+              <span class="font-sans shrink-0 tabular-nums">#{{ idx + 1 }}</span>
             </div>
           </button>
         </li>

@@ -437,7 +437,7 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(fullWrap.find('[data-testid="toggle-show-ucs-icon"]').exists()).toBe(true);
       expect(fullWrap.find('[data-testid="view-rotation-90"]').exists()).toBe(true);
       expect(fullWrap.find('[data-testid="toggle-watermark"]').exists()).toBe(true);
-      expect(fullWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
+      expect(fullWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       fullWrap.unmount();
 
       const themeOnlyWrap = mount(DisplaySettingsPanel, {

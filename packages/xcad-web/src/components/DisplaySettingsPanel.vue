@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RiArrowDownSLine, RiEqualizerLine, RiLockLine } from '@remixicon/vue';
+import { RiEqualizerLine, RiLockLine } from '@remixicon/vue';
 import type { BackgroundTheme, HealthStatus } from '@xcad/sdk';
 import { FloatingPanel } from './ui/floating-panel';
 import { ScrollArea } from './ui/scroll-area';
@@ -25,12 +25,12 @@ const props = withDefaults(
     watermarkEnforced?: boolean;
     watermarkOpacity?: number;
     watermarkAngleDeg?: number;
-    wasmHandshake: string;
-    wasmError: string | null;
-    serverHealth: HealthStatus | null;
-    serverError: string | null;
-    webglError: string | null;
-    sdkVersion: string;
+    wasmHandshake?: string;
+    wasmError?: string | null;
+    serverHealth?: HealthStatus | null;
+    serverError?: string | null;
+    webglError?: string | null;
+    sdkVersion?: string;
   }>(),
   {
     mode: 'full',
@@ -143,7 +143,7 @@ function handleWatermarkToggle(val: boolean): void {
                 线宽缩放比例
               </label>
               <span
-                class="font-mono text-control text-foreground tabular-nums"
+                class="font-sans text-control text-foreground tabular-nums"
                 data-testid="lineweight-scale-readout"
               >
                 {{ props.lineweightScale.toFixed(1) }}x
@@ -215,7 +215,7 @@ function handleWatermarkToggle(val: boolean): void {
           <div class="flex flex-col gap-1.5">
             <div class="flex items-center justify-between gap-2">
               <span class="text-control font-medium text-foreground">2D 视图旋转</span>
-              <span class="font-mono text-meta text-text-secondary tabular-nums">
+              <span class="font-sans text-meta text-text-secondary tabular-nums">
                 {{ props.viewRotationDeg }}°
               </span>
             </div>
@@ -282,7 +282,7 @@ function handleWatermarkToggle(val: boolean): void {
                   水印不透明度
                 </label>
                 <span
-                  class="font-mono text-meta text-foreground tabular-nums"
+                  class="font-sans text-meta text-foreground tabular-nums"
                   data-testid="watermark-opacity-readout"
                 >
                   {{ Math.round(props.watermarkOpacity * 100) }}%
@@ -307,7 +307,7 @@ function handleWatermarkToggle(val: boolean): void {
                   水印倾斜角度
                 </label>
                 <span
-                  class="font-mono text-meta text-foreground tabular-nums"
+                  class="font-sans text-meta text-foreground tabular-nums"
                   data-testid="watermark-angle-readout"
                 >
                   {{ Math.round(props.watermarkAngleDeg) }}°
@@ -327,52 +327,6 @@ function handleWatermarkToggle(val: boolean): void {
             </div>
           </div>
         </div>
-
-        <!-- Collapsible System Diagnostics -->
-        <details class="group px-3.5 py-2.5" data-testid="diagnostics-disclosure">
-          <summary
-            class="flex items-center justify-between gap-2 list-none cursor-pointer text-meta font-medium text-text-secondary hover:text-foreground select-none"
-            data-testid="diagnostics-toggle"
-          >
-            <span>系统诊断与引擎状态</span>
-            <RiArrowDownSLine
-              class="w-4 h-4 shrink-0 transition-transform duration-150 ease-out group-open:rotate-180"
-              aria-hidden="true"
-            />
-          </summary>
-
-          <div class="flex flex-col pt-2.5 gap-1.5" data-testid="diagnostics-section">
-            <div class="flex items-center justify-between gap-3 text-meta">
-              <span class="text-text-secondary">SDK 版本</span>
-              <span class="font-mono text-foreground tabular-nums" data-testid="diag-sdk">
-                {{ props.sdkVersion }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between gap-3 text-meta">
-              <span class="text-text-secondary">WASM 核心</span>
-              <span class="font-mono text-foreground tabular-nums" data-testid="diag-wasm">
-                {{ props.wasmError ? `错误: ${props.wasmError}` : props.wasmHandshake }}
-              </span>
-            </div>
-            <div class="flex items-center justify-between gap-3 text-meta">
-              <span class="text-text-secondary">转换服务</span>
-              <span class="font-mono text-foreground tabular-nums text-right" data-testid="diag-server">
-                <template v-if="props.serverHealth">
-                  {{ props.serverHealth.status }} · {{ props.serverHealth.engine }} (XCF v{{ props.serverHealth.xcfVersion }})
-                </template>
-                <template v-else>
-                  离线 ({{ props.serverError ?? '检测中' }})
-                </template>
-              </span>
-            </div>
-            <div class="flex items-center justify-between gap-3 text-meta">
-              <span class="text-text-secondary">渲染引擎</span>
-              <span class="font-mono text-foreground tabular-nums" data-testid="diag-webgl">
-                {{ props.webglError ? `不可用 (${props.webglError})` : 'WebGL2 就绪' }}
-              </span>
-            </div>
-          </div>
-        </details>
         </template>
       </div>
     </ScrollArea>

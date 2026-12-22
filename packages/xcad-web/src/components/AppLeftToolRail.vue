@@ -52,7 +52,9 @@ const isPanActive = computed<boolean>(
     props.activeTool === 'pan' &&
     !props.measureActive &&
     !props.markupActive &&
-    !props.captureModeActive,
+    !props.captureModeActive &&
+    !props.searchPanelOpen &&
+    !props.bookmarkPanelOpen,
 );
 
 type RailEmitEvent =
@@ -176,7 +178,7 @@ onBeforeUnmount(() => {
       variant="rail"
       size="rail"
       active-tone="focus"
-      :pressed="activeTool === 'zoom-window'"
+      :pressed="activeTool === 'zoom-window' && !searchPanelOpen && !bookmarkPanelOpen"
       aria-label="放大"
       data-testid="tool-zoom-window"
       @click="handleRailClick($event, 'toggle-zoom-window')"

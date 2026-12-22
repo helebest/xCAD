@@ -1673,7 +1673,9 @@ function exitMeasureModeForCompare(): void {
   exitMarkupMode();
 }
 
-function blurExitedRailFocus(mode: 'measure' | 'markup' | 'zoom-window'): void {
+function blurExitedRailFocus(
+  mode: 'measure' | 'markup' | 'zoom-window' | 'search' | 'bookmarks',
+): void {
   if (typeof document === 'undefined') return;
   const active = document.activeElement;
   if (!(active instanceof HTMLElement)) return;
@@ -1682,9 +1684,87 @@ function blurExitedRailFocus(mode: 'measure' | 'markup' | 'zoom-window'): void {
       ? '[data-testid="tool-measure"], [data-testid="measure-tool-subpanel"]'
       : mode === 'markup'
         ? '[data-testid="tool-markup"], [data-testid="markup-tool-subpanel"]'
-        : '[data-testid="tool-zoom-window"]';
+        : mode === 'search'
+          ? '[data-testid="tool-search"], [data-testid="text-search-panel"]'
+          : mode === 'bookmarks'
+            ? '[data-testid="tool-bookmarks"], [data-testid="bookmark-panel"]'
+            : '[data-testid="tool-zoom-window"]';
   if (active.closest(selector)) {
     active.blur();
+  }
+}
+
+function exitConflictingModesForLeftOverlay(): void {
+  if (printCropActive.value) {
+    cancelPrintCrop(false);
+  }
+  if (registrationWizard.value?.active) {
+    cancelRegistrationWizard();
+  }
+  if (measureActive.value || measureLedgerOpen.value) {
+    exitMeasureMode();
+  }
+  if (markupActive.value || markupListOpen.value) {
+    exitMarkupMode();
+  }
+  if (activeTool.value !== 'pan') {
+    activeTool.value = 'pan';
+    windowZoomRect.value = null;
+    if (viewer && !viewer.isDisposed()) {
+      viewer.setTool('pan');
+    }
+    blurExitedRailFocus('zoom-window');
+  } else {
+    windowZoomRect.value = null;
+    if (viewer && !viewer.isDisposed()) {
+      viewer.setTool('pan');
+    }
+  }
+}
+
+function openSearchPanel(): void {
+  if (bookmarkPanelOpen.value) {
+    blurExitedRailFocus('bookmarks');
+  }
+  exitConflictingModesForLeftOverlay();
+  activeView.value = 'workbench';
+  searchPanelOpen.value = true;
+  void ensureSearchIndexAndRun();
+}
+
+function closeSearchPanel(): void {
+  const wasOpen = searchPanelOpen.value;
+  searchPanelOpen.value = false;
+  redrawSearchOverlay();
+  activeTool.value = 'pan';
+  windowZoomRect.value = null;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setTool('pan');
+  }
+  if (wasOpen) {
+    blurExitedRailFocus('search');
+  }
+}
+
+function openBookmarkPanel(): void {
+  if (searchPanelOpen.value) {
+    blurExitedRailFocus('search');
+  }
+  exitConflictingModesForLeftOverlay();
+  activeView.value = 'workbench';
+  bookmarkPanelOpen.value = true;
+}
+
+function closeBookmarkPanel(): void {
+  const wasOpen = bookmarkPanelOpen.value;
+  bookmarkPanelOpen.value = false;
+  activeTool.value = 'pan';
+  windowZoomRect.value = null;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setTool('pan');
+  }
+  if (wasOpen) {
+    blurExitedRailFocus('bookmarks');
   }
 }
 
@@ -1719,7 +1799,12 @@ function handleToggleMeasureMode(): void {
       activeLeftOverlay.value !== null ||
       (isNarrowMobile.value && activeWorkbenchPanel.value !== null)
     ) {
-      activeLeftOverlay.value = null;
+      if (searchPanelOpen.value) {
+        closeSearchPanel();
+      }
+      if (bookmarkPanelOpen.value) {
+        closeBookmarkPanel();
+      }
       if (isNarrowMobile.value) {
         activeWorkbenchPanel.value = null;
       }
@@ -1728,6 +1813,12 @@ function handleToggleMeasureMode(): void {
     }
     measureSubPanelOpen.value = !measureSubPanelOpen.value;
     return;
+  }
+  if (searchPanelOpen.value) {
+    closeSearchPanel();
+  }
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
   }
   exitMarkupMode();
   compareRequestSeq += 1;
@@ -1743,9 +1834,9 @@ function handleToggleMeasureMode(): void {
     activeTool.value = 'pan';
     windowZoomRect.value = null;
     viewer?.setTool('pan');
+    blurExitedRailFocus('zoom-window');
   }
   activeView.value = 'workbench';
-  activeLeftOverlay.value = null;
   selectedMarkupId.value = null;
   markupManager.select(null);
   markupVersion.value += 1;
@@ -2607,7 +2698,12 @@ function handleToggleMarkupMode(): void {
   if (markupActive.value) {
     activeView.value = 'workbench';
     if (activeLeftOverlay.value !== null) {
-      activeLeftOverlay.value = null;
+      if (searchPanelOpen.value) {
+        closeSearchPanel();
+      }
+      if (bookmarkPanelOpen.value) {
+        closeBookmarkPanel();
+      }
       markupSubPanelOpen.value = true;
       return;
     }
@@ -2621,6 +2717,12 @@ function handleToggleMarkupMode(): void {
       stampPickerOpen.value = false;
     }
     return;
+  }
+  if (searchPanelOpen.value) {
+    closeSearchPanel();
+  }
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
   }
   if (measureActive.value) {
     exitMeasureMode();
@@ -2638,9 +2740,9 @@ function handleToggleMarkupMode(): void {
     activeTool.value = 'pan';
     windowZoomRect.value = null;
     viewer?.setTool('pan');
+    blurExitedRailFocus('zoom-window');
   }
   activeView.value = 'workbench';
-  activeLeftOverlay.value = null;
   selectedMeasureId.value = null;
   measureSelectionCapsuleActive.value = false;
   markupActive.value = true;
@@ -2791,7 +2893,11 @@ function handleToggleMarkupsVisible(): void {
 }
 
 function handleToggleBookmarkPanel(): void {
-  bookmarkPanelOpen.value = !bookmarkPanelOpen.value;
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
+  } else {
+    openBookmarkPanel();
+  }
 }
 
 function getViewportClipPolygonWcs(viewportId: number): readonly [number, number][] | null {
@@ -4660,10 +4766,15 @@ function handleToggleComparePanel(): void {
     return;
   }
 
+  if (searchPanelOpen.value) {
+    closeSearchPanel();
+  }
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
+  }
   exitMeasureModeForCompare();
   layerPanelOpen.value = false;
   measureLedgerOpen.value = false;
-  bookmarkPanelOpen.value = false;
   markupListOpen.value = false;
   activeView.value = 'workbench';
   ensureDefaultCompareSelections();
@@ -4894,6 +5005,12 @@ function handleExitCompareOverlay(): void {
 
 function handleStartRegistration(targetSceneKey: string): void {
   if (!targetSceneKey) return;
+  if (searchPanelOpen.value) {
+    closeSearchPanel();
+  }
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
+  }
   exitMarkupMode();
   if (measureActive.value || measureLedgerOpen.value) {
     exitMeasureMode();
@@ -4902,6 +5019,7 @@ function handleStartRegistration(targetSceneKey: string): void {
     activeTool.value = 'pan';
     windowZoomRect.value = null;
     viewer?.setTool('pan');
+    blurExitedRailFocus('zoom-window');
   }
   registrationError.value = null;
   registrationWizard.value = {
@@ -9336,6 +9454,15 @@ function handleSelectPanMode(): void {
   if (markupActive.value) {
     exitMarkupMode();
   }
+  if (searchPanelOpen.value) {
+    closeSearchPanel();
+  }
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
+  }
+  if (activeTool.value === 'zoom-window') {
+    blurExitedRailFocus('zoom-window');
+  }
   activeTool.value = 'pan';
   windowZoomRect.value = null;
   if (viewer && !viewer.isDisposed()) {
@@ -9725,12 +9852,10 @@ async function focusSearchMatch(index: number, match: TextSearchMatch): Promise<
 }
 
 function handleToggleSearchPanel(): void {
-  searchPanelOpen.value = !searchPanelOpen.value;
   if (searchPanelOpen.value) {
-    activeView.value = 'workbench';
-    void ensureSearchIndexAndRun();
+    closeSearchPanel();
   } else {
-    redrawSearchOverlay();
+    openSearchPanel();
   }
 }
 
@@ -9797,10 +9922,18 @@ function handleToggleZoomWindow(): void {
   if (next === 'zoom-window') {
     compareUploadIntentSeq += 1;
     pendingCompareFileOpen = false;
+    if (searchPanelOpen.value) {
+      closeSearchPanel();
+    }
+    if (bookmarkPanelOpen.value) {
+      closeBookmarkPanel();
+    }
     exitMarkupMode();
     if (measureActive.value || measureLedgerOpen.value) {
       exitMeasureMode();
     }
+  } else {
+    blurExitedRailFocus('zoom-window');
   }
   activeTool.value = next;
   if (viewer && !viewer.isDisposed()) {
@@ -9936,10 +10069,11 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   }
 
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
+    if (hasOpenModalDialog() || clearMarkupsDialogOpen.value || measureCalibrationOpen.value) {
+      return;
+    }
     ev.preventDefault();
-    searchPanelOpen.value = true;
-    activeView.value = 'workbench';
-    void ensureSearchIndexAndRun();
+    openSearchPanel();
     return;
   }
 
@@ -10011,8 +10145,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (searchPanelOpen.value) {
-      searchPanelOpen.value = false;
-      redrawSearchOverlay();
+      closeSearchPanel();
       return;
     }
     if (snapPopoverOpen.value) {
@@ -10025,7 +10158,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (bookmarkPanelOpen.value) {
-      bookmarkPanelOpen.value = false;
+      closeBookmarkPanel();
       return;
     }
     if (layoutPanelOpen.value) {
@@ -10259,6 +10392,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (ev.repeat) return;
     ev.preventDefault();
     handleToggleMarkupMode();
+  } else if (key === 'p') {
+    if (ev.repeat) return;
+    ev.preventDefault();
+    handleSelectPanMode();
   } else if (key === 'b') {
     if (ev.repeat) return;
     ev.preventDefault();
@@ -10355,12 +10492,19 @@ function handleRequestPrintWindowCrop(): void {
   printDialogOpen.value = false;
   compareUploadIntentSeq += 1;
   pendingCompareFileOpen = false;
+  if (searchPanelOpen.value) {
+    closeSearchPanel();
+  }
+  if (bookmarkPanelOpen.value) {
+    closeBookmarkPanel();
+  }
   if (measureActive.value || measureLedgerOpen.value) exitMeasureMode();
   if (markupActive.value || markupListOpen.value) exitMarkupMode();
   if (activeTool.value === 'zoom-window') {
     activeTool.value = 'pan';
     windowZoomRect.value = null;
     viewer?.setTool('pan');
+    blurExitedRailFocus('zoom-window');
   }
   printCropActive.value = true;
   printCropRect.value = null;
@@ -10750,6 +10894,12 @@ function handleStorageSync(ev: StorageEvent): void {
       : 'dark';
   applyThemeToDocument();
 }
+
+watch(searchPanelOpen, (isOpen) => {
+  if (!isOpen) {
+    redrawSearchOverlay();
+  }
+});
 
 watch(
   () => [searchPanelOpen.value, activeSearchIndex.value],
@@ -11950,7 +12100,7 @@ onUnmounted(() => {
       :is-paper-layout="isActivePaperLayout"
       :layer-names-by-id="layerNamesById"
       :suppress-open-focus="restoringDisplacedSearchFocusSuppress"
-      @close="searchPanelOpen = false"
+      @close="closeSearchPanel"
       @update:query="handleSearchQueryUpdate"
       @update:case-sensitive="handleSearchCaseUpdate"
       @select-result="handleSelectSearchResult"
@@ -12369,7 +12519,7 @@ onUnmounted(() => {
       :bookmarks="activeBookmarks"
       :active-layout-name="activeLayoutName"
       :can-write="canWriteMarkup"
-      @close="bookmarkPanelOpen = false"
+      @close="closeBookmarkPanel"
       @create="handleCreateBookmark"
       @rename="handleRenameBookmark"
       @remove="handleRemoveBookmark"

@@ -475,12 +475,12 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(editorTextarea).toHaveValue('柱脚焊缝复核\n第二行补充说明');
     await expect(editorTextarea).toBeFocused();
 
-    // P1-3: Opening Bookmarks, focusing its input, and pressing Escape closes Bookmarks WITHOUT wiping the open inline draft!
-    await page.getByTestId('tool-bookmarks').click();
-    await expect(page.getByTestId('bookmark-panel')).toBeVisible();
-    await page.getByTestId('bookmark-title-input').focus();
+    // P1-3: Opening a non-mode inspector (LayerPanel), focusing its filter input, and pressing Escape closes LayerPanel WITHOUT wiping the open Stage 3 inline draft!
+    await page.getByTestId('btn-layer-manager').click();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    await page.getByTestId('layer-filter-input').focus();
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('bookmark-panel')).toHaveCount(0);
+    await expect(page.getByTestId('layer-panel')).toHaveCount(0);
     await expect(editorTextarea).toBeVisible();
     await expect(editorTextarea).toHaveValue('柱脚焊缝复核\n第二行补充说明');
 
@@ -611,14 +611,18 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     expect(Math.abs(Math.round(stampBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
     await page.getByTestId('btn-close-stamp-picker').click();
 
-    // 7c. Open right-hand 批注台账, then open left-rail 查找 & 书签 -> both anchor at left=90px, top===rail.top, AND keep 批注台账 open!
-    await page.getByTestId('toggle-markup-ledger').click();
-    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    // 7c. Open desktop right-hand non-mode inspector (LayerPanel), then open left-rail 查找 & 书签 ->
+    // single-focus exits markup, both anchor at left=90px & top===rail.top, keep LayerPanel open, and return to 平移 on close!
+    await page.getByTestId('btn-layer-manager').click();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
     await page.getByTestId('tool-search').click();
     const searchBox = (await page.getByTestId('text-search-panel').boundingBox())!;
     expect(Math.round(searchBox.x)).toBe(90);
     expect(Math.abs(Math.round(searchBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
-    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    await expect(page.getByTestId('markup-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    await expect(page.getByTestId('tool-search')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'false');
     // F5: Focused search input uses 1px amber border with outlineStyle === 'none' (no white ring)
     await page.getByTestId('search-input').focus();
     const searchFocusStyles = await page.getByTestId('search-input').evaluate((el) => {
@@ -631,8 +635,18 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     const bookmarkBox = (await page.getByTestId('bookmark-panel').boundingBox())!;
     expect(Math.round(bookmarkBox.x)).toBe(90);
     expect(Math.abs(Math.round(bookmarkBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
-    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    await expect(page.getByTestId('tool-bookmarks')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-search')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'false');
     await page.getByTestId('btn-close-bookmarks').click();
+    await expect(page.getByTestId('bookmark-panel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-bookmarks')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    await page.getByTestId('layers-close').click();
+    await expect(page.getByTestId('layer-panel')).toHaveCount(0);
+    await page.getByTestId('tool-markup').click();
     await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
 
     // 8. Issue 3 & PR #67 cloud double-click-near-start regression:
