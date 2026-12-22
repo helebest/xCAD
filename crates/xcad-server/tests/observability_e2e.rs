@@ -290,6 +290,7 @@ async fn startup_recovery_failure_increments_sanitized_bg_errors_counter() {
                 source_vol_seq: 99, // missing volume triggers startup_recovery_read_source error
                 source_offset: 32,
                 source_stored_len: 1024,
+                source_raw_len: Some(1024),
                 status: "ready".to_string(),
                 created_at_ms: 1_765_000_000_000,
             },

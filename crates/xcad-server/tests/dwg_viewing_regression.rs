@@ -472,6 +472,7 @@ fn seed_stale_v1_layout(data_dir: &Path, doc_id: &str, rev_id: &str, dxf_bytes: 
         source_vol_seq: src_slice.vol_seq,
         source_offset: src_slice.offset,
         source_stored_len: src_slice.stored_len,
+        source_raw_len: Some(src_slice.raw_len),
         status: "ready".into(),
         created_at_ms: 1_700_000_000_000,
     };
@@ -2284,6 +2285,7 @@ fn seed_stale_v2_layout(
         source_vol_seq: src_slice.vol_seq,
         source_offset: src_slice.offset,
         source_stored_len: src_slice.stored_len,
+        source_raw_len: Some(src_slice.raw_len),
         status: "ready".into(),
         created_at_ms: 1_700_000_000_000,
     };

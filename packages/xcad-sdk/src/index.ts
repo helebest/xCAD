@@ -487,36 +487,48 @@ export class XCadClient {
 
   /**
    * Uploads a new revision (`V2+`) to an existing `doc_id` via multipart
-   * `POST /api/v1/drawings/{doc_id}/revisions`.
+   * `POST /api/v1/drawings/{doc_id}/revisions`, with optional XHR upload progress
+   * (`options?.onUploadProgress`) and `AbortSignal` (`options?.signal`).
    */
   async uploadRevision(
     docId: string,
     cadFile: Blob,
     cadFilename?: string,
     companionImages?: readonly CompanionImageUpload[],
+    options?: UploadDrawingOptions,
   ): Promise<DrawingDetailDto> {
-    this.assertActive();
-    const form = new FormData();
-    const resolvedName =
-      cadFilename ?? (cadFile instanceof File && cadFile.name ? cadFile.name : 'drawing.dxf');
-    form.append('file', cadFile, resolvedName);
-    if (companionImages && companionImages.length > 0) {
-      for (const img of companionImages) {
-        form.append('images', img.file, img.filename);
-      }
-    }
-    const response = await this.fetchFn(
+    return this.postMultipartDrawing(
       this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/revisions`),
+      'Failed to upload drawing revision',
+      cadFile,
+      cadFilename,
+      companionImages,
+      options,
+    );
+  }
+
+  /**
+   * Rolls back / deletes an unconfirmed revision via
+   * `DELETE /api/v1/drawings/{doc_id}/revisions/{rev_id}`.
+   * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`409`/`5xx`.
+   */
+  async deleteRevision(docId: string, revId: string, signal?: AbortSignal): Promise<void> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const response = await this.fetchFn(
+      this.resolveUrl(
+        `/api/v1/drawings/${encodeURIComponent(docId)}/revisions/${encodeURIComponent(revId)}`,
+      ),
       {
-        method: 'POST',
+        method: 'DELETE',
         headers: this.buildHeaders({ Accept: 'application/json' }),
-        body: form,
+        ...(signal ? { signal } : {}),
       },
     );
-    if (!response.ok) {
-      throw new Error(await readApiErrorMessage(response, 'Failed to upload drawing revision'));
+    if (response.status === 204 || response.status === 200 || response.status === 404) {
+      return;
     }
-    return (await response.json()) as DrawingDetailDto;
+    throw new Error(await readApiErrorMessage(response, 'Failed to delete drawing revision'));
   }
 
   /** Uploads a `.dwg` or `.dxf` file via multipart `POST /api/v1/drawings`. */
@@ -533,6 +545,24 @@ export class XCadClient {
    * in a single multipart `POST /api/v1/drawings` request.
    */
   async uploadDrawingWithAssets(
+    cadFile: Blob,
+    cadFilename?: string,
+    companionImages?: readonly CompanionImageUpload[],
+    options?: UploadDrawingOptions,
+  ): Promise<DrawingDetailDto> {
+    return this.postMultipartDrawing(
+      this.resolveUrl('/api/v1/drawings'),
+      'Failed to convert drawing',
+      cadFile,
+      cadFilename,
+      companionImages,
+      options,
+    );
+  }
+
+  private async postMultipartDrawing(
+    url: string,
+    errorFallback: string,
     cadFile: Blob,
     cadFilename?: string,
     companionImages?: readonly CompanionImageUpload[],
@@ -555,7 +585,6 @@ export class XCadClient {
     }
 
     const onUploadProgress = options?.onUploadProgress;
-    const url = this.resolveUrl('/api/v1/drawings');
     const headers = this.buildHeaders({ Accept: 'application/json' });
 
     if (
@@ -576,7 +605,7 @@ export class XCadClient {
         };
         const onAbort = () => {
           if (uploadBodySent) {
-            // Request body already reached server; let 201 response arrive so callers can DELETE docId.
+            // Request body already reached server; let 201 response arrive so callers can DELETE docId/revId.
             return;
           }
           xhr.abort();
@@ -605,7 +634,7 @@ export class XCadClient {
           finish(
             signal?.aborted
               ? createAbortError()
-              : new Error('Failed to convert drawing (network error)'),
+              : new Error(`${errorFallback} (network error)`),
           );
         xhr.onload = () => {
           if (xhr.status >= 200 && xhr.status < 300) {
@@ -624,7 +653,7 @@ export class XCadClient {
             finish(createAbortError());
             return;
           }
-          let msg = `Failed to convert drawing (HTTP ${xhr.status})`;
+          let msg = `${errorFallback} (HTTP ${xhr.status})`;
           try {
             const body = JSON.parse(xhr.responseText) as { message?: string };
             if (typeof body.message === 'string' && body.message.trim().length > 0) {
@@ -656,7 +685,7 @@ export class XCadClient {
       if (signal?.aborted) {
         throw createAbortError();
       }
-      throw new Error(await readApiErrorMessage(response, 'Failed to convert drawing'));
+      throw new Error(await readApiErrorMessage(response, errorFallback));
     }
     let detail: DrawingDetailDto;
     try {

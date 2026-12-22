@@ -2,10 +2,16 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { XCadClient, type DrawingSummaryDto } from '@xcad/sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App, { resolveInitialActiveView } from './App.vue';
+import DisplaySettingsDialog from './components/DisplaySettingsDialog.vue';
 import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import MiddleEllipsisText from './components/MiddleEllipsisText.vue';
-import type { LibraryDrawingItem } from './lib/drawing-library-store';
+import UploadDrawingDialog from './components/UploadDrawingDialog.vue';
+import {
+  formatDrawingFileSize,
+  mergeLibraryDrawings,
+  type LibraryDrawingItem,
+} from './lib/drawing-library-store';
 
 function makeSummary(index: number, title?: string): DrawingSummaryDto {
   const baseMs = 1_700_000_000_000;
@@ -215,7 +221,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
   });
 
   describe('Slice 2: Library Topbar 显示设置 & DisplaySettingsPanel dual mode (F9)', () => {
-    it('renames theme section to 界面主题 without subtitle in both full and theme-only modes, hides canvas sections in theme-only mode, and layers at z-[35]', () => {
+    it('renames theme section to 外观主题 without subtitle in both full and theme-only modes (and in DisplaySettingsDialog), hides canvas sections in theme-only mode, and layers at z-[35]', () => {
       const baseProps = {
         open: true,
         themePreference: 'dark' as const,
@@ -234,7 +240,8 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       });
       const fullPanel = fullWrap.get('[data-testid="display-settings-panel"]');
       expect(fullPanel.classes()).toContain('z-[35]');
-      expect(fullPanel.text()).toContain('界面主题');
+      expect(fullPanel.text()).toContain('外观主题');
+      expect(fullPanel.text()).not.toContain('界面主题');
       expect(fullPanel.text()).not.toContain('画布与界面主题');
       expect(fullPanel.text()).not.toContain('实时切换底色并自动触发 ACI 7 黑白反色');
       expect(fullWrap.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
@@ -246,7 +253,8 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       });
       const themePanel = themeOnlyWrap.get('[data-testid="display-settings-panel"]');
       expect(themePanel.classes()).toContain('z-[35]');
-      expect(themePanel.text()).toContain('界面主题');
+      expect(themePanel.text()).toContain('外观主题');
+      expect(themePanel.text()).not.toContain('界面主题');
       expect(themePanel.text()).not.toContain('画布与界面主题');
       expect(themePanel.text()).not.toContain('实时切换底色并自动触发 ACI 7 黑白反色');
       expect(themeOnlyWrap.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
@@ -257,6 +265,14 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(themeOnlyWrap.find('[data-testid="toggle-watermark"]').exists()).toBe(false);
       expect(themeOnlyWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       themeOnlyWrap.unmount();
+
+      const dialogWrap = mount(DisplaySettingsDialog, {
+        props: baseProps,
+      });
+      const dialogEl = dialogWrap.get('[data-testid="display-settings-dialog"]');
+      expect(dialogEl.text()).toContain('外观主题');
+      expect(dialogEl.text()).not.toContain('界面主题');
+      dialogWrap.unmount();
     });
 
     it('exposes 显示设置 in library and empty workbench as theme-only without calling health diagnostics, transitioning to full mode once a drawing is active', async () => {
@@ -391,7 +407,8 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
           expect(healthCalls).toBe(healthCallsAfterMount + 1);
         });
-        expect(wrapper.get('[data-testid="display-settings-panel"]').text()).toContain('界面主题');
+        expect(wrapper.get('[data-testid="display-settings-panel"]').text()).toContain('外观主题');
+        expect(wrapper.get('[data-testid="display-settings-panel"]').text()).not.toContain('界面主题');
         expect(wrapper.get('[data-testid="display-settings-panel"]').text()).not.toContain(
           '实时切换底色',
         );
@@ -484,6 +501,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           revNo: 3,
           createdAtMs: 1_700_000_000_000,
           updatedAtMs: 1_700_000_100_000,
+          fileSizeBytes: Math.round(5.12 * 1024 * 1024),
           layoutCount: 2,
           thumbnailDataUrl: 'data:image/png;base64,AAA',
           annotationCount: 5,
@@ -498,6 +516,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           revNo: 2,
           createdAtMs: 1_700_000_000_000,
           updatedAtMs: 1_700_000_050_000,
+          fileSizeBytes: 764 * 1024,
           layoutCount: 1,
           thumbnailDataUrl: 'data:image/png;base64,BBB',
           annotationCount: 1,
@@ -512,6 +531,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           revNo: null,
           createdAtMs: 1_700_000_000_000,
           updatedAtMs: 1_700_000_000_000,
+          fileSizeBytes: null,
           layoutCount: null,
           thumbnailDataUrl: null,
           annotationCount: null,
@@ -578,6 +598,14 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         wrapper.get('[data-testid="library-more-doc-cloud"]').attributes('data-in-session'),
       ).toBe('false');
 
+      // Grid card file sizes render inline on title row when known and omit blank placeholder when null
+      const activeSizeEl = wrapper.get('[data-testid="library-size-doc-active"]');
+      expect(activeSizeEl.text().trim()).toBe('5.12 MB');
+      expect(activeSizeEl.classes()).toContain('font-sans');
+      expect(activeSizeEl.classes()).toContain('tabular-nums');
+      expect(wrapper.get('[data-testid="library-size-doc-session"]').text().trim()).toBe('764 KB');
+      expect(wrapper.find('[data-testid="library-size-doc-cloud"]').exists()).toBe(false);
+
       // MiddleEllipsisText applied on long filename in Grid card (no native title)
       const activeRow = wrapper.get('[data-testid="library-row-doc-active"]');
       expect(activeRow.find('[title]').exists()).toBe(false);
@@ -588,9 +616,14 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(wrapper.find('[data-testid="library-list-view"]').exists()).toBe(true);
       expect(document.activeElement).toBe(listTab.element);
 
-      // List view has exact 6 honest columns: 图纸名称 | 版本 | 布局数 | 批注数 | 更新时间 | 操作
+      // List view has exact 7 honest columns: 图纸名称 | 图纸大小 | 版本 | 布局数 | 批注数 | 更新时间 | 操作
       const headers = wrapper.findAll('thead th').map((th) => th.text().trim());
-      expect(headers).toEqual(['图纸名称', '版本', '布局数', '批注数', '更新时间', '操作']);
+      expect(headers).toEqual(['图纸名称', '图纸大小', '版本', '布局数', '批注数', '更新时间', '操作']);
+      expect(wrapper.get('[data-testid="library-size-doc-active"]').text().trim()).toBe('5.12 MB');
+      expect(wrapper.get('[data-testid="library-size-doc-active"]').classes()).toContain('font-sans');
+      expect(wrapper.get('[data-testid="library-size-doc-active"]').classes()).toContain('tabular-nums');
+      expect(wrapper.get('[data-testid="library-size-doc-session"]').text().trim()).toBe('764 KB');
+      expect(wrapper.get('[data-testid="library-size-doc-cloud"]').text().trim()).toBe('—');
 
       // List view also renders ⋯ uniformly on ALL rows (including cloud-only doc-cloud)
       expect(wrapper.find('[data-testid="library-more-doc-active"]').exists()).toBe(true);
@@ -621,14 +654,35 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         attachTo: document.body,
       });
 
-      // 1. doc-session has NO unsaved state -> clicking ⋯ then 清空审阅缓存 emits closeDrawing immediately
+      // 1. doc-session has NO unsaved state -> ⋯ menu order is 清空审阅缓存 -> 更新版本 -> separator -> 删除图纸
       await wrapper.get('[data-testid="library-more-doc-session"]').trigger('click');
       await flushPromises();
+      const sessionMenu = document.body.querySelector('[role="menu"]') as HTMLElement | null;
+      expect(sessionMenu).not.toBeNull();
+      const sessionMenuChildren = Array.from(sessionMenu!.children).map((el) =>
+        el.getAttribute('role') === 'separator' ? '---' : (el.getAttribute('data-testid') ?? ''),
+      );
+      expect(sessionMenuChildren).toEqual([
+        'library-clear-cache-doc-session',
+        'library-update-version-doc-session',
+        '---',
+        'library-delete-drawing-doc-session',
+      ]);
       const clearSessionBtn = document.body.querySelector(
         '[data-testid="library-clear-cache-doc-session"]',
       ) as HTMLButtonElement | null;
+      const deleteSessionBtn = document.body.querySelector(
+        '[data-testid="library-delete-drawing-doc-session"]',
+      ) as HTMLButtonElement | null;
       expect(clearSessionBtn).not.toBeNull();
+      expect(deleteSessionBtn).not.toBeNull();
       expect(clearSessionBtn!.textContent).toContain('清空审阅缓存');
+      expect(deleteSessionBtn!.textContent).toContain('删除图纸');
+      expect(deleteSessionBtn!.className).toContain('text-status-danger');
+      // Distinct icons between 清空审阅缓存 (RiEraserLine) and 删除图纸 (RiDeleteBinLine)
+      expect(clearSessionBtn!.querySelector('svg path')?.getAttribute('d')).not.toBe(
+        deleteSessionBtn!.querySelector('svg path')?.getAttribute('d'),
+      );
       clearSessionBtn!.click();
       await flushPromises();
 
@@ -659,27 +713,38 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         wrapper.find('[data-testid="library-clear-cache-confirm-dialog"][open]').exists(),
       ).toBe(false);
 
-      // 3. doc-cloud (isInSession === false) opens ⋯ menu with subtle empty-options placeholder, zero clear-cache action, zero 待实现, and closes cleanly on Escape
+      // 3. doc-cloud (isInSession === false) opens ⋯ menu with exact order: 更新版本 -> separator -> 删除图纸 (zero 暂无可执行操作, zero clear-cache)
       await wrapper.get('[data-testid="library-more-doc-cloud"]').trigger('click');
       await flushPromises();
-      let emptyPlaceholder: HTMLElement | null = null;
+      let cloudMenu: HTMLElement | null = null;
       await vi.waitFor(() => {
-        emptyPlaceholder = document.body.querySelector(
-          '[data-testid="library-more-empty-doc-cloud"]',
+        cloudMenu = document.body.querySelector(
+          '[role="menu"][aria-label*="hvac-duct-layout.dwg"]',
         ) as HTMLElement | null;
-        expect(emptyPlaceholder).not.toBeNull();
+        expect(cloudMenu).not.toBeNull();
       });
-      expect(emptyPlaceholder!.textContent).toContain('暂无可执行操作');
-      expect(emptyPlaceholder!.textContent).not.toContain('待实现');
+      const cloudMenuChildren = Array.from(cloudMenu!.children).map((el) =>
+        el.getAttribute('role') === 'separator' ? '---' : (el.getAttribute('data-testid') ?? ''),
+      );
+      expect(cloudMenuChildren).toEqual([
+        'library-update-version-doc-cloud',
+        '---',
+        'library-delete-drawing-doc-cloud',
+      ]);
+      expect(cloudMenu!.textContent).not.toContain('暂无可执行操作');
+      expect(cloudMenu!.textContent).not.toContain('待实现');
       expect(
         document.body.querySelector('[data-testid="library-clear-cache-doc-cloud"]'),
+      ).toBeNull();
+      expect(
+        document.body.querySelector('[data-testid="library-more-empty-doc-cloud"]'),
       ).toBeNull();
 
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
       await flushPromises();
       await vi.waitFor(() => {
         expect(
-          document.body.querySelector('[data-testid="library-more-empty-doc-cloud"]'),
+          document.body.querySelector('[data-testid="library-update-version-doc-cloud"]'),
         ).toBeNull();
       });
 
@@ -696,6 +761,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         revNo: 1,
         createdAtMs: 1_700_000_000_000 - idx * 60_000,
         updatedAtMs: 1_700_000_000_000 - idx * 60_000,
+        fileSizeBytes: (idx + 1) * 1024 * 64,
         layoutCount: 1,
         thumbnailDataUrl: null,
         annotationCount: 0,
@@ -1239,6 +1305,449 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
 
       wrapper.unmount();
       client.dispose();
+    });
+  });
+
+  describe('Slice 9: File Size Formatting, Update Version Modal & Rollback, and Delete Drawing Confirmation', () => {
+    it('formats file sizes accurately across B / KB / MB / GB and invalid/null values', () => {
+      expect(formatDrawingFileSize(null)).toBe('—');
+      expect(formatDrawingFileSize(undefined)).toBe('—');
+      expect(formatDrawingFileSize(0)).toBe('—');
+      expect(formatDrawingFileSize(-128)).toBe('—');
+      expect(formatDrawingFileSize(Number.NaN)).toBe('—');
+      expect(formatDrawingFileSize(Number.POSITIVE_INFINITY)).toBe('—');
+      expect(formatDrawingFileSize(512)).toBe('512 B');
+      expect(formatDrawingFileSize(1024)).toBe('1.0 KB');
+      expect(formatDrawingFileSize(9.5 * 1024)).toBe('9.5 KB');
+      expect(formatDrawingFileSize(10 * 1024)).toBe('10 KB');
+      expect(formatDrawingFileSize(764 * 1024)).toBe('764 KB');
+      expect(formatDrawingFileSize(Math.round(5.12 * 1024 * 1024))).toBe('5.12 MB');
+      expect(formatDrawingFileSize(Math.round(50.3 * 1024 * 1024))).toBe('50.3 MB');
+      expect(formatDrawingFileSize(Math.round(1.25 * 1024 ** 3))).toBe('1.25 GB');
+
+      const merged = mergeLibraryDrawings({
+        serverSummaries: [
+          { ...makeSummary(1, 'sized-server.dwg'), fileSizeBytes: 512_000 },
+          { ...makeSummary(2, 'unsized-server.dwg'), fileSizeBytes: null },
+        ],
+        sessionDrawings: [
+          {
+            docId: 'doc-2',
+            title: 'unsized-server.dwg',
+            revId: 'rev-2',
+            revNo: 2,
+            sourceSha256: 'sha-2',
+            sourceFormat: 'dwg',
+            status: 'ready',
+            createdAtMs: 1_700_000_002_000,
+            layouts: [],
+            fileSizeBytes: 2_097_152,
+          },
+        ],
+        activeDocId: null,
+      });
+      expect(merged.find((item) => item.docId === 'doc-1')?.fileSizeBytes).toBe(512_000);
+      expect(merged.find((item) => item.docId === 'doc-2')?.fileSizeBytes).toBe(2_097_152);
+    });
+
+    it('supports update-version mode in UploadDrawingDialog: single CAD replacement rolls back prior staged revision, cancel rolls back via discardStagedRevision (never discardStagedDrawing), and confirm commits', async () => {
+      let uploadCount = 0;
+      const uploadFile = vi.fn(async (file: File) => {
+        uploadCount += 1;
+        return {
+          docId: 'doc-target-1',
+          title: 'arch-main.dwg',
+          revId: `rev-staged-${uploadCount}`,
+          revNo: uploadCount + 1,
+          sourceSha256: `sha-v${uploadCount + 1}`,
+          sourceFormat: 'dxf',
+          status: 'ready',
+          createdAtMs: 1_700_000_100_000 + uploadCount * 1000,
+          layouts: [],
+          fileSizeBytes: file.size,
+        };
+      });
+      const discardStagedDrawing = vi.fn(async () => {});
+      const discardStagedRevision = vi.fn(async () => {});
+
+      const wrapper = mount(UploadDrawingDialog, {
+        props: {
+          open: true,
+          uploadFile,
+          discardStagedDrawing,
+          discardStagedRevision,
+          targetDrawing: {
+            docId: 'doc-target-1',
+            title: 'arch-main.dwg',
+            revNo: 1,
+          },
+        },
+      });
+
+      expect(wrapper.get('#upload-drawing-dialog-title').text()).toBe('更新图纸版本');
+      const targetInfo = wrapper.get('[data-testid="upload-target-drawing-info"]');
+      expect(targetInfo.text()).toContain('目标图纸：');
+      expect(targetInfo.text()).toContain('arch-main.dwg');
+      expect(targetInfo.text()).toContain('V1');
+      expect(wrapper.get('[data-testid="btn-confirm-upload"]').text().trim()).toBe('确认更新');
+
+      // Select first candidate revision -> uploads rev-staged-1
+      const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      const revFile1 = new File(['0\nSECTION\n0\nEOF\n'], 'arch-main-v2.dxf', {
+        type: 'application/dxf',
+      });
+      Object.defineProperty(fileInput.element, 'files', { value: [revFile1], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(1);
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('解析完成');
+      });
+
+      // Replace with another main CAD before confirming -> rolls back rev-staged-1 via discardStagedRevision, uploads rev-staged-2
+      const revFile2 = new File(['0\nSECTION\n0\nEOF\n'], 'arch-main-v2-fixed.dxf', {
+        type: 'application/dxf',
+      });
+      Object.defineProperty(fileInput.element, 'files', { value: [revFile2], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect(discardStagedRevision).toHaveBeenCalledWith('doc-target-1', 'rev-staged-1');
+        expect(uploadFile).toHaveBeenCalledTimes(2);
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain(
+          'arch-main-v2-fixed.dxf',
+        );
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).not.toContain(
+          'arch-main-v2.dxf',
+        );
+      });
+      expect(discardStagedDrawing).not.toHaveBeenCalled();
+
+      // Cancel rolls back rev-staged-2 via discardStagedRevision (NEVER discardStagedDrawing)
+      await wrapper.get('[data-testid="btn-cancel-upload"]').trigger('click');
+      expect(discardStagedRevision).toHaveBeenCalledWith('doc-target-1', 'rev-staged-2');
+      expect(discardStagedDrawing).not.toHaveBeenCalled();
+
+      // Reopen, upload rev-staged-3, and click 确认更新 -> emits confirm and does NOT rollback rev-staged-3
+      await wrapper.setProps({ open: false });
+      await wrapper.setProps({ open: true });
+      const revFile3 = new File(['0\nSECTION\n0\nEOF\n'], 'arch-main-v3.dxf', {
+        type: 'application/dxf',
+      });
+      Object.defineProperty(fileInput.element, 'files', { value: [revFile3], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(3);
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      expect(wrapper.emitted('confirm')?.[0]?.[0]).toEqual([
+        {
+          detail: expect.objectContaining({ docId: 'doc-target-1', revId: 'rev-staged-3', revNo: 4 }),
+          thumbnailDataUrl: null,
+        },
+      ]);
+      expect(discardStagedRevision).toHaveBeenCalledTimes(2);
+      expect(discardStagedDrawing).not.toHaveBeenCalled();
+
+      wrapper.unmount();
+    });
+
+    it('runs DrawingLibraryView delete confirmation with pending state, error preservation, and success callback in both grid and list views', async () => {
+      let rejectFirst!: (err: Error) => void;
+      let resolveSecond!: () => void;
+      const deleteDrawing = vi
+        .fn<(docId: string) => Promise<void>>()
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((_res, rej) => {
+              rejectFirst = rej;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise<void>((res) => {
+              resolveSecond = res;
+            }),
+        );
+
+      const items: LibraryDrawingItem[] = [
+        {
+          docId: 'doc-del-1',
+          title: 'active-delete-target.dwg',
+          latestRevId: 'rev-1',
+          revNo: 2,
+          createdAtMs: 1_700_000_000_000,
+          updatedAtMs: 1_700_000_000_000,
+          fileSizeBytes: 1_500_000,
+          layoutCount: 1,
+          thumbnailDataUrl: null,
+          annotationCount: 2,
+          missingImages: [],
+          isInSession: true,
+          isActive: true,
+        },
+      ];
+
+      const wrapper = mount(DrawingLibraryView, {
+        props: { items, loading: false, loadError: null, deleteDrawing },
+        attachTo: document.body,
+      });
+
+      // Open ⋯ -> 删除图纸 -> opens confirm dialog with permanent deletion + active review warning
+      await wrapper.get('[data-testid="library-more-doc-del-1"]').trigger('click');
+      await flushPromises();
+      const delMenuBtn = document.body.querySelector(
+        '[data-testid="library-delete-drawing-doc-del-1"]',
+      ) as HTMLButtonElement;
+      delMenuBtn.click();
+      await flushPromises();
+
+      const dialog = wrapper.get('[data-testid="library-delete-drawing-confirm-dialog"]');
+      expect(dialog.attributes('open')).toBeDefined();
+      expect(dialog.text()).toContain('active-delete-target.dwg');
+      expect(dialog.text()).toContain('不可恢复');
+      expect(dialog.text()).toContain('当前审阅');
+
+      // Click 确认删除 -> pending state shows 删除中… and disables buttons
+      await wrapper.get('[data-testid="library-delete-drawing-confirm-btn"]').trigger('click');
+      expect(deleteDrawing).toHaveBeenCalledWith('doc-del-1');
+      expect(wrapper.get('[data-testid="library-delete-drawing-confirm-btn"]').text()).toContain(
+        '删除中…',
+      );
+      expect(
+        (
+          wrapper.get('[data-testid="library-delete-drawing-confirm-btn"]')
+            .element as HTMLButtonElement
+        ).disabled,
+      ).toBe(true);
+
+      // Server error keeps dialog open and renders inline error message
+      rejectFirst(new Error('HTTP 500 服务端删除失败'));
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="library-delete-drawing-error"]').text()).toContain(
+          'HTTP 500 服务端删除失败',
+        );
+      });
+      expect(dialog.attributes('open')).toBeDefined();
+
+      // Retry succeeds -> closes dialog cleanly
+      await wrapper.get('[data-testid="library-delete-drawing-confirm-btn"]').trigger('click');
+      resolveSecond();
+      await vi.waitFor(() => {
+        expect(dialog.attributes('open')).toBeUndefined();
+      });
+
+      wrapper.unmount();
+    });
+
+    it('integrates App.vue update-version (deferred thumbnail upload, cancel rollback, active workbench refresh) and delete-drawing end-to-end', async () => {
+      const deletedRevisions: Array<{ docId: string; revId: string }> = [];
+      const deletedDrawings: string[] = [];
+      const fetchedXcfUrls: string[] = [];
+      let revCounter = 1;
+      let serverSummaries = [
+        {
+          docId: 'doc-e2e-1',
+          title: 'building-plan.dxf',
+          latestRevId: 'rev-1',
+          createdAtMs: 1_700_000_000_000,
+          updatedAtMs: 1_700_000_000_000,
+          fileSizeBytes: 524_288,
+        },
+      ];
+
+      const makeRevDetail = (revNo: number, fileSizeBytes: number) => ({
+        docId: 'doc-e2e-1',
+        title: 'building-plan.dxf',
+        revId: `rev-${revNo}`,
+        revNo,
+        sourceSha256: `sha-rev-${revNo}`,
+        sourceFormat: 'dxf',
+        status: 'ready',
+        createdAtMs: 1_700_000_000_000 + revNo * 5000,
+        fileSizeBytes,
+        layouts: [
+          {
+            layoutId: `lay-rev-${revNo}-model`,
+            layoutIndex: 0,
+            name: 'Model',
+            isPaper: false,
+            primCount: 20 + revNo,
+            xcfRawLen: 64,
+            xcfStoredLen: 64,
+            etag: `etag-${revNo}`,
+            xcfUrl: `/api/v1/drawings/doc-e2e-1/layouts/lay-rev-${revNo}-model/xcf`,
+          },
+        ],
+      });
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/health')) {
+            return new Response(
+              JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings') && (!init?.method || init.method === 'GET')) {
+            return new Response(JSON.stringify(serverSummaries), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-e2e-1') && (!init?.method || init.method === 'GET')) {
+            return new Response(JSON.stringify(makeRevDetail(1, 524_288)), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-e2e-1/revisions') && init?.method === 'POST') {
+            revCounter += 1;
+            const detail = makeRevDetail(revCounter, 2_097_152);
+            return new Response(JSON.stringify(detail), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-e2e-1/revisions') && (!init?.method || init.method === 'GET')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-e2e-1') && init?.method === 'DELETE') {
+            deletedDrawings.push('doc-e2e-1');
+            serverSummaries = [];
+            return new Response(null, { status: 204 });
+          }
+          if (url.includes('/annotations') || url.includes('/bookmarks')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            fetchedXcfUrls.push(url);
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      // Attach parallel-compatible deleteRevision mock (matches backend-sdk-client-dev contract)
+      (client as unknown as { deleteRevision: (docId: string, revId: string) => Promise<void> }).deleteRevision =
+        async (docId: string, revId: string) => {
+          deletedRevisions.push({ docId, revId });
+        };
+
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+      try {
+        await vi.waitFor(() => {
+          expect(wrapper.find('[data-testid="library-row-doc-e2e-1"]').exists()).toBe(true);
+        });
+        expect(wrapper.get('[data-testid="library-size-doc-e2e-1"]').text().trim()).toBe('512 KB');
+
+        // Open drawing into workbench so it becomes 当前审阅 (V1)
+        await wrapper.get('[data-testid="library-open-doc-e2e-1"]').trigger('click');
+        await vi.waitFor(() => {
+          expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe(
+            'building-plan.dxf',
+          );
+        });
+
+        // Return to 图纸库, click ⋯ -> 更新版本
+        await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+        await vi.waitFor(() => {
+          expect(wrapper.find('[data-testid="library-more-doc-e2e-1"]').exists()).toBe(true);
+        });
+        await wrapper.get('[data-testid="library-more-doc-e2e-1"]').trigger('click');
+        await flushPromises();
+        (
+          document.body.querySelector(
+            '[data-testid="library-update-version-doc-e2e-1"]',
+          ) as HTMLButtonElement
+        ).click();
+        await flushPromises();
+
+        expect(wrapper.get('#upload-drawing-dialog-title').text()).toBe('更新图纸版本');
+
+        // Upload rev-2 then cancel -> calls deleteRevision('doc-e2e-1', 'rev-2')
+        const inputEl = wrapper.get('[data-testid="upload-dialog-file-input"]')
+          .element as HTMLInputElement;
+        Object.defineProperty(inputEl, 'files', {
+          value: [new File(['0\nSECTION\n0\nEOF\n'], 'building-plan-v2.dxf')],
+          configurable: true,
+        });
+        await wrapper.get('[data-testid="upload-dialog-file-input"]').trigger('change');
+        await vi.waitFor(() => {
+          expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('解析完成');
+        });
+        await wrapper.get('[data-testid="btn-cancel-upload"]').trigger('click');
+        await vi.waitFor(() => {
+          expect(deletedRevisions).toEqual([{ docId: 'doc-e2e-1', revId: 'rev-2' }]);
+        });
+
+        // Re-open 更新版本, upload rev-3, confirm -> updates summary + reloads active workbench layout to rev-3
+        await wrapper.get('[data-testid="library-more-doc-e2e-1"]').trigger('click');
+        await flushPromises();
+        (
+          document.body.querySelector(
+            '[data-testid="library-update-version-doc-e2e-1"]',
+          ) as HTMLButtonElement
+        ).click();
+        await flushPromises();
+
+        const v3File = new File(['0\nSECTION\n0\nEOF\n'], 'building-plan-v3.dxf');
+        Object.defineProperty(inputEl, 'files', { value: [v3File], configurable: true });
+        await wrapper.get('[data-testid="upload-dialog-file-input"]').trigger('change');
+        await vi.waitFor(() => {
+          expect(
+            (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement)
+              .disabled,
+          ).toBe(false);
+        });
+        // Update server summary stub to reflect rev-3 for subsequent refresh
+        serverSummaries = [
+          {
+            docId: 'doc-e2e-1',
+            title: 'building-plan.dxf',
+            latestRevId: 'rev-3',
+            createdAtMs: 1_700_000_000_000,
+            updatedAtMs: 1_700_000_015_000,
+            fileSizeBytes: 2_097_152,
+          },
+        ];
+        await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+
+        await vi.waitFor(() => {
+          expect(wrapper.get('[data-testid="library-size-doc-e2e-1"]').text().trim()).toBe('2.00 MB');
+          expect(wrapper.get('[data-testid="library-row-doc-e2e-1"]').text()).toContain('V3');
+          expect(fetchedXcfUrls.some((u) => u.includes('lay-rev-3-model'))).toBe(true);
+        });
+
+        // Delete active drawing via ⋯ -> 删除图纸 -> 确认删除
+        await wrapper.get('[data-testid="library-more-doc-e2e-1"]').trigger('click');
+        await flushPromises();
+        (
+          document.body.querySelector(
+            '[data-testid="library-delete-drawing-doc-e2e-1"]',
+          ) as HTMLButtonElement
+        ).click();
+        await flushPromises();
+        await wrapper.get('[data-testid="library-delete-drawing-confirm-btn"]').trigger('click');
+
+        await vi.waitFor(() => {
+          expect(deletedDrawings).toEqual(['doc-e2e-1']);
+          expect(wrapper.find('[data-testid="library-row-doc-e2e-1"]').exists()).toBe(false);
+          expect(wrapper.find('[data-testid="workbench-ready-dot"]').exists()).toBe(false);
+        });
+      } finally {
+        wrapper.unmount();
+        client.dispose();
+      }
     });
   });
 });

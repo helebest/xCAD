@@ -72,6 +72,7 @@ fn seed_progressive_drawing(repo: &StorageRepo, doc_id: &str, rev_id: &str, layo
         source_vol_seq: 1,
         source_offset: 32,
         source_stored_len: 52_428_800,
+        source_raw_len: Some(52_428_800),
         status: "ready".to_string(),
         created_at_ms: 1_765_000_000_000,
     };

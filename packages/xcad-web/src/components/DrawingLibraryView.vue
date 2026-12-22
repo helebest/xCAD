@@ -8,6 +8,7 @@ import {
   RiCheckLine,
   RiCloseLine,
   RiDeleteBinLine,
+  RiEraserLine,
   RiErrorWarningLine,
   RiFileTextLine,
   RiImageAddLine,
@@ -16,6 +17,7 @@ import {
   RiMoreLine,
   RiRefreshLine,
   RiSearchLine,
+  RiUploadCloud2Line,
 } from '@remixicon/vue';
 import { computed, nextTick, ref, watch } from 'vue';
 import {
@@ -24,6 +26,7 @@ import {
   LIBRARY_PAGE_SIZE_OPTIONS,
   LIBRARY_STORAGE_PAGE_SIZE_KEY,
   filterLibraryDrawings,
+  formatDrawingFileSize,
   formatRelativeTimeZh,
   paginateLibraryDrawings,
   readSavedLibraryPageSize,
@@ -49,6 +52,7 @@ const props = withDefaults(
     hasCachedServerItems?: boolean;
     openingDocId?: string | null;
     unsavedDocIds?: ReadonlySet<string> | readonly string[];
+    deleteDrawing?: (docId: string) => Promise<void>;
   }>(),
   {
     loading: false,
@@ -62,6 +66,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   openDrawing: [item: LibraryDrawingItem];
   closeDrawing: [docId: string];
+  updateVersion: [item: LibraryDrawingItem];
+  deleteDrawing: [docId: string];
   uploadCompanion: [docId: string];
   openUpload: [];
   refresh: [];
@@ -91,6 +97,9 @@ const activePageSizeOptionIdx = ref<number>(
 const currentPage = ref<number>(1);
 const openMoreDocId = ref<string | null>(null);
 const pendingClearCacheItem = ref<LibraryDrawingItem | null>(null);
+const pendingDeleteItem = ref<LibraryDrawingItem | null>(null);
+const isDeletingDrawing = ref<boolean>(false);
+const deleteDrawingError = ref<string | null>(null);
 
 const unsavedDocIdSet = computed<ReadonlySet<string>>(() =>
   props.unsavedDocIds instanceof Set ? props.unsavedDocIds : new Set(props.unsavedDocIds ?? []),
@@ -224,6 +233,44 @@ function confirmClearCache(): void {
   pendingClearCacheItem.value = null;
   if (!item) return;
   emit('closeDrawing', item.docId);
+}
+
+function requestUpdateVersion(item: LibraryDrawingItem): void {
+  openMoreDocId.value = null;
+  emit('updateVersion', item);
+}
+
+function requestDeleteDrawing(item: LibraryDrawingItem): void {
+  openMoreDocId.value = null;
+  deleteDrawingError.value = null;
+  pendingDeleteItem.value = item;
+}
+
+function cancelDeleteDrawingConfirm(): void {
+  if (isDeletingDrawing.value) return;
+  pendingDeleteItem.value = null;
+  deleteDrawingError.value = null;
+}
+
+async function confirmDeleteDrawing(): Promise<void> {
+  const item = pendingDeleteItem.value;
+  if (!item || isDeletingDrawing.value) return;
+  if (!props.deleteDrawing) {
+    pendingDeleteItem.value = null;
+    deleteDrawingError.value = null;
+    emit('deleteDrawing', item.docId);
+    return;
+  }
+  isDeletingDrawing.value = true;
+  deleteDrawingError.value = null;
+  try {
+    await props.deleteDrawing(item.docId);
+    pendingDeleteItem.value = null;
+  } catch (err) {
+    deleteDrawingError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    isDeletingDrawing.value = false;
+  }
 }
 
 function focusPageSizeOption(index: number): void {
@@ -584,22 +631,31 @@ function formatItemTime(timestampMs: number): string {
             <!-- Card Metadata & Footer -->
             <div class="flex flex-col gap-2.5 p-3 flex-1 justify-between">
               <div class="flex flex-col gap-1 min-w-0">
-                <h2 class="m-0 min-w-0 flex items-center">
-                  <button
-                    type="button"
-                    :disabled="openingDocId === item.docId"
-                    class="inline-flex items-center min-w-0 max-w-full p-0 border-0 bg-transparent text-left cursor-pointer disabled:cursor-wait rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring"
-                    :aria-label="`打开图纸 ${item.title}`"
-                    @click="emit('openDrawing', item)"
+                <div class="flex items-center justify-between gap-2 min-w-0">
+                  <h2 class="m-0 min-w-0 flex-1 flex items-center">
+                    <button
+                      type="button"
+                      :disabled="openingDocId === item.docId"
+                      class="inline-flex items-center min-w-0 max-w-full p-0 border-0 bg-transparent text-left cursor-pointer disabled:cursor-wait rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-ring"
+                      :aria-label="`打开图纸 ${item.title}`"
+                      @click="emit('openDrawing', item)"
+                    >
+                      <MiddleEllipsisText
+                        :text="item.title"
+                        class="text-body font-medium text-foreground"
+                        :data-testid="`library-title-${item.docId}`"
+                      />
+                    </button>
+                  </h2>
+                  <span
+                    v-if="item.fileSizeBytes !== null"
+                    class="shrink-0 font-sans text-meta leading-none tabular-nums text-text-secondary whitespace-nowrap"
+                    :data-testid="`library-size-${item.docId}`"
                   >
-                    <MiddleEllipsisText
-                      :text="item.title"
-                      class="text-body font-medium text-foreground"
-                      :data-testid="`library-title-${item.docId}`"
-                    />
-                  </button>
-                </h2>
-                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta font-mono tabular-nums text-text-secondary">
+                    {{ formatDrawingFileSize(item.fileSizeBytes) }}
+                  </span>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta font-sans tabular-nums text-text-secondary">
                   <span>{{ formatItemTime(item.updatedAtMs) }}</span>
                   <span v-if="item.layoutCount !== null">· {{ item.layoutCount }} 布局</span>
                   <span v-if="item.annotationCount !== null">· {{ item.annotationCount }} 批注</span>
@@ -675,19 +731,39 @@ function formatItemTime(timestampMs: number): string {
                         :data-testid="`library-clear-cache-${item.docId}`"
                         @click="requestClearCache(item)"
                       >
-                        <RiDeleteBinLine
+                        <RiEraserLine
                           class="w-[14px] h-[14px] text-text-secondary shrink-0"
                           aria-hidden="true"
                         />
                         <span>清空审阅缓存</span>
                       </button>
-                      <div
-                        v-else
-                        class="px-2.5 py-1.5 text-meta text-text-muted select-none"
-                        :data-testid="`library-more-empty-${item.docId}`"
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
+                        :data-testid="`library-update-version-${item.docId}`"
+                        @click="requestUpdateVersion(item)"
                       >
-                        暂无可执行操作
-                      </div>
+                        <RiUploadCloud2Line
+                          class="w-[14px] h-[14px] text-text-secondary shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>更新版本</span>
+                      </button>
+                      <div class="my-1 h-px bg-border-subtle" role="separator"></div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-status-danger hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
+                        :data-testid="`library-delete-drawing-${item.docId}`"
+                        @click="requestDeleteDrawing(item)"
+                      >
+                        <RiDeleteBinLine
+                          class="w-[14px] h-[14px] text-status-danger shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>删除图纸</span>
+                      </button>
                     </div>
                   </Popover>
                 </div>
@@ -697,16 +773,17 @@ function formatItemTime(timestampMs: number): string {
         </div>
       </div>
 
-      <!-- List View (default 20/page, 6 honest columns) -->
+      <!-- List View (default 20/page, 7 honest columns) -->
       <div
         v-else
         class="border border-border rounded-lg bg-surface overflow-x-auto xcad-scroller"
         data-testid="library-list-view"
       >
-        <table class="w-full min-w-[680px] border-collapse text-left">
+        <table class="w-full min-w-[760px] border-collapse text-left">
           <thead>
             <tr class="bg-surface-dim border-b border-border text-meta text-text-secondary">
               <th class="py-2.5 px-4 font-medium">图纸名称</th>
+              <th class="py-2.5 px-3 font-medium w-[96px]">图纸大小</th>
               <th class="py-2.5 px-3 font-medium w-[76px]">版本</th>
               <th class="py-2.5 px-3 font-medium w-[80px]">布局数</th>
               <th class="py-2.5 px-3 font-medium w-[80px]">批注数</th>
@@ -765,23 +842,32 @@ function formatItemTime(timestampMs: number): string {
                   </div>
                 </button>
               </td>
-              <td class="py-2.5 px-3 font-mono tabular-nums text-control">
+              <td
+                class="py-2.5 px-3 font-sans tabular-nums text-control text-text-secondary whitespace-nowrap"
+                :data-testid="`library-size-${item.docId}`"
+              >
+                <span v-if="item.fileSizeBytes !== null">
+                  {{ formatDrawingFileSize(item.fileSizeBytes) }}
+                </span>
+                <span v-else class="text-text-muted">—</span>
+              </td>
+              <td class="py-2.5 px-3 font-sans tabular-nums text-control">
                 <Badge v-if="item.revNo !== null" mono>V{{ item.revNo }}</Badge>
                 <span v-else class="text-text-muted">—</span>
               </td>
-              <td class="py-2.5 px-3 font-mono tabular-nums text-control">
+              <td class="py-2.5 px-3 font-sans tabular-nums text-control">
                 <span v-if="item.layoutCount !== null" class="text-foreground">
                   {{ item.layoutCount }}
                 </span>
                 <span v-else class="text-text-muted">—</span>
               </td>
-              <td class="py-2.5 px-3 font-mono tabular-nums text-control">
+              <td class="py-2.5 px-3 font-sans tabular-nums text-control">
                 <span v-if="item.annotationCount !== null" class="text-foreground">
                   {{ item.annotationCount }}
                 </span>
                 <span v-else class="text-text-muted">—</span>
               </td>
-              <td class="py-2.5 px-3 font-mono tabular-nums text-meta text-text-secondary">
+              <td class="py-2.5 px-3 font-sans tabular-nums text-meta text-text-secondary whitespace-nowrap">
                 {{ formatItemTime(item.updatedAtMs) }}
               </td>
               <td class="py-2.5 px-4">
@@ -850,19 +936,39 @@ function formatItemTime(timestampMs: number): string {
                         :data-testid="`library-clear-cache-${item.docId}`"
                         @click="requestClearCache(item)"
                       >
-                        <RiDeleteBinLine
+                        <RiEraserLine
                           class="w-[14px] h-[14px] text-text-secondary shrink-0"
                           aria-hidden="true"
                         />
                         <span>清空审阅缓存</span>
                       </button>
-                      <div
-                        v-else
-                        class="px-2.5 py-1.5 text-meta text-text-muted select-none"
-                        :data-testid="`library-more-empty-${item.docId}`"
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
+                        :data-testid="`library-update-version-${item.docId}`"
+                        @click="requestUpdateVersion(item)"
                       >
-                        暂无可执行操作
-                      </div>
+                        <RiUploadCloud2Line
+                          class="w-[14px] h-[14px] text-text-secondary shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>更新版本</span>
+                      </button>
+                      <div class="my-1 h-px bg-border-subtle" role="separator"></div>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-status-danger hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
+                        :data-testid="`library-delete-drawing-${item.docId}`"
+                        @click="requestDeleteDrawing(item)"
+                      >
+                        <RiDeleteBinLine
+                          class="w-[14px] h-[14px] text-status-danger shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>删除图纸</span>
+                      </button>
                     </div>
                   </Popover>
                 </div>
@@ -1064,6 +1170,64 @@ function formatItemTime(timestampMs: number): string {
           @click="confirmClearCache"
         >
           确认清空
+        </Button>
+      </div>
+    </Dialog>
+
+    <!-- Permanent Delete Drawing Confirmation Dialog -->
+    <Dialog
+      :open="pendingDeleteItem !== null"
+      title="删除图纸"
+      title-id="library-delete-drawing-confirm-title"
+      close-label="关闭删除图纸确认框"
+      close-test-id="library-delete-drawing-close-btn"
+      :close-disabled="isDeletingDrawing"
+      data-testid="library-delete-drawing-confirm-dialog"
+      @close="cancelDeleteDrawingConfirm"
+    >
+      <div class="flex flex-col gap-3 px-4 py-3.5 text-body text-foreground">
+        <p class="m-0 leading-relaxed">
+          确定永久删除图纸「<span class="font-medium">{{ pendingDeleteItem?.title }}</span>」及其全部历史版本与云端批注记录吗？
+        </p>
+        <p class="m-0 text-control text-text-secondary">
+          此操作不可恢复，删除后该图纸将从云端图纸库永久移除。
+        </p>
+        <p
+          v-if="pendingDeleteItem?.isActive"
+          class="m-0 flex items-center gap-1.5 text-control text-status-warning"
+          data-testid="library-delete-drawing-active-warning"
+        >
+          <RiErrorWarningLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+          <span>该图纸正在当前审阅会话中打开，删除后将同步退出该图纸的审阅状态。</span>
+        </p>
+        <div
+          v-if="deleteDrawingError"
+          class="rounded-md border border-status-danger bg-surface-dim px-3 py-2 text-control text-status-danger"
+          role="alert"
+          data-testid="library-delete-drawing-error"
+        >
+          删除失败：{{ deleteDrawingError }}
+        </div>
+      </div>
+      <div class="flex items-center justify-end gap-2 px-4 py-3 border-t border-border">
+        <Button
+          variant="outline"
+          size="md"
+          :disabled="isDeletingDrawing"
+          data-testid="library-delete-drawing-cancel-btn"
+          @click="cancelDeleteDrawingConfirm"
+        >
+          取消
+        </Button>
+        <Button
+          variant="danger"
+          size="md"
+          :disabled="isDeletingDrawing"
+          :aria-busy="isDeletingDrawing"
+          data-testid="library-delete-drawing-confirm-btn"
+          @click="confirmDeleteDrawing"
+        >
+          {{ isDeletingDrawing ? '删除中…' : '确认删除' }}
         </Button>
       </div>
     </Dialog>

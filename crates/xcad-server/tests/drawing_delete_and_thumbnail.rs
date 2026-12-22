@@ -530,3 +530,499 @@ async fn delete_and_thumbnail_enforce_bearer_auth_roles_and_doc_scope() {
         .unwrap();
     assert_eq!(ok_del.status(), StatusCode::NO_CONTENT);
 }
+
+#[tokio::test]
+async fn file_size_bytes_persists_backfills_on_restart_and_delete_revision_rolls_back_safely() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    let dxf_v1 = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n100.0\r\n21\r\n0.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    let dxf_v2 = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n200.0\r\n21\r\n0.0\r\n0\r\nLINE\r\n8\r\n0\r\n10\r\n200.0\r\n20\r\n0.0\r\n11\r\n200.0\r\n21\r\n150.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    assert_ne!(dxf_v1.len(), dxf_v2.len());
+
+    // 1. Upload V1 -> fileSizeBytes matches dxf_v1.len() across POST, list, detail, revisions, and openapi list.
+    let mp1 = build_multipart_field(
+        "bnd-fs-1",
+        "file",
+        "tower-v1.dxf",
+        "application/octet-stream",
+        dxf_v1,
+    );
+    let up1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=bnd-fs-1",
+                )
+                .body(Body::from(mp1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::CREATED);
+    let j1: Value =
+        serde_json::from_slice(&to_bytes(up1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let doc_id = j1["docId"].as_str().unwrap().to_string();
+    let rev1_id = j1["revId"].as_str().unwrap().to_string();
+    assert_eq!(j1["fileSizeBytes"], dxf_v1.len() as u64);
+
+    let list_v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let list_v1_json: Value =
+        serde_json::from_slice(&to_bytes(list_v1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(list_v1_json[0]["fileSizeBytes"], dxf_v1.len() as u64);
+
+    let openapi_list = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/openapi/v1/drawings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(openapi_list.status(), StatusCode::OK);
+    let openapi_json: Value =
+        serde_json::from_slice(&to_bytes(openapi_list.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        openapi_json["items"][0]["fileSizeBytes"],
+        dxf_v1.len() as u64
+    );
+
+    // Deleting the sole revision V1 -> 409 Conflict.
+    let del_sole = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions/{rev1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_sole.status(), StatusCode::CONFLICT);
+
+    // 2. Upload V2 -> fileSizeBytes updates to dxf_v2.len() for latest while V1 keeps dxf_v1.len().
+    let mp2 = build_multipart_field(
+        "bnd-fs-2",
+        "file",
+        "tower-v2.dxf",
+        "application/octet-stream",
+        dxf_v2,
+    );
+    let up2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=bnd-fs-2",
+                )
+                .body(Body::from(mp2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::CREATED);
+    let j2: Value =
+        serde_json::from_slice(&to_bytes(up2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let rev2_id = j2["revId"].as_str().unwrap().to_string();
+    assert_eq!(j2["revNo"], 2);
+    assert_eq!(j2["fileSizeBytes"], dxf_v2.len() as u64);
+
+    let revs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let revs_json: Value =
+        serde_json::from_slice(&to_bytes(revs_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(revs_json[0]["revId"], rev2_id);
+    assert_eq!(revs_json[0]["fileSizeBytes"], dxf_v2.len() as u64);
+    assert_eq!(revs_json[1]["revId"], rev1_id);
+    assert_eq!(revs_json[1]["fileSizeBytes"], dxf_v1.len() as u64);
+
+    let hist_v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/{doc_id}?revId={rev1_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let hist_v1_json: Value =
+        serde_json::from_slice(&to_bytes(hist_v1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(hist_v1_json["fileSizeBytes"], dxf_v1.len() as u64);
+
+    // 3. Roll back unconfirmed V2 via DELETE /api/v1/drawings/{doc_id}/revisions/{rev2_id} -> 204!
+    let del_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions/{rev2_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_v2.status(), StatusCode::NO_CONTENT);
+
+    // Second DELETE returns 404 Not Found.
+    let del_v2_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions/{rev2_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_v2_again.status(), StatusCode::NOT_FOUND);
+
+    // Drawing latestRevId and fileSizeBytes reverted cleanly to V1.
+    let detail_after_rb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/{doc_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let detail_rb_json: Value = serde_json::from_slice(
+        &to_bytes(detail_after_rb.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(detail_rb_json["revId"], rev1_id);
+    assert_eq!(detail_rb_json["fileSizeBytes"], dxf_v1.len() as u64);
+
+    // 4. Upload V2 again, attach an annotation on it, then DELETE must fail with 409 Conflict.
+    let mp2b = build_multipart_field(
+        "bnd-fs-2b",
+        "file",
+        "tower-v2b.dxf",
+        "application/octet-stream",
+        dxf_v2,
+    );
+    let up2b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=bnd-fs-2b",
+                )
+                .body(Body::from(mp2b))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2b.status(), StatusCode::CREATED);
+    let j2b: Value =
+        serde_json::from_slice(&to_bytes(up2b.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let rev2b_id = j2b["revId"].as_str().unwrap().to_string();
+
+    let create_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "revId": rev2b_id,
+                        "layoutName": "Model",
+                        "kind": "text",
+                        "anchorMode": "manual_wcs",
+                        "anchorWcs": [10.0, 20.0],
+                        "geometry": { "point": [10.0, 20.0] },
+                        "style": { "stroke": "#ef4444" },
+                        "contentText": "Referenced on V2"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_ann.status(), StatusCode::CREATED);
+
+    let del_referenced = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions/{rev2b_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_referenced.status(), StatusCode::CONFLICT);
+
+    // 5. Seed a legacy revision with `source_raw_len: None` pointing to a real PackStore slice,
+    //    then restart the server -> auto-backfills `fileSizeBytes` from the 32-byte XCPK header!
+    drop(app);
+    {
+        let repo = xcad_storage::StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        let pack = xcad_storage::PackStore::open(dir.path().join("packs")).unwrap();
+        let legacy_src = pack
+            .append_raw(xcad_storage::VolumeKind::Source, dxf_v1)
+            .unwrap();
+        repo.insert_document_bundle_v3(
+            &xcad_storage::NewDocumentInput {
+                doc_id: "doc-legacy-null-size".to_string(),
+                title: "legacy-null-size.dxf".to_string(),
+                created_at_ms: i64::MAX - 10,
+            },
+            &xcad_storage::NewRevisionInput {
+                rev_id: "rev-legacy-null-size".to_string(),
+                doc_id: "doc-legacy-null-size".to_string(),
+                rev_no: 1,
+                source_sha256: "legacy-sha".to_string(),
+                source_format: "dxf".to_string(),
+                source_vol_seq: legacy_src.vol_seq,
+                source_offset: legacy_src.offset,
+                source_stored_len: legacy_src.stored_len,
+                source_raw_len: None,
+                status: "ready".to_string(),
+                created_at_ms: i64::MAX - 10,
+            },
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+    }
+    let restarted = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+    let list_after_restart = restarted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_after_restart.status(), StatusCode::OK);
+    let restarted_json: Value = serde_json::from_slice(
+        &to_bytes(list_after_restart.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let legacy_entry = restarted_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["docId"] == "doc-legacy-null-size")
+        .expect("legacy document must appear in list after restart");
+    assert_eq!(legacy_entry["fileSizeBytes"], dxf_v1.len() as u64);
+}
+
+#[tokio::test]
+async fn delete_revision_enforces_bearer_auth_roles_and_doc_scope() {
+    let dir = TempDir::new().unwrap();
+    let secret = b"xcad-del-rev-secret-32-bytes-key".to_vec();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    let reviewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "rev-1".to_string(),
+            display_name: "Reviewer".to_string(),
+            role: UserRole::Reviewer,
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        now_unix_secs() + 3600,
+    )
+    .unwrap();
+    let viewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "view-1".to_string(),
+            display_name: "Viewer".to_string(),
+            role: UserRole::Viewer,
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        now_unix_secs() + 3600,
+    )
+    .unwrap();
+
+    let mp1 = build_dxf_multipart("bnd-auth-1", "a.dxf");
+    let up1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=bnd-auth-1",
+                )
+                .body(Body::from(mp1))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::CREATED);
+    let doc_a =
+        serde_json::from_slice::<Value>(&to_bytes(up1.into_body(), 64 * 1024).await.unwrap())
+            .unwrap()["docId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    let scoped_other_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "scoped-other".to_string(),
+            display_name: "Other Scope".to_string(),
+            role: UserRole::Reviewer,
+            watermark_enforced: false,
+            doc_scope: Some("doc-other".to_string()),
+        },
+        now_unix_secs() + 3600,
+    )
+    .unwrap();
+    let scoped_same_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "scoped-a".to_string(),
+            display_name: "Same Scope".to_string(),
+            role: UserRole::Reviewer,
+            watermark_enforced: false,
+            doc_scope: Some(doc_a.clone()),
+        },
+        now_unix_secs() + 3600,
+    )
+    .unwrap();
+
+    // Scoped token for doc_a uploads V2.
+    let mp2 = build_dxf_multipart("bnd-auth-2", "a-v2.dxf");
+    let up2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_a}/revisions"))
+                .header(header::AUTHORIZATION, format!("Bearer {scoped_same_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=bnd-auth-2",
+                )
+                .body(Body::from(mp2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::CREATED);
+    let rev2 =
+        serde_json::from_slice::<Value>(&to_bytes(up2.into_body(), 64 * 1024).await.unwrap())
+            .unwrap()["revId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    // Unauthenticated -> 401
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_a}/revisions/{rev2}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Viewer -> 403
+    let viewer_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_a}/revisions/{rev2}"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_res.status(), StatusCode::FORBIDDEN);
+
+    // Wrong doc_scope -> 403
+    let wrong_scope = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_a}/revisions/{rev2}"))
+                .header(header::AUTHORIZATION, format!("Bearer {scoped_other_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_scope.status(), StatusCode::FORBIDDEN);
+
+    // Matching doc_scope reviewer rolls back V2 -> 204 No Content
+    let ok_scoped = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_a}/revisions/{rev2}"))
+                .header(header::AUTHORIZATION, format!("Bearer {scoped_same_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_scoped.status(), StatusCode::NO_CONTENT);
+}

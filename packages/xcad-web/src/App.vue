@@ -120,6 +120,7 @@ import {
   type CollabGripDragEvent,
   type CollabPresenceUser,
   type CollabRevisionUploadedEvent,
+  type CompanionImageUpload,
   type CompareOverlayMode,
   type CompareOverlayState,
   type DiffHotspot,
@@ -155,6 +156,7 @@ import {
   type TextSearchMatch,
   type ThumbnailBitmapResult,
   type TileStreamProgress,
+  type UploadDrawingOptions,
   type ViewerLayerState,
   type ViewerSceneSummary,
   type ViewerTool,
@@ -198,6 +200,7 @@ import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
 import UploadDrawingDialog, {
   type ConfirmedUploadedDrawing,
+  type UpdateVersionTargetDrawing,
   type UploadFileOutcome,
   type UploadFileProgressOptions,
 } from './components/UploadDrawingDialog.vue';
@@ -221,6 +224,8 @@ import {
   mergeLibraryDrawings,
   pickPreferredThumbnailLayout,
   resolveLibraryThumbnailSrc,
+  type DrawingDetailWithSize,
+  type DrawingSummaryWithSize,
   type LibraryDrawingItem,
 } from './lib/drawing-library-store';
 import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
@@ -367,12 +372,14 @@ watch(activeView, () => {
     settingsOpen.value = false;
   }
 });
-const serverDrawingSummaries = ref<DrawingSummaryDto[]>([]);
+const serverDrawingSummaries = ref<DrawingSummaryWithSize[]>([]);
+const knownFileSizeByDocId = ref<Record<string, number>>({});
 const libraryLoading = ref<boolean>(false);
 const libraryLoadError = ref<string | null>(null);
 const libraryOpeningDocId = ref<string | null>(null);
 let libraryOpeningReqId: number | null = null;
 const uploadDialogOpen = ref<boolean>(false);
+const uploadTargetDrawing = ref<UpdateVersionTargetDrawing | null>(null);
 const pendingUploadDialogFiles = ref<File[]>([]);
 const annotationCountByDocId = ref<Record<string, number>>({});
 let annotationCountGlobalSeq = 0;
@@ -388,7 +395,39 @@ let embedSessionEpoch = 0;
 let embedAuthTransitionPromise: Promise<void> | null = null;
 let uploadDialogSessionEpoch = 0;
 let activeUploadSessionDeleter: ((docId: string) => Promise<void>) | null = null;
+let activeRevisionRollbackDeleter: ((docId: string, revId: string) => Promise<void>) | null = null;
 const stagedDocDeleterByDocId = new Map<string, (docId: string) => Promise<void>>();
+const stagedRevDeleterByKey = new Map<string, (docId: string, revId: string) => Promise<void>>();
+const stagedRevisionThumbBlobByKey = new Map<string, Blob>();
+const stagedFileSizeByDocRevKey = new Map<string, number>();
+
+type XCadClientWithRevisionCompat = XCadClient & {
+  uploadRevision?: (
+    docId: string,
+    cadFile: Blob,
+    cadFilename?: string,
+    companionImages?: readonly CompanionImageUpload[],
+    options?: UploadDrawingOptions,
+  ) => Promise<DrawingDetailWithSize>;
+  deleteRevision?: (docId: string, revId: string, signal?: AbortSignal) => Promise<void>;
+  createRevisionRollbackDeleter?: () => (
+    docId: string,
+    revId: string,
+    signal?: AbortSignal,
+  ) => Promise<void>;
+};
+
+function makeDocRevKey(docId: string, revId: string | null | undefined): string {
+  return `${docId}\u0000${revId ?? ''}`;
+}
+
+function recordKnownFileSize(docId: string, bytes: number | null | undefined): void {
+  if (!docId || typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return;
+  knownFileSizeByDocId.value = {
+    ...knownFileSizeByDocId.value,
+    [docId]: Math.floor(bytes),
+  };
+}
 const embedSessionKey = ref<number>(0);
 let viewNavSeq = 0;
 type ActiveWorkbenchPanel =
@@ -7038,6 +7077,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
       return;
     }
     const committedRevId = nextDetail.revId ?? undefined;
+    recordKnownFileSize(targetDoc.docId, (nextDetail as DrawingDetailWithSize).fileSizeBytes ?? cadFile.size);
     cacheRevisionDetail(nextDetail);
     void refreshRevisionsForDoc(targetDoc.docId);
 
@@ -7558,6 +7598,13 @@ async function generateAndPersistDrawingThumbnail(
   }
 
   onProgress?.(90);
+  const deferServerPersist =
+    uploadTargetDrawing.value !== null && uploadTargetDrawing.value.docId === detail.docId;
+  if (deferServerPersist) {
+    stagedRevisionThumbBlobByKey.set(makeDocRevKey(detail.docId, detail.revId), encoded.blob);
+    onProgress?.(100);
+    return encoded.dataUrl;
+  }
   if (typeof client.uploadDrawingThumbnail === 'function') {
     const uploaded = await client.uploadDrawingThumbnail(detail.docId, encoded.blob, signal);
     if (!signal.aborted && uploaded?.thumbnailUrl) {
@@ -7901,6 +7948,7 @@ async function uploadFileBatch(
         );
         if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) break;
         const createdRevId = detail.revId ?? undefined;
+        recordKnownFileSize(detail.docId, (detail as DrawingDetailWithSize).fileSizeBytes ?? cadFile.size);
         closedDocIds.delete(detail.docId);
         if (!closedDocIds.has(detail.docId)) {
           upsertDrawing(detail);
@@ -8498,6 +8546,7 @@ const libraryItems = computed<LibraryDrawingItem[]>(() =>
         persistedThumbnailsByDocId.value,
       ),
     getAnnotationCount: (docId) => annotationCountByDocId.value[docId] ?? null,
+    getFileSizeBytes: (docId) => knownFileSizeByDocId.value[docId] ?? null,
   }),
 );
 
@@ -8609,6 +8658,29 @@ function captureUploadRollbackDeleter(): (docId: string) => Promise<void> {
   };
 }
 
+function captureRevisionRollbackDeleter(): (docId: string, revId: string) => Promise<void> {
+  const compatClient = client as XCadClientWithRevisionCompat;
+  if (!client.isDisposed() && typeof compatClient.createRevisionRollbackDeleter === 'function') {
+    return compatClient.createRevisionRollbackDeleter();
+  }
+  const capturedToken =
+    typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
+  return async (docId: string, revId: string): Promise<void> => {
+    if (client.isDisposed()) {
+      throw new Error('XCadClient unavailable for staged revision rollback');
+    }
+    const currentToken =
+      typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
+    if (capturedToken !== currentToken) {
+      throw new Error('Refusing cross-tenant revision rollback without isolated credentials');
+    }
+    const runtimeClient = client as XCadClientWithRevisionCompat;
+    if (typeof runtimeClient.deleteRevision === 'function') {
+      await runtimeClient.deleteRevision(docId, revId);
+    }
+  };
+}
+
 async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
@@ -8620,17 +8692,115 @@ async function handleUploadSingleFromDialog(
     abortErr.name = 'AbortError';
     throw abortErr;
   }
-  const rollbackDeleter =
-    sessionEpoch === embedSessionEpoch && activeUploadSessionDeleter
-      ? activeUploadSessionDeleter
-      : captureUploadRollbackDeleter();
+  const targetDrawing = uploadTargetDrawing.value;
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
     maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
     firstBatchReservedBytes: file.size,
   });
   const firstImageChunk = imageChunks[0];
   const extraImageChunks = imageChunks.slice(1);
-  let detail = await client.uploadDrawingWithAssets(
+
+  if (targetDrawing) {
+    const revRollbackDeleter =
+      sessionEpoch === embedSessionEpoch && activeRevisionRollbackDeleter
+        ? activeRevisionRollbackDeleter
+        : captureRevisionRollbackDeleter();
+    const compatClient = client as XCadClientWithRevisionCompat;
+    if (typeof compatClient.uploadRevision !== 'function') {
+      throw new Error('当前客户端不支持更新图纸版本');
+    }
+    let detail: DrawingDetailWithSize = await compatClient.uploadRevision(
+      targetDrawing.docId,
+      file,
+      file.name,
+      firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
+      options
+        ? {
+            signal: options.signal,
+            onUploadProgress: options.onUploadProgress,
+          }
+        : undefined,
+    );
+    const revKey = makeDocRevKey(detail.docId, detail.revId);
+    if (detail.docId && detail.revId) {
+      stagedRevDeleterByKey.set(revKey, revRollbackDeleter);
+    }
+    if (file.size > 0) {
+      stagedFileSizeByDocRevKey.set(revKey, file.size);
+      if (detail.fileSizeBytes == null) {
+        detail = { ...detail, fileSizeBytes: file.size };
+      }
+    }
+    if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+      stagedRevisionThumbBlobByKey.delete(revKey);
+      stagedFileSizeByDocRevKey.delete(revKey);
+      if (detail.docId && detail.revId) {
+        void revRollbackDeleter(detail.docId, detail.revId)
+          .then(() => {
+            stagedRevDeleterByKey.delete(revKey);
+          })
+          .catch(() => {});
+      }
+      const abortErr = new Error('会话已切换，版本更新已取消');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    const createdRevId = detail.revId ?? undefined;
+    const failedCompanionFiles: File[] = [];
+    let companionWarning: string | undefined;
+
+    for (let i = 0; i < extraImageChunks.length; i += 1) {
+      if (!(await isUploadSessionAlive(sessionEpoch)) || options?.signal.aborted) {
+        if (options?.signal.aborted && sessionEpoch === embedSessionEpoch) {
+          companionWarning = '剩余关联配图上传已取消，可通过「补传配图」重试';
+          for (let j = i; j < extraImageChunks.length; j += 1) {
+            for (const item of extraImageChunks[j]!) {
+              if (item.file instanceof File) failedCompanionFiles.push(item.file);
+            }
+          }
+        }
+        break;
+      }
+      const chunk = extraImageChunks[i]!;
+      try {
+        const updatedCompanion = (await client.uploadCompanionImages(
+          detail.docId,
+          chunk,
+          createdRevId,
+        )) as DrawingDetailWithSize;
+        if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+          break;
+        }
+        detail =
+          updatedCompanion.fileSizeBytes == null && detail.fileSizeBytes != null
+            ? { ...updatedCompanion, fileSizeBytes: detail.fileSizeBytes }
+            : updatedCompanion;
+      } catch (err) {
+        if (sessionEpoch !== embedSessionEpoch) break;
+        const reason = err instanceof Error ? err.message : String(err);
+        companionWarning = `部分关联配图上传失败（${reason}），可通过「补传配图」重试`;
+        for (let j = i; j < extraImageChunks.length; j += 1) {
+          for (const item of extraImageChunks[j]!) {
+            if (item.file instanceof File) {
+              failedCompanionFiles.push(item.file);
+            }
+          }
+        }
+        break;
+      }
+    }
+    return {
+      detail,
+      ...(failedCompanionFiles.length > 0 ? { failedCompanionFiles } : {}),
+      ...(companionWarning ? { companionWarning } : {}),
+    };
+  }
+
+  const rollbackDeleter =
+    sessionEpoch === embedSessionEpoch && activeUploadSessionDeleter
+      ? activeUploadSessionDeleter
+      : captureUploadRollbackDeleter();
+  let detail: DrawingDetailWithSize = await client.uploadDrawingWithAssets(
     file,
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
@@ -8641,10 +8811,18 @@ async function handleUploadSingleFromDialog(
         }
       : undefined,
   );
+  const revKey = makeDocRevKey(detail.docId, detail.revId);
+  if (file.size > 0) {
+    stagedFileSizeByDocRevKey.set(revKey, file.size);
+    if (detail.fileSizeBytes == null) {
+      detail = { ...detail, fileSizeBytes: file.size };
+    }
+  }
   if (detail.docId) {
     stagedDocDeleterByDocId.set(detail.docId, rollbackDeleter);
   }
   if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+    stagedFileSizeByDocRevKey.delete(revKey);
     if (detail.docId) {
       stagedUploadedThumbUrlByDocId.delete(detail.docId);
       void rollbackDeleter(detail.docId)
@@ -8678,10 +8856,18 @@ async function handleUploadSingleFromDialog(
     }
     const chunk = extraImageChunks[i]!;
     try {
-      detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
+      const updatedCompanion = (await client.uploadCompanionImages(
+        detail.docId,
+        chunk,
+        createdRevId,
+      )) as DrawingDetailWithSize;
       if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
         break;
       }
+      detail =
+        updatedCompanion.fileSizeBytes == null && detail.fileSizeBytes != null
+          ? { ...updatedCompanion, fileSizeBytes: detail.fileSizeBytes }
+          : updatedCompanion;
     } catch (err) {
       if (sessionEpoch !== embedSessionEpoch) break;
       const reason = err instanceof Error ? err.message : String(err);
@@ -8778,21 +8964,176 @@ async function handleDiscardStagedDrawing(docId: string): Promise<void> {
   await client.deleteDrawing(docId);
 }
 
+async function handleDiscardStagedRevision(docId: string, revId: string): Promise<void> {
+  if (!docId || !revId) return;
+  const revKey = makeDocRevKey(docId, revId);
+  stagedRevisionThumbBlobByKey.delete(revKey);
+  stagedFileSizeByDocRevKey.delete(revKey);
+  const scopedDeleter = stagedRevDeleterByKey.get(revKey);
+  if (scopedDeleter) {
+    await scopedDeleter(docId, revId);
+    stagedRevDeleterByKey.delete(revKey);
+    return;
+  }
+  if (
+    uploadDialogSessionEpoch === embedSessionEpoch &&
+    activeRevisionRollbackDeleter &&
+    !componentUnmounted
+  ) {
+    await activeRevisionRollbackDeleter(docId, revId);
+    return;
+  }
+  if (uploadDialogSessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+    throw new Error('Staged revision rollback session unavailable');
+  }
+  const compatClient = client as XCadClientWithRevisionCompat;
+  if (typeof compatClient.deleteRevision === 'function') {
+    await compatClient.deleteRevision(docId, revId);
+  }
+}
+
 function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): void {
   if (uploadDialogSessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
     return;
   }
+  const targetDrawing = uploadTargetDrawing.value;
+  if (targetDrawing) {
+    const confirmEpoch = embedSessionEpoch;
+    const pendingThumbUploads: Promise<void>[] = [];
+    for (const outcome of outcomes) {
+      const detail = outcome.detail as DrawingDetailWithSize;
+      const docId = detail.docId;
+      const revKey = makeDocRevKey(docId, detail.revId);
+      stagedRevDeleterByKey.delete(revKey);
+      const resolvedSize = detail.fileSizeBytes ?? stagedFileSizeByDocRevKey.get(revKey) ?? null;
+      stagedFileSizeByDocRevKey.delete(revKey);
+      if (resolvedSize && resolvedSize > 0) {
+        recordKnownFileSize(docId, resolvedSize);
+      }
+
+      const stashedBlob =
+        stagedRevisionThumbBlobByKey.get(revKey) ??
+        (outcome.thumbnailDataUrl ? dataUrlToBlob(outcome.thumbnailDataUrl) : null);
+      stagedRevisionThumbBlobByKey.delete(revKey);
+
+      // Evict stale session scene thumbnails for previous revision layouts so the updated thumbnail displays
+      const docThumbPrefix = `${docId}:`;
+      let clearedSceneThumb = false;
+      const nextSceneThumbs = { ...thumbnailsBySceneKey.value };
+      for (const key of Object.keys(nextSceneThumbs)) {
+        if (key.startsWith(docThumbPrefix)) {
+          delete nextSceneThumbs[key];
+          clearedSceneThumb = true;
+        }
+      }
+      if (clearedSceneThumb) {
+        thumbnailsBySceneKey.value = nextSceneThumbs;
+      }
+
+      if (outcome.thumbnailDataUrl) {
+        seedPersistedThumbnail(docId, outcome.thumbnailDataUrl, detail.thumbnailUrl ?? null);
+      }
+      if (stashedBlob && typeof client.uploadDrawingThumbnail === 'function') {
+        pendingThumbUploads.push(
+          client
+            .uploadDrawingThumbnail(docId, stashedBlob)
+            .then((uploaded) => {
+              if (
+                confirmEpoch === embedSessionEpoch &&
+                !componentUnmounted &&
+                uploaded?.thumbnailUrl &&
+                outcome.thumbnailDataUrl
+              ) {
+                seedPersistedThumbnail(docId, outcome.thumbnailDataUrl, uploaded.thumbnailUrl);
+              }
+            })
+            .catch(() => {
+              // Keep locally seeded preview if server thumbnail upload fails
+            }),
+        );
+      }
+
+      // Immediately update server summary metadata in place
+      const summaryIdx = serverDrawingSummaries.value.findIndex((s) => s.docId === docId);
+      if (summaryIdx >= 0) {
+        const existing = serverDrawingSummaries.value[summaryIdx]!;
+        const nextSummaries = [...serverDrawingSummaries.value];
+        nextSummaries.splice(summaryIdx, 1, {
+          ...existing,
+          title: detail.title || existing.title,
+          latestRevId: detail.revId ?? existing.latestRevId,
+          updatedAtMs: Math.max(existing.updatedAtMs, detail.createdAtMs || Date.now()),
+          fileSizeBytes: resolvedSize ?? existing.fileSizeBytes ?? null,
+        });
+        serverDrawingSummaries.value = nextSummaries;
+      }
+
+      const nextSessionDetail: DrawingDetailWithSize =
+        resolvedSize && detail.fileSizeBytes == null
+          ? { ...detail, fileSizeBytes: resolvedSize }
+          : detail;
+      cacheRevisionDetail(nextSessionDetail);
+      void refreshRevisionsForDoc(docId);
+
+      // Keep in-session drawings synced and background-reload active workbench drawing to latest revision
+      const isInSession = drawings.value.some((d) => d.docId === docId);
+      if (isInSession) {
+        upsertDrawing(nextSessionDetail);
+        if (activeDocId.value === docId) {
+          const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
+          const matchedLayout =
+            nextSessionDetail.layouts.find(
+              (l) => l.name.normalize('NFC').trim() === prevLayoutNorm,
+            ) ??
+            nextSessionDetail.layouts.find((l) => !l.isPaper) ??
+            nextSessionDetail.layouts[0] ??
+            null;
+          if (matchedLayout) {
+            const reqId = ++loadRequestSeq;
+            void activateDrawingLayout(nextSessionDetail, matchedLayout, reqId, true);
+          }
+        } else {
+          const prevLayId = docLastLayoutMap.get(docId);
+          if (prevLayId && !nextSessionDetail.layouts.some((l) => l.layoutId === prevLayId)) {
+            docLastLayoutMap.delete(docId);
+          }
+        }
+      }
+    }
+    uploadDialogOpen.value = false;
+    uploadTargetDrawing.value = null;
+    pendingUploadDialogFiles.value = [];
+    if (pendingThumbUploads.length > 0) {
+      void Promise.allSettled(pendingThumbUploads).then(() => {
+        if (confirmEpoch === embedSessionEpoch && !componentUnmounted && !client.isDisposed()) {
+          void refreshLibraryDrawings();
+        }
+      });
+    } else {
+      void refreshLibraryDrawings();
+    }
+    return;
+  }
+
   for (const outcome of outcomes) {
-    const docId = outcome.detail.docId;
+    const detail = outcome.detail as DrawingDetailWithSize;
+    const docId = detail.docId;
+    const revKey = makeDocRevKey(docId, detail.revId);
+    const resolvedSize = detail.fileSizeBytes ?? stagedFileSizeByDocRevKey.get(revKey) ?? null;
+    stagedFileSizeByDocRevKey.delete(revKey);
+    if (resolvedSize && resolvedSize > 0) {
+      recordKnownFileSize(docId, resolvedSize);
+    }
     stagedDocDeleterByDocId.delete(docId);
     const serverThumbUrl =
-      stagedUploadedThumbUrlByDocId.get(docId) ?? outcome.detail.thumbnailUrl ?? null;
+      stagedUploadedThumbUrlByDocId.get(docId) ?? detail.thumbnailUrl ?? null;
     stagedUploadedThumbUrlByDocId.delete(docId);
     if (outcome.thumbnailDataUrl) {
       seedPersistedThumbnail(docId, outcome.thumbnailDataUrl, serverThumbUrl);
     }
   }
   uploadDialogOpen.value = false;
+  uploadTargetDrawing.value = null;
   pendingUploadDialogFiles.value = [];
   if (activeView.value !== 'library') {
     handleSetActiveView('library');
@@ -8817,7 +9158,82 @@ function handleOpenUploadDialog(): void {
   cancelPendingLibraryColdOpen();
   uploadDialogSessionEpoch = embedSessionEpoch;
   activeUploadSessionDeleter = captureUploadRollbackDeleter();
+  activeRevisionRollbackDeleter = null;
+  uploadTargetDrawing.value = null;
   uploadDialogOpen.value = true;
+}
+
+function handleOpenUpdateVersionDialog(item: LibraryDrawingItem): void {
+  pendingCompareFileOpen = false;
+  cancelPendingLibraryColdOpen();
+  uploadDialogSessionEpoch = embedSessionEpoch;
+  activeUploadSessionDeleter = captureUploadRollbackDeleter();
+  activeRevisionRollbackDeleter = captureRevisionRollbackDeleter();
+  uploadTargetDrawing.value = {
+    docId: item.docId,
+    title: item.title,
+    revNo: item.revNo,
+  };
+  uploadDialogOpen.value = true;
+}
+
+async function handleDeleteDrawingFromLibrary(docId: string): Promise<void> {
+  if (!docId) return;
+  if (client.isDisposed() || typeof client.deleteDrawing !== 'function') {
+    throw new Error('当前服务连接不可用，无法删除图纸');
+  }
+  await client.deleteDrawing(docId);
+
+  if (libraryOpeningDocId.value === docId) {
+    cancelPendingLibraryColdOpen();
+  }
+  serverDrawingSummaries.value = serverDrawingSummaries.value.filter((s) => s.docId !== docId);
+
+  // Revoke and clear persisted thumbnail caches for deleted drawing
+  inFlightPersistedThumbnailUrls.delete(docId);
+  persistedThumbnailSourceUrlByDocId.delete(docId);
+  stagedUploadedThumbUrlByDocId.delete(docId);
+  if (docId in persistedThumbnailsByDocId.value) {
+    revokePersistedThumbnailUrl(persistedThumbnailsByDocId.value[docId]);
+    const nextPersisted = { ...persistedThumbnailsByDocId.value };
+    delete nextPersisted[docId];
+    persistedThumbnailsByDocId.value = nextPersisted;
+  }
+
+  // Clear local file size & annotation count & revision caches
+  if (docId in knownFileSizeByDocId.value) {
+    const nextSizes = { ...knownFileSizeByDocId.value };
+    delete nextSizes[docId];
+    knownFileSizeByDocId.value = nextSizes;
+  }
+  annotationCountLatestSeqByDocId.set(docId, ++annotationCountGlobalSeq);
+  annotationCountPendingByDocId.delete(docId);
+  annotationCountQueuedSet.delete(docId);
+  if (docId in annotationCountByDocId.value) {
+    const nextCounts = { ...annotationCountByDocId.value };
+    delete nextCounts[docId];
+    annotationCountByDocId.value = nextCounts;
+  }
+  if (revisionsByDocId.has(docId)) {
+    revisionsByDocId.delete(docId);
+    revisionsCacheVersion.value += 1;
+  }
+  if (docId in revisionSummariesByDocId.value) {
+    const nextRevSummaries = { ...revisionSummariesByDocId.value };
+    delete nextRevSummaries[docId];
+    revisionSummariesByDocId.value = nextRevSummaries;
+  }
+
+  // Reuse full session/workbench cleanup path when drawing is in session (or currently active)
+  if (drawings.value.some((d) => d.docId === docId)) {
+    await closeDrawing(docId);
+  } else {
+    closedDocIds.add(docId);
+    measureStore.disposeDocument(docId);
+    measureVersion.value += 1;
+    markupManager.clearDocScopes(docId);
+    snapshotBlobCache.revokeDoc(docId);
+  }
 }
 
 function handleSetActiveView(next: ActiveAppView): void {
@@ -10106,13 +10522,18 @@ async function handleSerializedEmbedInit(
           isLoadingDrawing.value = false;
           libraryFetchSeq += 1;
           serverDrawingSummaries.value = [];
+          knownFileSizeByDocId.value = {};
           clearAllPersistedThumbnails();
           libraryLoading.value = false;
           libraryLoadError.value = null;
           libraryOpeningReqId = null;
           libraryOpeningDocId.value = null;
           uploadDialogOpen.value = false;
+          uploadTargetDrawing.value = null;
           activeUploadSessionDeleter = null;
+          activeRevisionRollbackDeleter = null;
+          stagedRevisionThumbBlobByKey.clear();
+          stagedFileSizeByDocRevKey.clear();
           pendingCompareFileOpen = false;
           compareUploadIntentSeq += 1;
           resetMarkupFilters();
@@ -11263,24 +11684,29 @@ onUnmounted(() => {
       :has-cached-server-items="serverDrawingSummaries.length > 0"
       :opening-doc-id="libraryOpeningDocId"
       :unsaved-doc-ids="libraryUnsavedDocIds"
+      :delete-drawing="handleDeleteDrawingFromLibrary"
       @open-drawing="handleOpenDrawingFromLibrary"
       @close-drawing="closeDrawing"
+      @update-version="handleOpenUpdateVersionDialog"
       @upload-companion="triggerCompanionUpload"
       @open-upload="handleOpenUploadDialog"
       @refresh="refreshLibraryDrawings"
     />
 
-    <!-- v2.0.0 Add Drawing Modal Dialog (Stitch v2) -->
+    <!-- v2.0.0 Add Drawing / Update Version Modal Dialog (Stitch v2) -->
     <UploadDrawingDialog
       :open="uploadDialogOpen"
+      :target-drawing="uploadTargetDrawing"
       :upload-file="handleUploadSingleFromDialog"
       :upload-companion-images="handleUploadCompanionFromDialog"
       :generate-thumbnail="generateAndPersistDrawingThumbnail"
       :discard-staged-drawing="handleDiscardStagedDrawing"
+      :discard-staged-revision="handleDiscardStagedRevision"
       :initial-files="pendingUploadDialogFiles"
       :source-view="activeView"
       @close="
         uploadDialogOpen = false;
+        uploadTargetDrawing = null;
         pendingUploadDialogFiles = [];
       "
       @consumed-initial-files="pendingUploadDialogFiles = []"

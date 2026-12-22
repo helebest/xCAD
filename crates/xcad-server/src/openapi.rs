@@ -218,6 +218,7 @@ async fn openapi_list_drawings_handler(
                 latest_rev_id: d.latest_rev_id,
                 created_at_ms: d.created_at_ms,
                 updated_at_ms: d.updated_at_ms,
+                file_size_bytes: d.file_size_bytes,
                 thumbnail_url,
             }
         })
@@ -629,7 +630,8 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "title": { "type": "string" },
                         "latestRevId": { "type": ["string", "null"] },
                         "createdAtMs": { "type": "integer" },
-                        "updatedAtMs": { "type": "integer" }
+                        "updatedAtMs": { "type": "integer" },
+                        "fileSizeBytes": { "type": ["integer", "null"] }
                     }
                 },
                 "LayoutExtents": {
@@ -702,6 +704,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "title": { "type": "string" },
                         "revId": { "type": "string" },
                         "revNo": { "type": "integer" },
+                        "fileSizeBytes": { "type": ["integer", "null"] },
                         "layouts": { "type": "array", "items": { "$ref": "#/components/schemas/LayoutExtents" } }
                     }
                 },
@@ -711,7 +714,8 @@ pub fn build_openapi_3_1_spec() -> Value {
                     "properties": {
                         "revId": { "type": "string" },
                         "revNo": { "type": "integer" },
-                        "createdAtMs": { "type": "integer" }
+                        "createdAtMs": { "type": "integer" },
+                        "fileSizeBytes": { "type": ["integer", "null"] }
                     }
                 },
                 "LayoutsResponse": {

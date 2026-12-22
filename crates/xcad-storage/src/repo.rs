@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS xcad_revisions (
     source_vol_seq INTEGER NOT NULL,
     source_offset INTEGER NOT NULL,
     source_stored_len INTEGER NOT NULL,
+    source_raw_len INTEGER,
     status TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
     UNIQUE(doc_id, rev_no)
@@ -681,6 +682,15 @@ pub enum ReplyMutationOutcome {
     },
 }
 
+/// Outcome of safely rolling back / deleting a single revision of a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteRevisionOutcome {
+    Deleted,
+    NotFound,
+    LastRevision,
+    ReferencedByAnnotations,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentSummary {
     pub doc_id: String,
@@ -689,6 +699,7 @@ pub struct DocumentSummary {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub thumbnail_hash64: Option<u64>,
+    pub file_size_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -701,6 +712,7 @@ pub struct RevisionRecord {
     pub source_vol_seq: u32,
     pub source_offset: u64,
     pub source_stored_len: u64,
+    pub file_size_bytes: Option<u64>,
     pub status: String,
     pub created_at_ms: i64,
 }
@@ -754,6 +766,7 @@ pub struct NewRevisionInput {
     pub source_vol_seq: u32,
     pub source_offset: u64,
     pub source_stored_len: u64,
+    pub source_raw_len: Option<u64>,
     pub status: String,
     pub created_at_ms: i64,
 }
@@ -1106,6 +1119,27 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
             "INSERT OR IGNORE INTO xcad_schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
             params![XCAD_SCHEMA_VERSION, now_epoch_ms()],
         )?;
+    }
+
+    // Idempotently ensure `source_raw_len` exists on pre-existing `xcad_revisions` tables
+    // while keeping `XCAD_SCHEMA_VERSION == 2` frozen for backward compatibility.
+    {
+        let mut has_source_raw_len = false;
+        let mut stmt = tx.prepare("PRAGMA table_info(xcad_revisions)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            if col? == "source_raw_len" {
+                has_source_raw_len = true;
+                break;
+            }
+        }
+        drop(stmt);
+        if !has_source_raw_len {
+            tx.execute(
+                "ALTER TABLE xcad_revisions ADD COLUMN source_raw_len INTEGER",
+                [],
+            )?;
+        }
     }
 
     // Idempotently ensure `encoder_version` exists even on pre-existing v2 databases
@@ -1518,6 +1552,11 @@ impl StorageRepo {
         // so non-UTF-8 Unix disk filenames still populate the WAL read pool while temporary (`""`)
         // and in-memory DBs report empty filename bytes and fall back to `writer`.
         let writer_has_backing_file = connection_has_backing_file(&writer);
+        if writer_has_backing_file {
+            if let Some(ref parent_dir) = target.ensure_parent_dir {
+                let _ = auto_backfill_source_raw_len_from_dir(&mut writer, parent_dir);
+            }
+        }
         let writer_is_wal = writer
             .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
             .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
@@ -1671,8 +1710,8 @@ impl StorageRepo {
         tx.execute(
             "INSERT INTO xcad_revisions (
                 rev_id, doc_id, rev_no, source_sha256, source_format,
-                source_vol_seq, source_offset, source_stored_len, status, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                source_vol_seq, source_offset, source_stored_len, source_raw_len, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rev.rev_id,
                 rev.doc_id,
@@ -1682,6 +1721,8 @@ impl StorageRepo {
                 i64::from(rev.source_vol_seq),
                 i64::try_from(rev.source_offset).unwrap_or(i64::MAX),
                 i64::try_from(rev.source_stored_len).unwrap_or(i64::MAX),
+                rev.source_raw_len
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 rev.status,
                 rev.created_at_ms,
             ],
@@ -1716,6 +1757,37 @@ impl StorageRepo {
         Ok(())
     }
 
+    /// Backfills `xcad_revisions.source_raw_len` for legacy rows where `source_raw_len IS NULL`
+    /// by reading each revision's 32-byte `XcpkSliceHeader` from `pack`. Missing/unreadable pack
+    /// slices (e.g. in synthetic tests) are silently skipped.
+    pub fn backfill_missing_source_raw_len(&self, pack: &PackStore) -> Result<usize, StorageError> {
+        let pending = {
+            let conn = self.lock_read()?;
+            query_revisions_missing_raw_len(&conn)?
+        };
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        let mut resolved: Vec<(String, i64)> = Vec::new();
+        for (rev_id, vol_seq, offset) in pending {
+            if vol_seq == 0 {
+                continue;
+            }
+            if let Ok(header) = pack.read_slice_header_at(VolumeKind::Source, vol_seq, offset) {
+                resolved.push((rev_id, i64::try_from(header.raw_len).unwrap_or(i64::MAX)));
+            }
+        }
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_write()?;
+        let updated = apply_source_raw_len_backfill(&mut conn, &resolved)?;
+        if updated > 0 {
+            self.telemetry.record_tx_commit();
+        }
+        Ok(updated)
+    }
+
     /// Lists all documents ordered by newest first.
     pub fn list_documents(&self) -> Result<Vec<DocumentSummary>, StorageError> {
         self.list_documents_scoped(None)
@@ -1730,10 +1802,12 @@ impl StorageRepo {
         let mut out = Vec::new();
         if let Some(scope) = doc_scope {
             let mut stmt = conn.prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                 FROM xcad_documents
-                 WHERE doc_id = ?1
-                 ORDER BY created_at_ms DESC, doc_id ASC",
+                "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                        d.thumbnail_hash64, r.source_raw_len
+                 FROM xcad_documents d
+                 LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                 WHERE d.doc_id = ?1
+                 ORDER BY d.created_at_ms DESC, d.doc_id ASC",
             )?;
             let rows = stmt.query_map(params![scope], map_document_row)?;
             for item in rows {
@@ -1741,9 +1815,11 @@ impl StorageRepo {
             }
         } else {
             let mut stmt = conn.prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                 FROM xcad_documents
-                 ORDER BY created_at_ms DESC, doc_id ASC",
+                "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                        d.thumbnail_hash64, r.source_raw_len
+                 FROM xcad_documents d
+                 LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                 ORDER BY d.created_at_ms DESC, d.doc_id ASC",
             )?;
             let rows = stmt.query_map([], map_document_row)?;
             for item in rows {
@@ -1763,8 +1839,11 @@ impl StorageRepo {
 
         let doc = tx
             .prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                 FROM xcad_documents WHERE doc_id = ?1",
+                "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                        d.thumbnail_hash64, r.source_raw_len
+                 FROM xcad_documents d
+                 LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                 WHERE d.doc_id = ?1",
             )?
             .query_row(params![doc_id], map_document_row)
             .optional()?;
@@ -1776,23 +1855,11 @@ impl StorageRepo {
         let revision = if let Some(ref rev_id) = document.latest_rev_id {
             tx.prepare_cached(
                 "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
-                        source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+                        source_vol_seq, source_offset, source_stored_len, source_raw_len,
+                        status, created_at_ms
                  FROM xcad_revisions WHERE rev_id = ?1",
             )?
-            .query_row(params![rev_id], |row| {
-                Ok(RevisionRecord {
-                    rev_id: row.get(0)?,
-                    doc_id: row.get(1)?,
-                    rev_no: row.get(2)?,
-                    source_sha256: row.get(3)?,
-                    source_format: row.get(4)?,
-                    source_vol_seq: row.get::<_, i64>(5)? as u32,
-                    source_offset: row.get::<_, i64>(6)? as u64,
-                    source_stored_len: row.get::<_, i64>(7)? as u64,
-                    status: row.get(8)?,
-                    created_at_ms: row.get(9)?,
-                })
-            })
+            .query_row(params![rev_id], map_revision_row)
             .optional()?
         } else {
             None
@@ -1879,8 +1946,8 @@ impl StorageRepo {
         tx.execute(
             "INSERT INTO xcad_revisions (
                 rev_id, doc_id, rev_no, source_sha256, source_format,
-                source_vol_seq, source_offset, source_stored_len, status, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                source_vol_seq, source_offset, source_stored_len, source_raw_len, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rev.rev_id,
                 rev.doc_id,
@@ -1890,6 +1957,8 @@ impl StorageRepo {
                 i64::from(rev.source_vol_seq),
                 i64::try_from(rev.source_offset).unwrap_or(i64::MAX),
                 i64::try_from(rev.source_stored_len).unwrap_or(i64::MAX),
+                rev.source_raw_len
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 rev.status,
                 rev.created_at_ms,
             ],
@@ -2161,8 +2230,8 @@ impl StorageRepo {
         tx.execute(
             "INSERT INTO xcad_revisions (
                 rev_id, doc_id, rev_no, source_sha256, source_format,
-                source_vol_seq, source_offset, source_stored_len, status, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                source_vol_seq, source_offset, source_stored_len, source_raw_len, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rev.rev_id,
                 rev.doc_id,
@@ -2172,6 +2241,8 @@ impl StorageRepo {
                 i64::from(rev.source_vol_seq),
                 i64::try_from(rev.source_offset).unwrap_or(i64::MAX),
                 i64::try_from(rev.source_stored_len).unwrap_or(i64::MAX),
+                rev.source_raw_len
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 rev.status,
                 rev.created_at_ms,
             ],
@@ -2796,7 +2867,8 @@ impl StorageRepo {
         let conn = self.lock_read()?;
         let mut stmt = conn.prepare_cached(
             "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
-                    source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+                    source_vol_seq, source_offset, source_stored_len, source_raw_len,
+                    status, created_at_ms
              FROM xcad_revisions
              WHERE doc_id = ?1
              ORDER BY rev_no DESC",
@@ -2819,8 +2891,11 @@ impl StorageRepo {
         let tx = conn.transaction()?;
         let doc = tx
             .prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                 FROM xcad_documents WHERE doc_id = ?1",
+                "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                        d.thumbnail_hash64, r.source_raw_len
+                 FROM xcad_documents d
+                 LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                 WHERE d.doc_id = ?1",
             )?
             .query_row(params![doc_id], map_document_row)
             .optional()?;
@@ -2830,7 +2905,8 @@ impl StorageRepo {
         let revision = tx
             .prepare_cached(
                 "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
-                        source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+                        source_vol_seq, source_offset, source_stored_len, source_raw_len,
+                        status, created_at_ms
                  FROM xcad_revisions
                  WHERE doc_id = ?1 AND rev_id = ?2",
             )?
@@ -2932,8 +3008,8 @@ impl StorageRepo {
         tx.execute(
             "INSERT INTO xcad_revisions (
                 rev_id, doc_id, rev_no, source_sha256, source_format,
-                source_vol_seq, source_offset, source_stored_len, status, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                source_vol_seq, source_offset, source_stored_len, source_raw_len, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rev.rev_id,
                 doc_id,
@@ -2943,6 +3019,8 @@ impl StorageRepo {
                 i64::from(rev.source_vol_seq),
                 i64::try_from(rev.source_offset).unwrap_or(i64::MAX),
                 i64::try_from(rev.source_stored_len).unwrap_or(i64::MAX),
+                rev.source_raw_len
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 rev.status,
                 rev.created_at_ms,
             ],
@@ -2964,6 +3042,122 @@ impl StorageRepo {
         tx.commit()?;
         self.telemetry.record_tx_commit();
         Ok(Some(next_rev_no))
+    }
+
+    /// Safely deletes an unconfirmed / unreferenced revision of `doc_id` inside a single
+    /// `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Returns:
+    /// - `DeleteRevisionOutcome::NotFound` if `(doc_id, rev_id)` does not exist;
+    /// - `DeleteRevisionOutcome::LastRevision` if `rev_id` is the only revision of `doc_id`;
+    /// - `DeleteRevisionOutcome::ReferencedByAnnotations` if any annotation references `rev_id`;
+    /// - `DeleteRevisionOutcome::Deleted` after removing child layout/tile/raster rows, deleting
+    ///   `rev_id`, and rolling back `xcad_documents.latest_rev_id` + `updated_at_ms` (when
+    ///   `latest_rev_id` pointed to `rev_id`) to the highest remaining `rev_no`.
+    pub fn delete_revision(
+        &self,
+        doc_id: &str,
+        rev_id: &str,
+    ) -> Result<DeleteRevisionOutcome, StorageError> {
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let rev_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_revisions WHERE doc_id = ?1 AND rev_id = ?2",
+                params![doc_id, rev_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if rev_exists.is_none() {
+            return Ok(DeleteRevisionOutcome::NotFound);
+        }
+
+        let rev_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM xcad_revisions WHERE doc_id = ?1",
+            params![doc_id],
+            |row| row.get(0),
+        )?;
+        if rev_count <= 1 {
+            return Ok(DeleteRevisionOutcome::LastRevision);
+        }
+
+        let referenced_by_annotation: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_annotations
+                 WHERE created_rev_id = ?1 OR anchored_rev_id = ?1
+                 LIMIT 1",
+                params![rev_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if referenced_by_annotation.is_some() {
+            return Ok(DeleteRevisionOutcome::ReferencedByAnnotations);
+        }
+
+        let fallback_rev: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT rev_id, created_at_ms
+                 FROM xcad_revisions
+                 WHERE doc_id = ?1 AND rev_id != ?2
+                 ORDER BY rev_no DESC
+                 LIMIT 1",
+                params![doc_id, rev_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((fallback_rev_id, fallback_created_at_ms)) = fallback_rev else {
+            return Ok(DeleteRevisionOutcome::LastRevision);
+        };
+
+        let current_latest: Option<String> = tx
+            .query_row(
+                "SELECT latest_rev_id FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        if current_latest.as_deref() == Some(rev_id) {
+            tx.execute(
+                "UPDATE xcad_documents
+                 SET latest_rev_id = ?1, updated_at_ms = MAX(created_at_ms, ?2)
+                 WHERE doc_id = ?3",
+                params![fallback_rev_id, fallback_created_at_ms, doc_id],
+            )?;
+        }
+
+        tx.execute(
+            "DELETE FROM xcad_layout_tiles
+             WHERE rev_id = ?1
+                OR layout_id IN (SELECT layout_id FROM xcad_layouts WHERE rev_id = ?1)",
+            params![rev_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_rev_raster_refs WHERE rev_id = ?1",
+            params![rev_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_rev_expected_rasters WHERE rev_id = ?1",
+            params![rev_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_rev_raster_access WHERE rev_id = ?1",
+            params![rev_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_layouts WHERE rev_id = ?1",
+            params![rev_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_revisions WHERE doc_id = ?1 AND rev_id = ?2",
+            params![doc_id, rev_id],
+        )?;
+
+        tx.commit()?;
+        self.telemetry.record_tx_commit();
+        Ok(DeleteRevisionOutcome::Deleted)
     }
 
     /// Returns a stable cursor-paginated page of documents ordered by `created_at_ms DESC, doc_id ASC`.
@@ -2992,11 +3186,13 @@ impl StorageRepo {
         match (doc_scope, parsed_cursor) {
             (Some(scope), Some((ts, id))) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                     FROM xcad_documents
-                     WHERE doc_id = ?1
-                       AND (created_at_ms < ?2 OR (created_at_ms = ?2 AND doc_id > ?3))
-                     ORDER BY created_at_ms DESC, doc_id ASC
+                    "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                            d.thumbnail_hash64, r.source_raw_len
+                     FROM xcad_documents d
+                     LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                     WHERE d.doc_id = ?1
+                       AND (d.created_at_ms < ?2 OR (d.created_at_ms = ?2 AND d.doc_id > ?3))
+                     ORDER BY d.created_at_ms DESC, d.doc_id ASC
                      LIMIT ?4",
                 )?;
                 let rows = stmt.query_map(params![scope, ts, id, fetch_limit], map_document_row)?;
@@ -3006,10 +3202,12 @@ impl StorageRepo {
             }
             (Some(scope), None) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                     FROM xcad_documents
-                     WHERE doc_id = ?1
-                     ORDER BY created_at_ms DESC, doc_id ASC
+                    "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                            d.thumbnail_hash64, r.source_raw_len
+                     FROM xcad_documents d
+                     LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                     WHERE d.doc_id = ?1
+                     ORDER BY d.created_at_ms DESC, d.doc_id ASC
                      LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![scope, fetch_limit], map_document_row)?;
@@ -3019,10 +3217,12 @@ impl StorageRepo {
             }
             (None, Some((ts, id))) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                     FROM xcad_documents
-                     WHERE created_at_ms < ?1 OR (created_at_ms = ?1 AND doc_id > ?2)
-                     ORDER BY created_at_ms DESC, doc_id ASC
+                    "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                            d.thumbnail_hash64, r.source_raw_len
+                     FROM xcad_documents d
+                     LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                     WHERE d.created_at_ms < ?1 OR (d.created_at_ms = ?1 AND d.doc_id > ?2)
+                     ORDER BY d.created_at_ms DESC, d.doc_id ASC
                      LIMIT ?3",
                 )?;
                 let rows = stmt.query_map(params![ts, id, fetch_limit], map_document_row)?;
@@ -3032,9 +3232,11 @@ impl StorageRepo {
             }
             (None, None) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
-                     FROM xcad_documents
-                     ORDER BY created_at_ms DESC, doc_id ASC
+                    "SELECT d.doc_id, d.title, d.latest_rev_id, d.created_at_ms, d.updated_at_ms,
+                            d.thumbnail_hash64, r.source_raw_len
+                     FROM xcad_documents d
+                     LEFT JOIN xcad_revisions r ON r.rev_id = d.latest_rev_id
+                     ORDER BY d.created_at_ms DESC, d.doc_id ASC
                      LIMIT ?1",
                 )?;
                 let rows = stmt.query_map(params![fetch_limit], map_document_row)?;
@@ -4397,6 +4599,120 @@ fn parse_doc_cursor(cursor: &str) -> Option<(i64, String)> {
     Some((ts, doc_id))
 }
 
+fn query_revisions_missing_raw_len(conn: &Connection) -> rusqlite::Result<Vec<(String, u32, u64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT rev_id, source_vol_seq, source_offset
+         FROM xcad_revisions
+         WHERE source_raw_len IS NULL",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let rev_id: String = row.get(0)?;
+        let vol_seq = u32::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+        let offset = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+        Ok((rev_id, vol_seq, offset))
+    })?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn apply_source_raw_len_backfill(
+    conn: &mut Connection,
+    updates: &[(String, i64)],
+) -> rusqlite::Result<usize> {
+    if updates.is_empty() {
+        return Ok(0);
+    }
+    const MAX_ATTEMPTS: usize = 25;
+    for attempt in 0..MAX_ATTEMPTS {
+        let res = (|| -> rusqlite::Result<usize> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut updated = 0usize;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE xcad_revisions
+                     SET source_raw_len = ?1
+                     WHERE rev_id = ?2 AND source_raw_len IS NULL",
+                )?;
+                for (rev_id, raw_len) in updates {
+                    updated += stmt.execute(params![raw_len, rev_id])?;
+                }
+            }
+            tx.commit()?;
+            Ok(updated)
+        })();
+        match res {
+            Ok(count) => return Ok(count),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                let backoff_ms = ((attempt as u64 + 1) * 8).min(50);
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(0)
+}
+
+fn auto_backfill_source_raw_len_from_dir(
+    conn: &mut Connection,
+    db_parent_dir: &Path,
+) -> Result<usize, StorageError> {
+    let pending = query_revisions_missing_raw_len(conn)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let packs_subdir = db_parent_dir.join("packs");
+    let packs_store = if packs_subdir.is_dir() {
+        PackStore::open(&packs_subdir).ok()
+    } else {
+        None
+    };
+
+    let mut flat_store: Option<PackStore> = None;
+    let mut resolved: Vec<(String, i64)> = Vec::new();
+    for (rev_id, vol_seq, offset) in pending {
+        if vol_seq == 0 {
+            continue;
+        }
+        if let Some(ref store) = packs_store {
+            if let Ok(header) = store.read_slice_header_at(VolumeKind::Source, vol_seq, offset) {
+                resolved.push((rev_id, i64::try_from(header.raw_len).unwrap_or(i64::MAX)));
+                continue;
+            }
+        }
+        let flat_vol_path = db_parent_dir.join(format!(
+            "vol_{}_{:06}.xcpk",
+            VolumeKind::Source.volume_id(),
+            vol_seq
+        ));
+        if flat_vol_path.is_file() {
+            if flat_store.is_none() {
+                flat_store = PackStore::open(db_parent_dir).ok();
+            }
+            if let Some(ref store) = flat_store {
+                if let Ok(header) = store.read_slice_header_at(VolumeKind::Source, vol_seq, offset)
+                {
+                    resolved.push((rev_id, i64::try_from(header.raw_len).unwrap_or(i64::MAX)));
+                }
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return Ok(0);
+    }
+    let updated = apply_source_raw_len_backfill(conn, &resolved)?;
+    Ok(updated)
+}
+
 fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSummary> {
     Ok(DocumentSummary {
         doc_id: row.get(0)?,
@@ -4405,6 +4721,9 @@ fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSummary
         created_at_ms: row.get(3)?,
         updated_at_ms: row.get(4)?,
         thumbnail_hash64: row.get::<_, Option<i64>>(5)?.map(sql_i64_to_u64),
+        file_size_bytes: row
+            .get::<_, Option<i64>>(6)?
+            .and_then(|v| u64::try_from(v).ok()),
     })
 }
 
@@ -4418,8 +4737,11 @@ fn map_revision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionRecord>
         source_vol_seq: row.get::<_, i64>(5)? as u32,
         source_offset: row.get::<_, i64>(6)? as u64,
         source_stored_len: row.get::<_, i64>(7)? as u64,
-        status: row.get(8)?,
-        created_at_ms: row.get(9)?,
+        file_size_bytes: row
+            .get::<_, Option<i64>>(8)?
+            .and_then(|v| u64::try_from(v).ok()),
+        status: row.get(9)?,
+        created_at_ms: row.get(10)?,
     })
 }
 
@@ -4982,6 +5304,7 @@ mod tests {
             source_vol_seq: 1,
             source_offset: 0,
             source_stored_len: 512,
+            source_raw_len: Some(512),
             status: "ready".to_string(),
             created_at_ms: 1_700_000_000_000,
         };
@@ -5239,6 +5562,7 @@ mod tests {
                 source_vol_seq: 1,
                 source_offset: 0,
                 source_stored_len: 64,
+                source_raw_len: Some(64),
                 status: "ready".to_string(),
                 created_at_ms: 1_000,
             },
@@ -5297,6 +5621,7 @@ mod tests {
                 source_vol_seq: 1,
                 source_offset: 300,
                 source_stored_len: 64,
+                source_raw_len: Some(64),
                 status: "ready".to_string(),
                 created_at_ms: 2_000,
             },
@@ -5346,6 +5671,7 @@ mod tests {
                 source_vol_seq: 1,
                 source_offset: 600,
                 source_stored_len: 64,
+                source_raw_len: Some(64),
                 status: "ready".to_string(),
                 created_at_ms: 1_500,
             },
@@ -5473,5 +5799,439 @@ mod tests {
             .get_raster_asset_for_document("doc-keep", shared_raster.asset_hash64)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn legacy_db_migrates_source_raw_len_and_auto_backfills_from_pack_store() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("xcad_meta.sqlite3");
+        let pack_dir = dir.path().join("packs");
+        let pack = crate::PackStore::open(&pack_dir).unwrap();
+
+        let real_cad_bytes = vec![0x41u8; 4_321];
+        let src_slice = pack
+            .append_raw(VolumeKind::Source, &real_cad_bytes)
+            .unwrap();
+
+        // Seed a legacy SQLite DB whose xcad_revisions table has NO `source_raw_len` column.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE xcad_schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     applied_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE xcad_documents (
+                     doc_id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     latest_rev_id TEXT,
+                     created_at_ms INTEGER NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE xcad_revisions (
+                     rev_id TEXT PRIMARY KEY,
+                     doc_id TEXT NOT NULL REFERENCES xcad_documents(doc_id),
+                     rev_no INTEGER NOT NULL,
+                     source_sha256 TEXT NOT NULL,
+                     source_format TEXT NOT NULL,
+                     source_vol_seq INTEGER NOT NULL,
+                     source_offset INTEGER NOT NULL,
+                     source_stored_len INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     created_at_ms INTEGER NOT NULL,
+                     UNIQUE(doc_id, rev_no)
+                 );
+                 CREATE TABLE xcad_layouts (
+                     layout_id TEXT PRIMARY KEY,
+                     rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+                     layout_index INTEGER NOT NULL,
+                     name TEXT NOT NULL,
+                     is_paper INTEGER NOT NULL,
+                     xcf_vol_seq INTEGER NOT NULL,
+                     xcf_offset INTEGER NOT NULL,
+                     xcf_stored_len INTEGER NOT NULL,
+                     xcf_raw_len INTEGER NOT NULL,
+                     etag TEXT NOT NULL,
+                     prim_count INTEGER NOT NULL,
+                     UNIQUE(rev_id, layout_index)
+                 );
+                 INSERT INTO xcad_schema_migrations (version, applied_at_ms) VALUES (1, 1000);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO xcad_documents (doc_id, title, latest_rev_id, created_at_ms, updated_at_ms)
+                 VALUES ('doc-legacy', 'legacy.dwg', 'rev-legacy-1', 1000, 1000),
+                        ('doc-missing-slice', 'ghost.dwg', 'rev-ghost-1', 2000, 2000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO xcad_revisions (
+                    rev_id, doc_id, rev_no, source_sha256, source_format,
+                    source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+                 ) VALUES (?1, 'doc-legacy', 1, 'sha1', 'dwg', ?2, ?3, ?4, 'ready', 1000),
+                          ('rev-ghost-1', 'doc-missing-slice', 1, 'sha2', 'dwg', 99, 0, 500, 'ready', 2000)",
+                params![
+                    "rev-legacy-1",
+                    i64::from(src_slice.vol_seq),
+                    i64::try_from(src_slice.offset).unwrap(),
+                    i64::try_from(src_slice.stored_len).unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening StorageRepo must idempotently add `source_raw_len` AND backfill from `packs/`
+        // without failing on the missing-slice synthetic row.
+        let repo = StorageRepo::open(&db_path).unwrap();
+        assert_eq!(repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+
+        let docs = repo.list_documents().unwrap();
+        assert_eq!(docs.len(), 2);
+        let legacy_doc = docs.iter().find(|d| d.doc_id == "doc-legacy").unwrap();
+        assert_eq!(legacy_doc.file_size_bytes, Some(4_321));
+        let ghost_doc = docs
+            .iter()
+            .find(|d| d.doc_id == "doc-missing-slice")
+            .unwrap();
+        assert_eq!(ghost_doc.file_size_bytes, None);
+
+        let page = repo.list_documents_page(10, None, None).unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .find(|d| d.doc_id == "doc-legacy")
+                .unwrap()
+                .file_size_bytes,
+            Some(4_321)
+        );
+
+        let detail = repo.get_document_detail("doc-legacy").unwrap().unwrap();
+        assert_eq!(detail.document.file_size_bytes, Some(4_321));
+        assert_eq!(detail.revision.unwrap().file_size_bytes, Some(4_321));
+
+        // Pure SQLite dir without `packs/` must safely skip and never create a `packs/` folder.
+        let sqlite_only = TempDir::new().unwrap();
+        let solo_db = sqlite_only.path().join("solo.sqlite3");
+        let solo_repo = StorageRepo::open(&solo_db).unwrap();
+        solo_repo
+            .insert_document_bundle_v3(
+                &NewDocumentInput {
+                    doc_id: "doc-solo".to_string(),
+                    title: "solo.dxf".to_string(),
+                    created_at_ms: 1000,
+                },
+                &NewRevisionInput {
+                    rev_id: "rev-solo".to_string(),
+                    doc_id: "doc-solo".to_string(),
+                    rev_no: 1,
+                    source_sha256: "sha".to_string(),
+                    source_format: "dxf".to_string(),
+                    source_vol_seq: 1,
+                    source_offset: 0,
+                    source_stored_len: 100,
+                    source_raw_len: None,
+                    status: "ready".to_string(),
+                    created_at_ms: 1000,
+                },
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        drop(solo_repo);
+        let reopened_solo = StorageRepo::open(&solo_db).unwrap();
+        assert!(!sqlite_only.path().join("packs").exists());
+        assert_eq!(
+            reopened_solo
+                .get_document_detail("doc-solo")
+                .unwrap()
+                .unwrap()
+                .document
+                .file_size_bytes,
+            None
+        );
+    }
+
+    #[test]
+    fn delete_revision_enforces_guards_cleans_children_and_rolls_back_latest_rev() {
+        let dir = TempDir::new().unwrap();
+        let repo = StorageRepo::open(dir.path().join("rev_rollback.sqlite3")).unwrap();
+
+        let shared_raster = RasterAssetRecord {
+            asset_hash64: 0x1122_3344_5566_7788,
+            mime_type: "image/png".to_string(),
+            width: 32,
+            height: 32,
+            vol_seq: 1,
+            offset: 0,
+            stored_len: 64,
+        };
+
+        // Insert doc with V1 (file_size = 1000).
+        repo.insert_document_bundle_v3(
+            &NewDocumentInput {
+                doc_id: "doc-rb".to_string(),
+                title: "plan.dwg".to_string(),
+                created_at_ms: 1_000,
+            },
+            &NewRevisionInput {
+                rev_id: "rev-1".to_string(),
+                doc_id: "doc-rb".to_string(),
+                rev_no: 1,
+                source_sha256: "sha1".to_string(),
+                source_format: "dwg".to_string(),
+                source_vol_seq: 1,
+                source_offset: 0,
+                source_stored_len: 1000,
+                source_raw_len: Some(1_000),
+                status: "ready".to_string(),
+                created_at_ms: 1_000,
+            },
+            &[NewLayoutV3Input {
+                layout_id: "lay-1".to_string(),
+                rev_id: "rev-1".to_string(),
+                layout_index: 0,
+                name: "Model".to_string(),
+                is_paper: false,
+                xcf_vol_seq: 1,
+                xcf_offset: 0,
+                xcf_stored_len: 100,
+                xcf_raw_len: 200,
+                etag: "e1".to_string(),
+                prim_count: 5,
+                xcf_mode: 0,
+                tile_count: 0,
+                conversion_state: "ready".to_string(),
+                layout_generation: 1,
+                search_vol_seq: 0,
+                search_offset: 0,
+                search_stored_len: 0,
+                search_raw_len: 0,
+                search_etag: String::new(),
+                encoder_version: CURRENT_XCF_ENCODER_VERSION,
+            }],
+            &[],
+            &["bg.png".to_string()],
+            std::slice::from_ref(&shared_raster),
+            &[("bg.png".to_string(), shared_raster.asset_hash64)],
+        )
+        .unwrap();
+
+        // Deleting missing rev or wrong doc -> NotFound.
+        assert_eq!(
+            repo.delete_revision("doc-rb", "rev-missing").unwrap(),
+            DeleteRevisionOutcome::NotFound
+        );
+        assert_eq!(
+            repo.delete_revision("doc-other", "rev-1").unwrap(),
+            DeleteRevisionOutcome::NotFound
+        );
+
+        // Deleting the only revision -> LastRevision.
+        assert_eq!(
+            repo.delete_revision("doc-rb", "rev-1").unwrap(),
+            DeleteRevisionOutcome::LastRevision
+        );
+
+        // Append V2 (file_size = 2500, with layout, tile, raster refs) -> latest_rev_id = rev-2, updated_at_ms = 2000.
+        let v2_no = repo
+            .insert_revision_bundle_v3(
+                "doc-rb",
+                &NewRevisionInput {
+                    rev_id: "rev-2".to_string(),
+                    doc_id: "doc-rb".to_string(),
+                    rev_no: 2,
+                    source_sha256: "sha2".to_string(),
+                    source_format: "dwg".to_string(),
+                    source_vol_seq: 1,
+                    source_offset: 1024,
+                    source_stored_len: 2500,
+                    source_raw_len: Some(2_500),
+                    status: "ready".to_string(),
+                    created_at_ms: 2_000,
+                },
+                &[NewLayoutV3Input {
+                    layout_id: "lay-2".to_string(),
+                    rev_id: "rev-2".to_string(),
+                    layout_index: 0,
+                    name: "Model".to_string(),
+                    is_paper: false,
+                    xcf_vol_seq: 1,
+                    xcf_offset: 200,
+                    xcf_stored_len: 120,
+                    xcf_raw_len: 240,
+                    etag: "e2".to_string(),
+                    prim_count: 8,
+                    xcf_mode: 1,
+                    tile_count: 1,
+                    conversion_state: "ready".to_string(),
+                    layout_generation: 1,
+                    search_vol_seq: 0,
+                    search_offset: 0,
+                    search_stored_len: 0,
+                    search_raw_len: 0,
+                    search_etag: String::new(),
+                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
+                }],
+                &[NewLayoutTileInput {
+                    layout_id: "lay-2".to_string(),
+                    tile_id: 0,
+                    rev_id: "rev-2".to_string(),
+                    hilbert_code: 0,
+                    bbox_rte: [0.0, 0.0, 10.0, 10.0],
+                    xcf_vol_seq: 1,
+                    xcf_offset: 400,
+                    xcf_stored_len: 50,
+                    xcf_raw_len: 100,
+                    etag_xxh3: 0x9999,
+                    prim_count: 4,
+                    state: "ready".to_string(),
+                }],
+                &["bg.png".to_string()],
+                std::slice::from_ref(&shared_raster),
+                &[("bg.png".to_string(), shared_raster.asset_hash64)],
+            )
+            .unwrap();
+        assert_eq!(v2_no, Some(2));
+        let before_rb = repo.get_document_detail("doc-rb").unwrap().unwrap();
+        assert_eq!(before_rb.document.latest_rev_id.as_deref(), Some("rev-2"));
+        assert_eq!(before_rb.document.updated_at_ms, 2_000);
+        assert_eq!(before_rb.document.file_size_bytes, Some(2_500));
+
+        // Roll back V2 -> Deleted; latest_rev_id, updated_at_ms, and file_size_bytes revert to V1!
+        assert_eq!(
+            repo.delete_revision("doc-rb", "rev-2").unwrap(),
+            DeleteRevisionOutcome::Deleted
+        );
+        assert_eq!(
+            repo.delete_revision("doc-rb", "rev-2").unwrap(),
+            DeleteRevisionOutcome::NotFound
+        );
+        let after_rb = repo.get_document_detail("doc-rb").unwrap().unwrap();
+        assert_eq!(after_rb.document.latest_rev_id.as_deref(), Some("rev-1"));
+        assert_eq!(after_rb.document.updated_at_ms, 1_000);
+        assert_eq!(after_rb.document.file_size_bytes, Some(1_000));
+        assert_eq!(after_rb.layouts.len(), 1);
+        assert_eq!(after_rb.layouts[0].layout_id, "lay-1");
+        assert!(repo
+            .get_layout_for_document("doc-rb", "lay-2")
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .list_tiles_for_layout("doc-rb", "lay-2")
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .get_expected_rasters_for_revision("rev-2")
+            .unwrap()
+            .is_empty());
+        assert!(repo
+            .get_raster_bindings_for_revision("rev-2")
+            .unwrap()
+            .is_empty());
+        // V1 raster binding & doc raster access remain intact.
+        assert_eq!(
+            repo.get_raster_bindings_for_revision("rev-1")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(repo
+            .get_raster_asset_for_document("doc-rb", shared_raster.asset_hash64)
+            .unwrap()
+            .is_some());
+
+        // Append V2' and attach an annotation referencing it -> ReferencedByAnnotations.
+        repo.insert_revision_bundle_v3(
+            "doc-rb",
+            &NewRevisionInput {
+                rev_id: "rev-2-ann".to_string(),
+                doc_id: "doc-rb".to_string(),
+                rev_no: 2,
+                source_sha256: "sha2b".to_string(),
+                source_format: "dwg".to_string(),
+                source_vol_seq: 1,
+                source_offset: 2048,
+                source_stored_len: 3000,
+                source_raw_len: Some(3_000),
+                status: "ready".to_string(),
+                created_at_ms: 3_000,
+            },
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        repo.create_annotation(&NewAnnotationInput {
+            annotation_id: "ann-on-v2".to_string(),
+            doc_id: "doc-rb".to_string(),
+            created_rev_id: "rev-2-ann".to_string(),
+            layout_name: "Model".to_string(),
+            kind: "text".to_string(),
+            anchor_mode: "manual_wcs".to_string(),
+            entity_handle: 0,
+            viewport_id: 0,
+            entity_geom_hash32: 0,
+            entity_bbox_wcs_json: None,
+            anchor_wcs_json: "[0,0]".to_string(),
+            geometry_json: "{}".to_string(),
+            style_json: "{}".to_string(),
+            content_text: "note".to_string(),
+            status: "open".to_string(),
+            severity: "minor".to_string(),
+            assignee: String::new(),
+            author_sub: "u1".to_string(),
+            author_name: "Alice".to_string(),
+            author_role: "reviewer".to_string(),
+            snapshot_hash64: None,
+            attachments_json: "[]".to_string(),
+            created_at_ms: 3_100,
+        })
+        .unwrap();
+        assert_eq!(
+            repo.delete_revision("doc-rb", "rev-2-ann").unwrap(),
+            DeleteRevisionOutcome::ReferencedByAnnotations
+        );
+
+        // Append V3 (latest); deleting unreferenced V1 leaves V3 as latest_rev_id!
+        repo.insert_revision_bundle_v3(
+            "doc-rb",
+            &NewRevisionInput {
+                rev_id: "rev-3".to_string(),
+                doc_id: "doc-rb".to_string(),
+                rev_no: 3,
+                source_sha256: "sha3".to_string(),
+                source_format: "dwg".to_string(),
+                source_vol_seq: 1,
+                source_offset: 5000,
+                source_stored_len: 4000,
+                source_raw_len: Some(4_000),
+                status: "ready".to_string(),
+                created_at_ms: 4_000,
+            },
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            repo.delete_revision("doc-rb", "rev-1").unwrap(),
+            DeleteRevisionOutcome::Deleted
+        );
+        let after_del_v1 = repo.get_document_detail("doc-rb").unwrap().unwrap();
+        assert_eq!(
+            after_del_v1.document.latest_rev_id.as_deref(),
+            Some("rev-3")
+        );
+        assert_eq!(after_del_v1.document.updated_at_ms, 4_000);
+        assert_eq!(after_del_v1.document.file_size_bytes, Some(4_000));
     }
 }

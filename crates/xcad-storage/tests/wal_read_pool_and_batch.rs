@@ -34,6 +34,7 @@ fn seed_progressive_doc(
         source_vol_seq: 1,
         source_offset: 32,
         source_stored_len: 8192,
+        source_raw_len: Some(8192),
         status: "ready".to_string(),
         created_at_ms: 1_765_100_000_000,
     };

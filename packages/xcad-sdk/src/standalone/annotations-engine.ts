@@ -708,11 +708,11 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private _textBoxWcsAround(
     anchorWorld: [number, number],
-    boxPx: { widthPx: number; heightPx: number },
+    boxPx: { _w: number; _h: number },
   ): [number, number, number, number] {
     const scale = Math.max(1e-6, this._deps._viewer.getCamera().scale);
-    const halfW = (boxPx.widthPx * 0.5) / scale;
-    const halfH = (boxPx.heightPx * 0.5) / scale;
+    const halfW = (boxPx._w * 0.5) / scale;
+    const halfH = (boxPx._h * 0.5) / scale;
     return [
       anchorWorld[0] - halfW,
       anchorWorld[1] - halfH,
@@ -723,11 +723,11 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private _textBoxWcsTopLeft(
     anchorWorld: [number, number],
-    boxPx: { widthPx: number; heightPx: number },
+    boxPx: { _w: number; _h: number },
   ): number[] {
     const scale = Math.max(1e-6, this._deps._viewer.getCamera().scale);
-    const widthWcs = boxPx.widthPx / scale;
-    const heightWcs = boxPx.heightPx / scale;
+    const widthWcs = boxPx._w / scale;
+    const heightWcs = boxPx._h / scale;
     // MarkupKind::Text requires >= 5 params ([x0, y0, x1, y1, borderFlag]; 0 = borderless).
     return [anchorWorld[0], anchorWorld[1] - heightWcs, anchorWorld[0] + widthWcs, anchorWorld[1], 0];
   }
@@ -845,7 +845,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._activeColor = color.trim();
       if (this._inlineDraft) {
         this._popovers._updateInlineEditorStyle({
-          colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+          _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
         });
       }
       this._redraw();
@@ -882,7 +882,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._reviewOptionsExplicit = true;
     if (this._inlineDraft?._kind === 'rev-cloud-leader') {
       this._inlineDraft._border = style;
-      const box = this._popovers._updateInlineEditorStyle({ borderStyle: style });
+      const box = this._popovers._updateInlineEditorStyle({ _border: style });
       if (box && this._inlineDraft._pts) {
         this._inlineDraft._params = this._buildParams('rev-cloud-leader', this._inlineDraft._pts, {
           regionShape: this._inlineDraft._shape ?? this._reviewShape,
@@ -954,7 +954,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   onThemeChanged(): void {
     if (this._inlineDraft) {
       this._popovers._updateInlineEditorStyle({
-        colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+        _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
       });
     }
   }
@@ -965,7 +965,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._inlineDraft._anchor[0],
         this._inlineDraft._anchor[1],
       );
-      this._popovers._updateInlineEditorStyle({ anchorPx: [screen.x, screen.y] });
+      this._popovers._updateInlineEditorStyle({ _anchor: [screen.x, screen.y] });
     }
     if (!this._selectedId) return;
     const env = this._byId.get(this._selectedId);
@@ -1412,13 +1412,13 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         ? this._buildParams(kind, loop, {
             regionShape: 'freehand-cloud',
             borderStyle: this._reviewBorder,
-            textBoxWcs: this._textBoxWcsAround(world, { widthPx: 148, heightPx: 32 }),
+            textBoxWcs: this._textBoxWcsAround(world, { _w: 148, _h: 32 }),
           })
         : this._buildParams(kind, [...loop, world]);
       this._runReviewFlow(params, world, screen, {
-        regionPts: loop,
-        regionShape: 'freehand-cloud',
-        isFreehand: true,
+        _regionPts: loop,
+        _regionShape: 'freehand-cloud',
+        _isFreehand: true,
       });
       return;
     }
@@ -1460,13 +1460,13 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         ? this._buildParams(kind, regionPts, {
             regionShape: this._reviewShape,
             borderStyle: this._reviewBorder,
-            textBoxWcs: this._textBoxWcsAround(world, { widthPx: 148, heightPx: 32 }),
+            textBoxWcs: this._textBoxWcsAround(world, { _w: 148, _h: 32 }),
           })
         : this._buildParams(kind, pts);
       this._runReviewFlow(params, world, screen, {
-        regionPts,
-        regionShape: this._reviewShape,
-        isFreehand: false,
+        _regionPts: regionPts,
+        _regionShape: this._reviewShape,
+        _isFreehand: false,
       });
       return;
     }
@@ -1608,27 +1608,27 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._inlineDraft = { _kind: kind, _params: [...curParams], _anchor: worldPos };
     this._emitHint(isLeader ? 'leader-arrow:stage3' : 'text:editing');
     this._popovers._openInlineTextEditor({
-      kind: isLeader ? 'leader' : 'text',
-      anchorPx: screenPos,
-      align: isLeader
+      _kind: isLeader ? 'leader' : 'text',
+      _anchor: screenPos,
+      _align: isLeader
         ? leaderStartWorld && worldPos[0] < leaderStartWorld[0]
           ? 'right'
           : 'left'
         : 'top-left',
-      placeholder: isLeader
+      _placeholder: isLeader
         ? this._deps._strings.annLeaderPlaceholder
         : this._deps._strings.annTextPlaceholder,
-      colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
-      borderStyle: isLeader ? 'all-border' : 'no-border',
-      onChange: () => this._redraw(),
-      onConfirm: (value, box) => {
+      _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+      _border: isLeader ? 'all-border' : 'no-border',
+      _onChange: () => this._redraw(),
+      _onConfirm: (value, box) => {
         if (kind === 'text') {
-          const eff = this._deps._viewer.screenToWcs(box.leftPx, box.topPx);
+          const eff = this._deps._viewer.screenToWcs(box._l, box._t);
           curParams = this._textBoxWcsTopLeft([eff.x, eff.y], box);
         }
         confirm(value);
       },
-      onCancel: cancel,
+      _onCancel: cancel,
     });
     this._redraw();
   }
@@ -1638,9 +1638,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     worldPos: [number, number],
     screenPos: [number, number],
     meta?: {
-      regionPts: Array<[number, number]>;
-      regionShape: MarkupReviewRegionShape;
-      isFreehand: boolean;
+      _regionPts: Array<[number, number]>;
+      _regionShape: MarkupReviewRegionShape;
+      _isFreehand: boolean;
     },
   ): void {
     const localId = this._mintLocalId();
@@ -1682,8 +1682,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       settled = true;
       cleanup();
       if (meta) {
-        if (meta.isFreehand) this._pendingCloudLoop = meta.regionPts;
-        else this._draftPoints = [...meta.regionPts];
+        if (meta._isFreehand) this._pendingCloudLoop = meta._regionPts;
+        else this._draftPoints = [...meta._regionPts];
         this._draftCursor = worldPos;
         this._emitHint('rev-cloud-leader:stage2');
       } else {
@@ -1713,9 +1713,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
     const rebuildReviewParams = (box: InlineEditorLayout) => {
       if (!meta) return;
-      const effCenter = this._deps._viewer.screenToWcs(box.leftPx, box.topPx);
-      curParams = this._buildParams('rev-cloud-leader', meta.regionPts, {
-        regionShape: meta.regionShape,
+      const effCenter = this._deps._viewer.screenToWcs(box._l, box._t);
+      curParams = this._buildParams('rev-cloud-leader', meta._regionPts, {
+        regionShape: meta._regionShape,
         borderStyle: this._reviewBorder,
         textBoxWcs: this._textBoxWcsAround([effCenter.x, effCenter.y], box),
       });
@@ -1725,27 +1725,27 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._inlineDraft = {
       _kind: 'rev-cloud-leader',
       _params: curParams,
-      ...(meta ? { _pts: meta.regionPts, _shape: meta.regionShape } : {}),
+      ...(meta ? { _pts: meta._regionPts, _shape: meta._regionShape } : {}),
       _border: this._reviewBorder,
       _anchor: worldPos,
     };
     this._emitHint('rev-cloud-leader:stage3');
     const initialBox = this._popovers._openInlineTextEditor({
-      kind: 'review',
-      anchorPx: screenPos,
-      align: 'center',
-      placeholder: this._deps._strings.annReviewPlaceholder,
-      colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
-      borderStyle: this._reviewBorder,
-      onChange: (_val, box) => {
+      _kind: 'review',
+      _anchor: screenPos,
+      _align: 'center',
+      _placeholder: this._deps._strings.annReviewPlaceholder,
+      _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+      _border: this._reviewBorder,
+      _onChange: (_val, box) => {
         rebuildReviewParams(box);
         this._redraw();
       },
-      onConfirm: (val, box) => {
+      _onConfirm: (val, box) => {
         rebuildReviewParams(box);
         confirm(val);
       },
-      onCancel: cancel,
+      _onCancel: cancel,
     });
     rebuildReviewParams(initialBox);
     this._redraw();
@@ -1810,10 +1810,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
     this._popovers._openStampPicker({
-      anchorPx: screenPos,
-      catalog: this.stampHooks.catalog ?? DEFAULT_SDK_STAMP_CATALOG,
-      onPick: confirm,
-      onCancel: cancel,
+      _anchor: screenPos,
+      _catalog: this.stampHooks.catalog ?? DEFAULT_SDK_STAMP_CATALOG,
+      _onPick: confirm,
+      _onCancel: cancel,
     });
   }
 
@@ -1850,9 +1850,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
     this._popovers._openPhotoPinPicker({
-      anchorPx: screenPos,
-      onConfirm: confirm,
-      onCancel: cancel,
+      _anchor: screenPos,
+      _onConfirm: confirm,
+      _onCancel: cancel,
     });
   }
 
@@ -1879,11 +1879,11 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const [x0, , x1, y1] = computeParamsBbox(env.content.params, kind);
     const topCenter = this._deps._viewer.wcsToScreen((x0 + x1) * 0.5, y1);
     this._popovers._showSelectionCapsule({
-      anchorPx: [topCenter.x, topCenter.y],
-      showInspect:
+      _anchor: [topCenter.x, topCenter.y],
+      _showInspect:
         kind === 'photo-pin' || Boolean(env.content.text) || Boolean(env.content.stampTitle),
-      onInspect: () => this._inspectEnvelope(env),
-      onDelete: () => this._deleteInteractive(env.localId),
+      _onInspect: () => this._inspectEnvelope(env),
+      _onDelete: () => this._deleteInteractive(env.localId),
     });
   }
 
@@ -1987,7 +1987,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
                 regionShape: this._reviewShape,
                 borderStyle: this._reviewBorder,
                 ...(pts[2]
-                  ? { textBoxWcs: this._textBoxWcsAround(pts[2], { widthPx: 120, heightPx: 28 }) }
+                  ? { textBoxWcs: this._textBoxWcsAround(pts[2], { _w: 120, _h: 28 }) }
                   : {}),
               })
             : this._buildParams(this._activeTool, pts, { stampPreset: 'approved' });

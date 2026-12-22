@@ -45,6 +45,10 @@
       border-color: #3b82f6;
       background: #1d4ed8;
     }
+    #btn-upload-cad:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
     #sel-drawing {
       max-width: 260px;
       padding: 4px 8px;
@@ -98,6 +102,7 @@
       var activeLayoutUrl = '';
       var drawingsList = [];
       var eventLog = [];
+      var uploadInProgress = false;
       var stageEl = document.getElementById('cad-stage');
       var statusEl = document.getElementById('host-status');
       var chkStitchRail = document.getElementById('chk-stitch-rail');
@@ -252,7 +257,14 @@
             }
           }
           if (cand && cand.fileUrl && cand.fileUrl !== activeLayoutUrl) {
-            await renderFileUrl(cand.fileUrl, { fileId: drawing.fileId });
+            try {
+              await renderFileUrl(cand.fileUrl, {
+                fileId: drawing.fileId,
+                _progressLabel: '正在切换布局 ' + (cand.nickName || ''),
+              });
+            } catch (_err) {
+              setStatus('render-failed');
+            }
           }
         });
         sdk.on('switchLayer', function (ev) {
@@ -265,64 +277,212 @@
         return sdk;
       }
 
+      function postConversionWithProgress(form, onProgress) {
+        return new Promise(function (resolve, reject) {
+          var xhr = new XMLHttpRequest();
+          xhr.open('POST', XCAD_ORIGIN + '/openapi/v1/conversions', true);
+          if (xhr.upload && typeof onProgress === 'function') {
+            xhr.upload.onprogress = function (ev) {
+              if (ev.lengthComputable && ev.total > 0) {
+                var ratio = Math.max(0, Math.min(1, ev.loaded / ev.total));
+                onProgress(ratio);
+              }
+            };
+          }
+          xhr.onload = function () {
+            if (xhr.status < 200 || xhr.status >= 300) {
+              var httpErr = new Error('HTTP ' + xhr.status);
+              httpErr.httpStatus = xhr.status;
+              reject(httpErr);
+              return;
+            }
+            try {
+              resolve(JSON.parse(xhr.responseText || '{}'));
+            } catch (_parseErr) {
+              reject(new Error('Invalid JSON response'));
+            }
+          };
+          xhr.onerror = function () {
+            reject(new Error('Network error during upload'));
+          };
+          xhr.onabort = function () {
+            reject(new Error('Upload aborted'));
+          };
+          xhr.ontimeout = function () {
+            reject(new Error('Upload timed out'));
+          };
+          xhr.send(form);
+        });
+      }
+
       async function renderFileUrl(url, options) {
         if (!sdk || sdk.isDisposed()) initSdk();
-        activeFileId = (options && options.fileId) || activeFileId || 'default-file';
+        var opts = options ? Object.assign({}, options) : {};
+        var progressLabel =
+          typeof opts._progressLabel === 'string' && opts._progressLabel
+            ? opts._progressLabel
+            : '正在加载图纸视图';
+        var managedByUpload = Boolean(opts._managedByUpload);
+        delete opts._progressLabel;
+        delete opts._managedByUpload;
+        if (!opts.fileId) {
+          opts.fileId = activeFileId || 'default-file';
+        }
+        activeFileId = opts.fileId;
         activeLayoutUrl = url;
         if (findDrawingById(activeFileId)) {
           selDrawing.value = activeFileId;
         }
-        await sdk.render(url, options || { fileId: activeFileId });
-        await syncAnnotationsFromHost();
-        setStatus('rendered:' + (sdk.layoutInfo ? sdk.layoutInfo.nickName : 'ok'));
-        return sdk.layoutInfo;
+        var showOwnProgress = !managedByUpload && !uploadInProgress;
+        if (managedByUpload) {
+          sdk.Tips.showProgress(progressLabel, 90);
+        } else if (showOwnProgress) {
+          sdk.Tips.showProgress(progressLabel, 35);
+        }
+        try {
+          await sdk.render(url, opts);
+          if (sdk && !sdk.isDisposed()) {
+            if (managedByUpload) {
+              sdk.Tips.showProgress(progressLabel, 96);
+            } else if (showOwnProgress) {
+              sdk.Tips.showProgress(progressLabel, 85);
+            }
+          }
+          await syncAnnotationsFromHost();
+          if (sdk && !sdk.isDisposed() && (managedByUpload || showOwnProgress)) {
+            sdk.Tips.showProgress(progressLabel, 100);
+          }
+          setStatus('rendered:' + (sdk.layoutInfo ? sdk.layoutInfo.nickName : 'ok'));
+          return sdk.layoutInfo;
+        } catch (err) {
+          if (showOwnProgress && sdk && !sdk.isDisposed()) {
+            sdk.Tips.showToast('图纸视图加载失败: ' + (err && err.message ? err.message : '未知错误'));
+          }
+          throw err;
+        } finally {
+          if ((managedByUpload || showOwnProgress) && sdk && !sdk.isDisposed()) {
+            sdk.Tips.closeProgress();
+          }
+        }
       }
 
       async function uploadCadFile(file) {
-        if (!file) return;
+        if (!file || uploadInProgress) return;
+        if (!sdk || sdk.isDisposed()) initSdk();
+        uploadInProgress = true;
+        btnUploadCad.disabled = true;
         setStatus('uploading:' + file.name);
-        var form = new FormData();
-        form.append('file', file, file.name);
-        form.append('scope', 'all');
-        form.append('includeSearch', 'true');
-        form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
-        var resp = await fetch(XCAD_ORIGIN + '/openapi/v1/conversions', {
-          method: 'POST',
-          body: form,
-        });
-        if (!resp.ok) {
-          setStatus('upload-failed:' + resp.status);
-          return;
-        }
-        var submitted = await resp.json();
-        var jobId = submitted && submitted.jobId;
-        if (!jobId) {
-          setStatus('upload-no-job-id');
-          return;
-        }
-        setStatus('converting:' + file.name);
-        var deadline = Date.now() + 60000;
-        while (Date.now() < deadline) {
-          await refreshDrawings();
-          var ready = findDrawingById(jobId);
-          if (ready && ready.status === 'failed') {
-            setStatus('convert-failed:' + file.name);
-            return;
-          }
-          if (ready && ready.layouts && ready.layouts.length > 0) {
-            selDrawing.value = ready.fileId;
-            var defLay = pickDefaultLayout(ready);
-            if (defLay) {
-              await renderFileUrl(defLay.fileUrl, { fileId: ready.fileId });
+        var uploadPct = 2;
+        sdk.Tips.showProgress('正在上传 ' + file.name, uploadPct);
+        try {
+          var form = new FormData();
+          form.append('file', file, file.name);
+          form.append('scope', 'all');
+          form.append('includeSearch', 'true');
+          form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
+          var submitted;
+          try {
+            submitted = await postConversionWithProgress(form, function (ratio) {
+              var nextPct = Math.min(45, Math.max(2, Math.round(2 + ratio * 43)));
+              if (nextPct > uploadPct) {
+                uploadPct = nextPct;
+                if (sdk && !sdk.isDisposed()) {
+                  sdk.Tips.showProgress('正在上传 ' + file.name, uploadPct);
+                }
+              }
+            });
+          } catch (upErr) {
+            var httpStatus = upErr && upErr.httpStatus;
+            if (httpStatus) {
+              setStatus('upload-failed:' + httpStatus);
+              if (sdk && !sdk.isDisposed()) {
+                sdk.Tips.closeProgress();
+                sdk.Tips.showToast('上传失败 (HTTP ' + httpStatus + '): ' + file.name);
+              }
+            } else {
+              setStatus('upload-error:' + file.name);
+              if (sdk && !sdk.isDisposed()) {
+                sdk.Tips.closeProgress();
+                sdk.Tips.showToast('上传中断，请检查网络或服务连接: ' + file.name);
+              }
             }
             return;
           }
-          await new Promise(function (r) { setTimeout(r, 250); });
+
+          var jobId = submitted && submitted.jobId;
+          if (!jobId) {
+            setStatus('upload-no-job-id');
+            if (sdk && !sdk.isDisposed()) {
+              sdk.Tips.closeProgress();
+              sdk.Tips.showToast('上传响应异常，未返回任务编号: ' + file.name);
+            }
+            return;
+          }
+
+          setStatus('converting:' + file.name);
+          var convPct = 48;
+          if (sdk && !sdk.isDisposed()) {
+            sdk.Tips.showProgress('正在解析转换 ' + file.name, convPct);
+          }
+
+          var deadline = Date.now() + 120000;
+          while (Date.now() < deadline) {
+            await refreshDrawings();
+            var ready = findDrawingById(jobId);
+            if (ready && ready.status === 'failed') {
+              setStatus('convert-failed:' + file.name);
+              if (sdk && !sdk.isDisposed()) {
+                sdk.Tips.closeProgress();
+                sdk.Tips.showToast('图纸解析转换失败: ' + file.name);
+              }
+              return;
+            }
+            if (ready && ready.layouts && ready.layouts.length > 0) {
+              selDrawing.value = ready.fileId;
+              var defLay = pickDefaultLayout(ready);
+              if (defLay) {
+                if (sdk && !sdk.isDisposed()) {
+                  sdk.Tips.showProgress('正在加载图纸视图 ' + file.name, 88);
+                }
+                await renderFileUrl(defLay.fileUrl, {
+                  fileId: ready.fileId,
+                  _progressLabel: '正在加载图纸视图 ' + file.name,
+                  _managedByUpload: true,
+                });
+              } else if (sdk && !sdk.isDisposed()) {
+                sdk.Tips.closeProgress();
+              }
+              return;
+            }
+            convPct = Math.min(84, Math.round(convPct + Math.max(1, (85 - convPct) * 0.18)));
+            if (sdk && !sdk.isDisposed()) {
+              sdk.Tips.showProgress('正在解析转换 ' + file.name, convPct);
+            }
+            await new Promise(function (r) { setTimeout(r, 250); });
+          }
+
+          setStatus('convert-timeout:' + file.name);
+          if (sdk && !sdk.isDisposed()) {
+            sdk.Tips.closeProgress();
+            sdk.Tips.showToast('图纸解析转换超时: ' + file.name);
+          }
+        } catch (_err) {
+          setStatus('render-failed:' + file.name);
+          if (sdk && !sdk.isDisposed()) {
+            sdk.Tips.closeProgress();
+            sdk.Tips.showToast('图纸视图加载失败: ' + file.name);
+          }
+        } finally {
+          uploadInProgress = false;
+          btnUploadCad.disabled = false;
+          if (sdk && !sdk.isDisposed()) {
+            sdk.Tips.closeProgress();
+          }
         }
-        setStatus('convert-timeout:' + file.name);
       }
 
       btnUploadCad.addEventListener('click', function () {
+        if (uploadInProgress || btnUploadCad.disabled) return;
         inpUploadCad.value = '';
         inpUploadCad.click();
       });
@@ -338,7 +498,12 @@
         var drawing = findDrawingById(selDrawing.value);
         var defLay = pickDefaultLayout(drawing);
         if (drawing && defLay) {
-          void renderFileUrl(defLay.fileUrl, { fileId: drawing.fileId });
+          void renderFileUrl(defLay.fileUrl, {
+            fileId: drawing.fileId,
+            _progressLabel: '正在加载图纸视图 ' + (drawing.fileName || ''),
+          }).catch(function () {
+            setStatus('render-failed');
+          });
         }
       });
 

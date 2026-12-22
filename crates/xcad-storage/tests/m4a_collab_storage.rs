@@ -25,6 +25,7 @@ fn make_rev(rev_id: &str, doc_id: &str, rev_no: i64, created_at_ms: i64) -> NewR
         source_vol_seq: 1,
         source_offset: 0,
         source_stored_len: 128,
+        source_raw_len: Some(128),
         status: "ready".to_string(),
         created_at_ms,
     }

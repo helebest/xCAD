@@ -122,6 +122,7 @@ fn tiles_and_raster_u64_hashes_above_i64_max_roundtrip_and_enforce_doc_isolation
         source_vol_seq: 1,
         source_offset: 0,
         source_stored_len: 100,
+        source_raw_len: Some(100),
         status: "ready".to_string(),
         created_at_ms: 1000,
     };
@@ -197,6 +198,7 @@ fn tiles_and_raster_u64_hashes_above_i64_max_roundtrip_and_enforce_doc_isolation
         source_vol_seq: 1,
         source_offset: 100,
         source_stored_len: 50,
+        source_raw_len: Some(50),
         status: "ready".to_string(),
         created_at_ms: 2000,
     };

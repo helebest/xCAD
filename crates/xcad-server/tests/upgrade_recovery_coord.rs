@@ -36,6 +36,7 @@ fn mark_layout_failed_does_not_overwrite_ready_layout_and_scheduler_coordinates_
         source_vol_seq: src.vol_seq,
         source_offset: src.offset,
         source_stored_len: src.stored_len,
+        source_raw_len: Some(src.raw_len),
         status: "ready".into(),
         created_at_ms: 1_700_000_000_000,
     };
