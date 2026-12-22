@@ -2,11 +2,10 @@
 import {
   RiArrowGoBackLine,
   RiArrowGoForwardLine,
-  RiArrowLeftSLine,
   RiArrowRightUpLine,
   RiAwardLine,
-  RiCheckLine,
   RiCheckboxBlankCircleLine,
+  RiCloseLine,
   RiCloudLine,
   RiCloudWindyLine,
   RiCornerUpLeftLine,
@@ -37,8 +36,7 @@ import {
 import { computed, watch, type Component } from 'vue';
 import { MARKUP_COLOR_LABELS } from '../markup-overlay';
 import StampPickerPopover from './StampPickerPopover.vue';
-import { Badge } from './ui/badge';
-import { Button, IconButton } from './ui/button';
+import { IconButton } from './ui/button';
 import { Switch } from './ui/switch';
 
 interface GridToolItem {
@@ -143,7 +141,6 @@ const emit = defineEmits<{
   toggleVisible: [];
   undo: [];
   redo: [];
-  done: [];
   'update:stampPickerOpen': [open: boolean];
   'update:stampPreset': [preset: StampPresetId];
   'update:stampCustomTitle': [value: string];
@@ -163,7 +160,7 @@ const effectiveStepHint = computed<string>(() => {
   switch (props.activeKind) {
     case 'rev-cloud-poly':
       return props.cloudHasDraft
-        ? '依次点击云线顶点，双击或点击「完成批注」结束'
+        ? '依次点击云线顶点，双击或回起点闭合结束'
         : '按住拖动绘制云线（回起点闭合），或依次点击顶点';
     case 'leader-arrow':
       if (props.leaderStage === 3) {
@@ -257,12 +254,12 @@ function handleSelectTool(kind: MarkupKind): void {
           <RiArrowGoForwardLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
         </IconButton>
         <IconButton
-          label="收起批注子面板（保持连续批注）"
+          label="关闭批注面板"
           class="min-w-6 min-h-6"
           data-testid="btn-markup-subpanel-collapse"
           @click="emit('collapse')"
         >
-          <RiArrowLeftSLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+          <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
         </IconButton>
       </div>
     </div>
@@ -442,33 +439,23 @@ function handleSelectTool(kind: MarkupKind): void {
       </div>
     </div>
 
-    <!-- 5. Sticky Footer: Explicit Done Exit + Markup Ledger Switch (always visible above fold) -->
-    <div class="shrink-0 flex flex-col gap-1.5 border-t border-border px-2.5 py-1.5">
-      <Button
-        variant="outline"
-        size="sm"
-        class="w-full min-h-7 justify-center gap-1 text-status-success"
-        data-testid="btn-markup-done"
-        @click="emit('done')"
-      >
-        <RiCheckLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
-        <span>完成批注</span>
-      </Button>
-
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5 min-w-0">
-          <RiListCheck2 class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
-          <span class="text-control text-foreground whitespace-nowrap">批注台账</span>
-          <Badge mono data-testid="markup-subpanel-ledger-count">{{ itemCount }}</Badge>
-        </div>
-        <Switch
-          :model-value="ledgerOpen"
-          tone="focus"
-          aria-label="显示或隐藏批注台账"
-          data-testid="toggle-markup-ledger"
-          @update:model-value="emit('update:ledgerOpen', $event)"
-        />
+    <!-- 5. Sticky Footer: Single-Row Markup Ledger Switch (always visible above fold) -->
+    <div class="shrink-0 flex items-center justify-between gap-2 border-t border-border px-3 py-2">
+      <div class="flex items-center gap-1.5 min-w-0">
+        <RiListCheck2 class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
+        <span class="text-control leading-none text-foreground whitespace-nowrap">批注台账</span>
+        <span
+          class="font-sans text-control leading-none text-text-secondary tabular-nums shrink-0"
+          data-testid="markup-subpanel-ledger-count"
+        >{{ itemCount }}</span>
       </div>
+      <Switch
+        :model-value="ledgerOpen"
+        tone="focus"
+        aria-label="显示或隐藏批注台账"
+        data-testid="toggle-markup-ledger"
+        @update:model-value="emit('update:ledgerOpen', $event)"
+      />
     </div>
   </aside>
 

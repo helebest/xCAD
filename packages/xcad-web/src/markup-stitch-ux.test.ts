@@ -23,6 +23,7 @@ import {
   drawMarkupOverlay,
   readCanvasSansFont,
   resolveMarkupColor,
+  shouldConsumePostCloudCloseClick,
 } from './markup-overlay';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
@@ -144,13 +145,11 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       expect(toolBtn.attributes('title')).toBeUndefined();
     }
 
-    // Dynamic hint & explicit sticky Done exit button pinned outside scroller (P2-c)
+    // Dynamic hint & single-row sticky ledger footer pinned outside scroller (no 完成批注 button)
     expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('拖动绘制云线');
     const scrollerEl = wrapper.get('.xcad-scroller').element;
-    expect(scrollerEl.contains(wrapper.get('[data-testid="btn-markup-done"]').element)).toBe(false);
+    expect(wrapper.find('[data-testid="btn-markup-done"]').exists()).toBe(false);
     expect(scrollerEl.contains(wrapper.get('[data-testid="toggle-markup-ledger"]').element)).toBe(false);
-    await wrapper.get('[data-testid="btn-markup-done"]').trigger('click');
-    expect(wrapper.emitted('done')).toHaveLength(1);
 
     // Toggle Hide/Show label flips between 隐藏 and 显示 as a neutral action button (no aria-pressed, no amber selected state)
     const toggleVisibleBtn = wrapper.get('[data-testid="btn-markup-toggle-visible"]');
@@ -172,13 +171,23 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       expect(classes).not.toContain('font-medium');
     }
 
-    // Bottom ledger switch shows count badge and emits update:ledgerOpen
-    expect(wrapper.get('[data-testid="markup-subpanel-ledger-count"]').text()).toBe('3');
+    // Bottom ledger switch shows harmonious sans tabular-nums count (no mono Badge) and emits update:ledgerOpen
+    const countEl = wrapper.get('[data-testid="markup-subpanel-ledger-count"]');
+    expect(countEl.text()).toBe('3');
+    expect(countEl.classes()).toContain('font-sans');
+    expect(countEl.classes()).toContain('text-control');
+    expect(countEl.classes()).toContain('leading-none');
+    expect(countEl.classes()).toContain('text-text-secondary');
+    expect(countEl.classes()).toContain('tabular-nums');
+    expect(countEl.classes()).not.toContain('font-mono');
+    expect(countEl.classes()).not.toContain('text-meta');
     await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
     expect(wrapper.emitted('update:ledgerOpen')?.[0]).toEqual([true]);
 
-    // Collapse emits collapse cleanly without closing mode
-    await wrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
+    // Header close button uses × icon & "关闭批注面板" label and emits collapse (wired to exitMarkupMode in App.vue)
+    const closeBtn = wrapper.get('[data-testid="btn-markup-subpanel-collapse"]');
+    expect(closeBtn.attributes('aria-label')).toBe('关闭批注面板');
+    await closeBtn.trigger('click');
     expect(wrapper.emitted('collapse')).toHaveLength(1);
 
     wrapper.unmount();
@@ -224,8 +233,8 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     expect(isBefore(widthGroupEl, reviewOptionsEl)).toBe(true);
     expect(isBefore(reviewOptionsEl, stepHintEl)).toBe(true);
 
-    // Sticky footer remains outside scroller
-    expect(scrollerEl.contains(wrapper.get('[data-testid="btn-markup-done"]').element)).toBe(false);
+    // Sticky footer remains outside scroller (single ledger row, zero 完成批注 button)
+    expect(wrapper.find('[data-testid="btn-markup-done"]').exists()).toBe(false);
     expect(scrollerEl.contains(wrapper.get('[data-testid="toggle-markup-ledger"]').element)).toBe(false);
 
     // Non-review tool omits markup-review-options while keeping grid -> colors -> widths -> step hint
@@ -298,7 +307,10 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('Shift+Enter');
 
     await wrapper.setProps({ activeKind: 'rev-cloud-poly', cloudHasDraft: true });
-    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('完成批注');
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toBe(
+      '依次点击云线顶点，双击或回起点闭合结束',
+    );
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).not.toContain('完成批注');
 
     // Text tool idle hint omits parenthetical shortcuts; active textEditing keeps full keyboard hint
     await wrapper.setProps({ activeKind: 'text', textEditing: false });
@@ -560,13 +572,13 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     expect(wrapper.find('[data-testid="review-shape-rect-cloud"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="review-border-all-border"]').exists()).toBe(true);
 
-    // 2. Collapse sub-panel via ‹ keeps continuous markup active
-    await wrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
+    // 2. Clicking active 批注 rail button folds/re-expands sub-panel while keeping continuous markup active
+    expect(wrapper.find('[data-testid="btn-markup-done"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="tool-markup"]').attributes('aria-pressed')).toBe('true');
 
-    // Clicking active 批注 rail button re-expands sub-panel
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
@@ -576,12 +588,16 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     await nextTick();
     expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
 
-    // Exit Path 2: inline ✓ 完成批注 exits cleanly back to 平移
-    await wrapper.get('[data-testid="btn-markup-done"]').trigger('click');
+    // Exit Path 2: header × close button (关闭批注面板) exits cleanly back to 平移, closes ledger & blurs rail/subpanel focus
+    const closeSubPanelBtn = wrapper.get('[data-testid="btn-markup-subpanel-collapse"]').element as HTMLButtonElement;
+    closeSubPanelBtn.focus();
+    await wrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.get('[data-testid="tool-markup"]').attributes('aria-pressed')).toBe('false');
+    expect(document.activeElement).not.toBe(closeSubPanelBtn);
 
     // Re-enter Markup -> remembers ledger preference (open on desktop)
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
@@ -961,5 +977,19 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       wrapper.unmount();
       client.dispose();
     }
+  });
+
+  it('PR #67 review regression: consumes trailing click after closing a rev-cloud-poly draft near its start vertex while permitting normal subsequent clouds', () => {
+    const closeState = { atMs: 1000, screenX: 200, screenY: 200 };
+    // Real browser 2nd click of double-click (detail >= 2) is always consumed
+    expect(shouldConsumePostCloudCloseClick(closeState, 210, 200, 1080, 2)).toBe(true);
+    // Synthetic rapid 2nd click (detail = 0 or 1 within 400ms and <= 14px) is consumed
+    expect(shouldConsumePostCloudCloseClick(closeState, 212, 200, 1150, 0)).toBe(true);
+    // Single click > 14px away starts a new cloud immediately even < 400ms later
+    expect(shouldConsumePostCloudCloseClick(closeState, 250, 200, 1150, 1)).toBe(false);
+    // Single click at the exact same spot > 400ms later starts a new cloud cleanly
+    expect(shouldConsumePostCloudCloseClick(closeState, 200, 200, 1450, 1)).toBe(false);
+    // Null state never blocks
+    expect(shouldConsumePostCloudCloseClick(null, 200, 200, 1000, 2)).toBe(false);
   });
 });

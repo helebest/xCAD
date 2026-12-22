@@ -237,13 +237,12 @@ describe('M3c MeasureOverlay & MeasureCanvasOverlay (TDD Cycle 1)', () => {
 });
 
 describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () => {
-  it('switches Stitch 2x3 measurement modes, area/angle sub-modes, scale drawer, collapse, and ledger switch', async () => {
+  it('switches Stitch 2x3 measurement modes, angle sub-modes (area uses polygon only), scale drawer, close button, and ledger switch', async () => {
     const wrapper = mount(MeasureToolSubPanel, {
       props: {
         open: true,
         activeMode: 'length',
         scaleDrawerOpen: false,
-        areaMode: 'polygon',
         angleMode: 'three-point',
         calibrationFactor: 1,
         ledgerOpen: false,
@@ -259,8 +258,11 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
     expect(wrapper.emitted('update:activeMode')?.[0]).toEqual(['area']);
 
     await wrapper.setProps({ activeMode: 'area' });
-    await wrapper.get('[data-testid="measure-area-mode-ring"]').trigger('click');
-    expect(wrapper.emitted('update:areaMode')?.[0]).toEqual(['ring']);
+    expect(wrapper.find('[data-testid="measure-area-mode-polygon"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-area-mode-ring"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toBe(
+      '依次拾取多边形顶点，双击或右键闭合计算面积',
+    );
 
     await wrapper.setProps({ activeMode: 'angle' });
     await wrapper.get('[data-testid="measure-angle-mode-two-line"]').trigger('click');
@@ -271,9 +273,15 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
 
     await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
     expect(wrapper.emitted('update:ledgerOpen')?.[0]).toEqual([true]);
-    expect(wrapper.get('[data-testid="measure-subpanel-ledger-count"]').text()).toBe('3');
+    const countEl = wrapper.get('[data-testid="measure-subpanel-ledger-count"]');
+    expect(countEl.text()).toBe('3');
+    expect(countEl.classes()).toContain('font-sans');
+    expect(countEl.classes()).toContain('tabular-nums');
+    expect(countEl.classes()).not.toContain('font-mono');
 
-    await wrapper.get('[data-testid="btn-measure-subpanel-collapse"]').trigger('click');
+    const closeBtn = wrapper.get('[data-testid="btn-measure-subpanel-collapse"]');
+    expect(closeBtn.attributes('aria-label')).toBe('关闭测量面板');
+    await closeBtn.trigger('click');
     expect(wrapper.emitted('collapse')).toBeTruthy();
   });
 

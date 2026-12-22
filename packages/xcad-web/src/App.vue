@@ -239,6 +239,8 @@ import {
   computeMarkupTextBoxWcs,
   drawMarkupOverlay,
   pickPeerColorKey,
+  shouldConsumePostCloudCloseClick,
+  type CloudClickCloseState,
   type MarkupDraftOverlay,
   type RemoteCursorState,
   type RemoteGripGhostState,
@@ -853,7 +855,6 @@ const measureSubPanelOpen = ref<boolean>(false);
 const measureScaleDrawerOpen = ref<boolean>(false);
 const measureLedgerPreferredOpen = ref<boolean>(false);
 const measureMode = ref<MeasureToolKind>('length');
-const measureAreaMode = ref<'ring' | 'polygon'>('polygon');
 const measureAngleMode = ref<'two-line' | 'three-point'>('three-point');
 const measureCalibrationOpen = ref<boolean>(false);
 const selectedMeasureId = ref<string | null>(null);
@@ -1367,7 +1368,6 @@ const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
       } else if (
         !twoPointCalActive.value &&
         measureMode.value === 'area' &&
-        measureAreaMode.value === 'polygon' &&
         draftPointsWorld.value.length >= 2
       ) {
         const pts = [...draftPointsWorld.value, cursorWorld];
@@ -1411,7 +1411,7 @@ const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
 
   return {
     tool: measureMode.value,
-    areaMode: measureAreaMode.value,
+    areaMode: 'polygon',
     angleMode: measureAngleMode.value,
     pointsRte: draftPointsWorld.value.map(toRte),
     firstLineRte: draftFirstLineWorld.value
@@ -1445,13 +1445,11 @@ const measureHintText = computed<string | null>(() => {
         ? '依次拾取顶点，Enter / 双击 / 右键结束'
         : `已拾取 ${draftPointsWorld.value.length} 点 · Enter/双击/右键完成 · Backspace 撤销`;
     case 'area':
-      return measureAreaMode.value === 'ring'
-        ? '单击闭合图元或填充区域内部，自动计算净面积'
-        : draftPointsWorld.value.length === 0
-          ? '依次拾取多边形顶点，双击或右键闭合计算面积'
-          : draftPointsWorld.value.length < 3
-            ? `已拾取 ${draftPointsWorld.value.length} 点，至少拾取 3 点`
-            : `已拾取 ${draftPointsWorld.value.length} 点 · Enter / 双击 / 右键闭合`;
+      return draftPointsWorld.value.length === 0
+        ? '依次拾取多边形顶点，双击或右键闭合计算面积'
+        : draftPointsWorld.value.length < 3
+          ? `已拾取 ${draftPointsWorld.value.length} 点，至少拾取 3 点`
+          : `已拾取 ${draftPointsWorld.value.length} 点 · Enter / 双击 / 右键闭合`;
     case 'angle':
       return measureAngleMode.value === 'two-line'
         ? draftFirstLineWorld.value
@@ -1714,10 +1712,6 @@ function handleToggleMeasureMode(): void {
     measureLedgerPreferredOpen.value && !isNarrowMobile.value ? 'measure' : null;
 }
 
-function handleCollapseMeasureSubPanel(): void {
-  measureSubPanelOpen.value = false;
-}
-
 function handleSetMeasureLedgerOpen(open: boolean): void {
   measureLedgerPreferredOpen.value = open;
   measureLedgerOpen.value = open;
@@ -1744,12 +1738,6 @@ function handleSetMeasureScaleDrawerOpen(open: boolean): void {
     calibrationTargetSpace.value = activeMeasureSpace.value;
   }
   measureScaleDrawerOpen.value = open;
-}
-
-function handleSetMeasureAreaMode(mode: 'ring' | 'polygon'): void {
-  clearMeasureDraft();
-  clearMeasureNotice();
-  measureAreaMode.value = mode;
 }
 
 function handleSetMeasureAngleMode(mode: 'two-line' | 'three-point'): void {
@@ -2464,14 +2452,8 @@ async function handleOpenPhotoLightbox(payload: { item: AnnotationItem; index: n
   }
 }
 
-function handleMarkupContextDone(): void {
-  if (markupActive.value && markupDraftPointsWcs.value.length >= 2) {
-    commitMultiVertexMarkupDraft();
-  }
-  exitMarkupMode();
-}
-
 function exitMarkupMode(): void {
+  lastCloudClickCloseState = null;
   const wasMarkupActive = markupActive.value || markupSubPanelOpen.value || markupListOpen.value;
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
@@ -2548,11 +2530,6 @@ function handleToggleMarkupMode(): void {
     markupLedgerPreferredOpen.value && !isNarrowMobile.value ? 'markup' : null;
 }
 
-function handleCollapseMarkupSubPanel(): void {
-  markupSubPanelOpen.value = false;
-  stampPickerOpen.value = false;
-}
-
 function handleSetMarkupLedgerOpen(open: boolean): void {
   markupLedgerPreferredOpen.value = open;
   markupListOpen.value = open;
@@ -2564,6 +2541,7 @@ function handleCloseMarkupLedger(): void {
 }
 
 function handleSetMarkupKind(kind: MarkupKind): void {
+  lastCloudClickCloseState = null;
   clearMarkupDraft();
   cancelInlineMarkupEditor();
   markupKind.value = STITCH_MARKUP_UI_KINDS.has(kind) ? kind : 'rev-cloud-poly';
@@ -5154,7 +5132,6 @@ function commitMultiVertexMeasureDraft(): boolean {
   }
   if (
     measureMode.value === 'area' &&
-    measureAreaMode.value === 'polygon' &&
     draftPointsWorld.value.length >= 3
   ) {
     const rec = viewer.measurePolygonAreaWorld(draftPointsWorld.value, draftSpace.value ?? undefined);
@@ -5381,20 +5358,6 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
     }
 
     case 'area': {
-      if (measureAreaMode.value === 'ring') {
-        const ringRec =
-          viewer.pickAndMeasureRingAreaAtWorld(rawWorld.x, rawWorld.y) ??
-          (snappedWorld !== rawWorld
-            ? viewer.pickAndMeasureRingAreaAtWorld(snappedWorld.x, snappedWorld.y)
-            : null);
-        if (!ringRec) {
-          showMeasureNotice('未检测到闭合区域，请点击闭合图元内部或切换手动多边形模式');
-          return;
-        }
-        addCommittedMeasurement(ringRec);
-        clearMeasureNotice();
-        return;
-      }
       if (isDoubleClickTail) return;
       if (draftPointsWorld.value.length === 0) {
         const sp = resolveFirstPickSpace(snappedWorld);
@@ -6501,12 +6464,28 @@ function handleCanvasPointerCancel(ev: PointerEvent): void {
   }
 }
 
+let lastCloudClickCloseState: CloudClickCloseState | null = null;
+
 function handleMarkupPickAtClick(ev: MouseEvent): void {
   if (!viewer || viewer.isDisposed() || !canvasRef.value) return;
   const rect = canvasRef.value.getBoundingClientRect();
   const cam = viewer.getCamera();
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const pt = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+  if (markupDraftPointsWcs.value.length === 0 && lastCloudClickCloseState !== null) {
+    const [curSx, curSy] = cam.worldToScreen(pt[0], pt[1]);
+    const isTrailingDblClick = shouldConsumePostCloudCloseClick(
+      lastCloudClickCloseState,
+      curSx,
+      curSy,
+      performance.now(),
+      ev.detail,
+    );
+    lastCloudClickCloseState = null;
+    if (isTrailingDblClick) {
+      return;
+    }
+  }
   if (inlineMarkupEditor.value) {
     const activeEd = inlineMarkupEditor.value;
     if (activeEd.value.trim().length > 0) {
@@ -6611,12 +6590,26 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
   const isDuplicateClick =
     lastDraftPt !== undefined && Math.hypot(pt[0] - lastDraftPt[0], pt[1] - lastDraftPt[1]) <= dedupeEps;
 
-  // Multi-vertex tools keep accumulating distinct vertices until dblclick / Enter / right-click
+  // Multi-vertex tools keep accumulating distinct vertices until dblclick / Enter / right-click / click-back-to-start
   if (
     markupKind.value === 'polyline' ||
     markupKind.value === 'polygon' ||
     markupKind.value === 'rev-cloud-poly'
   ) {
+    if (markupKind.value === 'rev-cloud-poly' && markupDraftPointsWcs.value.length >= 3) {
+      const first = markupDraftPointsWcs.value[0]!;
+      const [fSx, fSy] = cam.worldToScreen(first[0], first[1]);
+      const [cSx, cSy] = cam.worldToScreen(pt[0], pt[1]);
+      if (Math.hypot(cSx - fSx, cSy - fSy) <= 14) {
+        commitMultiVertexMarkupDraft();
+        lastCloudClickCloseState = {
+          atMs: performance.now(),
+          screenX: cSx,
+          screenY: cSy,
+        };
+        return;
+      }
+    }
     if (!isDuplicateClick) {
       markupDraftPointsWcs.value = [...markupDraftPointsWcs.value, pt];
     }
@@ -6817,6 +6810,7 @@ function handleCanvasClick(ev: MouseEvent): void {
 }
 
 function handleCanvasDoubleClick(ev: MouseEvent): void {
+  lastCloudClickCloseState = null;
   if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
     ev.preventDefault();
     return;
@@ -6835,10 +6829,7 @@ function handleCanvasDoubleClick(ev: MouseEvent): void {
   if (!measureActive.value && !twoPointCalActive.value) return;
   ev.preventDefault();
   if (twoPointCalActive.value) return;
-  if (
-    measureMode.value === 'polyline' ||
-    (measureMode.value === 'area' && measureAreaMode.value === 'polygon')
-  ) {
+  if (measureMode.value === 'polyline' || measureMode.value === 'area') {
     commitMultiVertexMeasureDraft();
   }
 }
@@ -11540,7 +11531,6 @@ onUnmounted(() => {
       "
       :active-mode="measureMode"
       :scale-drawer-open="measureScaleDrawerOpen"
-      :area-mode="measureAreaMode"
       :angle-mode="measureAngleMode"
       :calibration-factor="activeCalibrationFactor"
       :active-space-badge="formatMeasureSpaceBadge(activeMeasureSpace)"
@@ -11548,10 +11538,9 @@ onUnmounted(() => {
       :item-count="activeMeasureItems.length"
       :two-point-cal-active="twoPointCalActive"
       :hint-text="measureHintText"
-      @collapse="handleCollapseMeasureSubPanel"
+      @collapse="exitMeasureMode"
       @update:active-mode="handleSetMeasureMode"
       @update:scale-drawer-open="handleSetMeasureScaleDrawerOpen"
-      @update:area-mode="handleSetMeasureAreaMode"
       @update:angle-mode="handleSetMeasureAngleMode"
       @update:calibration-factor="handleApplyCalibrationFactor"
       @update:ledger-open="handleSetMeasureLedgerOpen"
@@ -11631,7 +11620,7 @@ onUnmounted(() => {
       :cloud-has-draft="markupKind === 'rev-cloud-poly' && markupDraftPointsWcs.length > 0"
       :text-editing="inlineMarkupEditor?.kind === 'text'"
       :transient-hint="markupTransientHint"
-      @collapse="handleCollapseMarkupSubPanel"
+      @collapse="exitMarkupMode"
       @update:active-kind="handleSetMarkupKind"
       @update:active-color="handleSetMarkupColor"
       @update:active-line-width="markupLineWidth = $event"
@@ -11641,7 +11630,6 @@ onUnmounted(() => {
       @toggle-visible="handleToggleMarkupsVisible"
       @undo="handleMarkupUndo"
       @redo="handleMarkupRedo"
-      @done="handleMarkupContextDone"
       @update:stamp-picker-open="stampPickerOpen = $event"
       @update:stamp-preset="stampPreset = $event"
       @update:stamp-custom-title="stampCustomTitle = $event"

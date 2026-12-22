@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   RiArrowLeftRightLine,
-  RiArrowLeftSLine,
+  RiCloseLine,
   RiCompasses2Line,
   RiCrosshair2Line,
   RiInformationLine,
@@ -13,7 +13,6 @@ import {
 } from '@remixicon/vue';
 import type { MeasureToolKind } from '@xcad/sdk';
 import { computed, ref, watch, type Component } from 'vue';
-import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
 import { Switch } from './ui/switch';
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
@@ -40,7 +39,6 @@ const props = withDefaults(
     open: boolean;
     activeMode: MeasureToolKind;
     scaleDrawerOpen: boolean;
-    areaMode: 'ring' | 'polygon';
     angleMode: 'two-line' | 'three-point';
     calibrationFactor: number;
     activeSpaceBadge?: string | null;
@@ -60,7 +58,6 @@ const emit = defineEmits<{
   collapse: [];
   'update:activeMode': [mode: MeasureToolKind];
   'update:scaleDrawerOpen': [open: boolean];
-  'update:areaMode': [mode: 'ring' | 'polygon'];
   'update:angleMode': [mode: 'two-line' | 'three-point'];
   'update:calibrationFactor': [factor: number];
   'update:ledgerOpen': [open: boolean];
@@ -116,9 +113,7 @@ const effectiveHint = computed<string>(() => {
   }
   switch (props.activeMode) {
     case 'area':
-      return props.areaMode === 'polygon'
-        ? '依次拾取多边形顶点，双击或右键闭合计算面积'
-        : '单击闭合图元或填充区域内部，自动计算面积';
+      return '依次拾取多边形顶点，双击或右键闭合计算面积';
     case 'coordinate':
       return '捕捉任意端点或交点，读取世界坐标系 (X, Y)';
     case 'arc':
@@ -189,12 +184,6 @@ function handleLengthModeChange(val: string): void {
   }
 }
 
-function handleAreaModeChange(val: string): void {
-  if (val === 'ring' || val === 'polygon') {
-    emit('update:areaMode', val);
-  }
-}
-
 function handleAngleModeChange(val: string): void {
   if (val === 'two-line' || val === 'three-point') {
     emit('update:angleMode', val);
@@ -216,11 +205,11 @@ function handleAngleModeChange(val: string): void {
         <h2 class="m-0 text-section font-medium text-foreground truncate">测量</h2>
       </div>
       <IconButton
-        label="收起测量子面板"
+        label="关闭测量面板"
         data-testid="btn-measure-subpanel-collapse"
         @click="emit('collapse')"
       >
-        <RiArrowLeftSLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
       </IconButton>
     </div>
 
@@ -247,7 +236,7 @@ function handleAngleModeChange(val: string): void {
         </button>
       </div>
 
-      <!-- Compact sub-mode toggle for Length / Area / Angle when active -->
+      <!-- Compact sub-mode toggle for Length / Angle when active -->
       <div
         v-if="!scaleDrawerOpen && !twoPointCalActive && (activeMode === 'length' || activeMode === 'polyline')"
         class="flex items-center justify-between gap-1.5"
@@ -271,33 +260,6 @@ function handleAngleModeChange(val: string): void {
             data-testid="measure-mode-polyline"
           >
             连续
-          </ToggleGroupItem>
-        </ToggleGroup>
-      </div>
-
-      <div
-        v-else-if="!scaleDrawerOpen && !twoPointCalActive && activeMode === 'area'"
-        class="flex items-center justify-between gap-1.5"
-      >
-        <span class="text-meta text-text-secondary shrink-0">拾取</span>
-        <ToggleGroup
-          :model-value="areaMode"
-          label="面积拾取模式"
-          @update:model-value="handleAreaModeChange"
-        >
-          <ToggleGroupItem
-            value="polygon"
-            class="whitespace-nowrap"
-            data-testid="measure-area-mode-polygon"
-          >
-            多边形
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="ring"
-            class="whitespace-nowrap"
-            data-testid="measure-area-mode-ring"
-          >
-            闭合区
           </ToggleGroupItem>
         </ToggleGroup>
       </div>
@@ -399,8 +361,11 @@ function handleAngleModeChange(val: string): void {
       <div class="flex items-center justify-between gap-2 border-t border-border pt-2">
         <div class="flex items-center gap-1.5 min-w-0">
           <RiListCheck2 class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
-          <span class="text-control text-foreground whitespace-nowrap">测量台账</span>
-          <Badge mono data-testid="measure-subpanel-ledger-count">{{ itemCount }}</Badge>
+          <span class="text-control leading-none text-foreground whitespace-nowrap">测量台账</span>
+          <span
+            class="font-sans text-control leading-none text-text-secondary tabular-nums shrink-0"
+            data-testid="measure-subpanel-ledger-count"
+          >{{ itemCount }}</span>
         </div>
         <Switch
           :model-value="ledgerOpen"

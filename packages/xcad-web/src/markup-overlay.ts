@@ -1155,3 +1155,29 @@ export function drawMarkupOverlay(
   ctx.restore();
   return drawn;
 }
+
+export interface CloudClickCloseState {
+  atMs: number;
+  screenX: number;
+  screenY: number;
+}
+
+/**
+ * Returns `true` when a `click` arriving on an empty multi-vertex cloud draft immediately
+ * after click-back-to-start closure (`<= 14px`) is the trailing second click of a double-click
+ * gesture and must be suppressed so it neither selects the committed cloud nor starts a 1-point draft.
+ */
+export function shouldConsumePostCloudCloseClick(
+  lastClose: CloudClickCloseState | null,
+  currentScreenX: number,
+  currentScreenY: number,
+  nowMs: number,
+  clickDetail: number,
+): boolean {
+  if (!lastClose) return false;
+  if (clickDetail >= 2) return true;
+  return (
+    nowMs - lastClose.atMs <= 400 &&
+    Math.hypot(currentScreenX - lastClose.screenX, currentScreenY - lastClose.screenY) <= 14
+  );
+}

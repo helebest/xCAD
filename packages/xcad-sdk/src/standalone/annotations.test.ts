@@ -21,6 +21,7 @@ import {
   type XCadAnnotationChangeEvent,
   type XCadAnnotationEnvelope,
 } from '../index.js';
+import { REMIX_ICON_PATHS } from './icons.js';
 
 function align8(n: number): number {
   return (n + 7) & ~7;
@@ -583,7 +584,15 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
           .map((el) => el.getAttribute('data-xcad-ann-width')),
       ).toEqual(['1', '2', '3', '5']);
       expect(env.stage.findAll((el) => el.textContent.includes('批注台账'))).toHaveLength(0);
-      expect(env.stage.querySelector('button[data-xcad-ann-done="1"]')).not.toBeNull();
+      expect(env.stage.querySelector('button[data-xcad-ann-done="1"]')).toBeNull();
+      expect(env.stage.findAll((el) => el.textContent.includes('完成批注'))).toHaveLength(0);
+      const annPopover = env.stage.querySelector('div[data-xcad-popover="annotations"]')!;
+      const annCloseBtn = annPopover.querySelector('button[data-xcad-popover-close="1"]')!;
+      expect(annCloseBtn).not.toBeNull();
+      expect(annCloseBtn.getAttribute('aria-label')).toBe('关闭');
+      const annClosePath = annCloseBtn.findAll((el) => el.tagName === 'PATH')[0];
+      expect(annClosePath?.getAttribute('d')).toBe(REMIX_ICON_PATHS.close);
+      expect(annClosePath?.getAttribute('d')).not.toBe(REMIX_ICON_PATHS.collapseLeft);
       // Programmatic show() still accepts all 17 MarkupKinds
       expect(MARKUP_KINDS.length).toBe(17);
 
@@ -1304,10 +1313,48 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       expect(events[1]!.data.content.stampTitle).toBe('修改');
       expect(events[2]!.data.content.stampTitle).toBe('修改');
 
-      // Clicking ✓ 完成批注 exits annotation mode cleanly
-      env.stage.querySelector('button[data-xcad-ann-done="1"]')!.click();
+      // Footer "完成批注" button is removed; clicking header × close button exits annotation mode and returns focus to Pan
+      expect(env.stage.querySelector('button[data-xcad-ann-done="1"]')).toBeNull();
+      expect(env.stage.findAll((el) => el.textContent.includes('完成批注'))).toHaveLength(0);
+      const annPopover = env.stage.querySelector('div[data-xcad-popover="annotations"]')!;
+      const annCloseBtn = annPopover.querySelector('button[data-xcad-popover-close="1"]')!;
+      expect(annCloseBtn.getAttribute('aria-label')).toBe('关闭');
+      expect(annCloseBtn.findAll((el) => el.tagName === 'PATH')[0]?.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.close,
+      );
+      annCloseBtn.click();
       expect(env.sdk.annotations.getActiveTool()).toBeNull();
       expect(env.stage.querySelector('div[data-xcad-popover="annotations"]')).toBeNull();
+      expect(env.stage.querySelector('div[data-xcad-stamp-popover="1"]')).toBeNull();
+      expect(env.stage.querySelector('button[data-xcad-cmd="pan"]')!.classList.contains('is-active')).toBe(
+        true,
+      );
+      expect(
+        env.stage.querySelector('button[data-xcad-cmd="annotations"]')!.classList.contains('is-active'),
+      ).toBe(false);
+      expect(env.stage.getAttribute('data-xcad-cursor')).toBe('grab');
+
+      // Closing annotations header × while inline text editor is open cancels draft & returns focus to Pan
+      env.stage.querySelector('button[data-xcad-cmd="annotations"]')!.click();
+      env.stage.querySelector('button[data-xcad-ann-tool="text"]')!.click();
+      env.canvas.dispatchEvent('click', { clientX: p3.x, clientY: p3.y });
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).not.toBeNull();
+      expect(env.stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
+      env.stage
+        .querySelector('div[data-xcad-popover="annotations"]')!
+        .querySelector('button[data-xcad-popover-close="1"]')!
+        .click();
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).toBeNull();
+      expect(env.stage.querySelector('div[data-xcad-popover="annotations"]')).toBeNull();
+      expect(env.sdk.annotations.getActiveTool()).toBeNull();
+      expect(events.length).toBe(3);
+      expect(env.stage.querySelector('button[data-xcad-cmd="pan"]')!.classList.contains('is-active')).toBe(
+        true,
+      );
+      expect(
+        env.stage.querySelector('button[data-xcad-cmd="annotations"]')!.classList.contains('is-active'),
+      ).toBe(false);
+      expect(env.stage.getAttribute('data-xcad-cursor')).toBe('grab');
     } finally {
       env.cleanup();
     }

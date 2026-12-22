@@ -635,10 +635,35 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await page.getByTestId('btn-close-bookmarks').click();
     await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
 
-    // 8. Issue 3: Clicking or keyboard-focusing tool-markup then pressing Escape returns to 平移
-    // with ZERO lingering :focus-visible outline ring on the left rail button.
+    // 8. Issue 3 & PR #67 cloud double-click-near-start regression:
+    // Double-clicking within 14px of rev-cloud-poly start vertex commits 1 cloud and suppresses trailing click so 0 draft remains;
+    // Closing MarkupToolSubPanel via × (no 完成批注 button) returns to 平移.
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByTestId('btn-markup-done').click();
+    await page.getByTestId('markup-tool-rev-cloud-poly').click();
+    const beforeCloudCount = Number(
+      await page.getByTestId('markup-subpanel-ledger-count').textContent(),
+    );
+    await page.mouse.click(520, 320);
+    await page.mouse.click(640, 320);
+    await page.mouse.click(640, 420);
+    await expect(page.getByTestId('markup-step-hint')).toHaveText(
+      '依次点击云线顶点，双击或回起点闭合结束',
+    );
+    await page.mouse.dblclick(528, 320);
+    await expect(page.getByTestId('markup-subpanel-ledger-count')).toHaveText(
+      String(beforeCloudCount + 1),
+    );
+    await expect(page.getByTestId('markup-step-hint')).toHaveText(
+      '按住拖动绘制云线（回起点闭合），或依次点击顶点',
+    );
+    await page.getByTestId('btn-markup-undo').click();
+    await expect(page.getByTestId('markup-subpanel-ledger-count')).toHaveText(
+      String(beforeCloudCount),
+    );
+    await expect(page.getByTestId('btn-markup-done')).toHaveCount(0);
+    await page.getByTestId('btn-markup-subpanel-collapse').click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('markup-list-panel')).toHaveCount(0);
     await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
     const markupBtn = page.getByTestId('tool-markup');
     await markupBtn.click();
