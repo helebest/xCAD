@@ -148,7 +148,7 @@ describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
     ]);
     expect(detail.docId).toBe('doc-xhr');
 
-    // In-flight abort cancels XHR and rejects with AbortError
+    // In-flight abort BEFORE upload finishes cancels XHR and rejects with AbortError
     class HangingXhr extends FakeXhr {
       override send() {
         // Stay pending until aborted
@@ -164,6 +164,69 @@ describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
     ac.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
     expect((activeXhr as FakeXhr | null)?.aborted).toBe(true);
+
+    // Abort AFTER upload body has been sent (Stage B server conversion) MUST NOT abort XHR,
+    // allowing 201 Created DrawingDetailDto to resolve so callers can DELETE the staged docId.
+    class ServerConvertingXhr {
+      status = 0;
+      responseText = '';
+      aborted = false;
+      upload: {
+        onprogress: ((ev: ProgressEvent) => void) | null;
+        onload: (() => void) | null;
+      } = { onprogress: null, onload: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open() {
+        activeStageBXhr = this;
+      }
+      setRequestHeader() {}
+      send() {
+        this.upload.onprogress?.({
+          lengthComputable: true,
+          loaded: 100,
+          total: 100,
+        } as ProgressEvent);
+        this.upload.onload?.();
+      }
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+    }
+    let activeStageBXhr: ServerConvertingXhr | null = null;
+    vi.stubGlobal('XMLHttpRequest', ServerConvertingXhr);
+    const acStageB = new AbortController();
+    const pendingStageB = client.uploadDrawingWithAssets(new Blob(['hello']), 'stage-b.dxf', [], {
+      signal: acStageB.signal,
+      onUploadProgress: () => {},
+    });
+    expect(activeStageBXhr).not.toBeNull();
+    acStageB.abort();
+    expect((activeStageBXhr as ServerConvertingXhr | null)?.aborted).toBe(false);
+    // Simulate server finishing conversion and returning 201 Created.
+    (activeStageBXhr as ServerConvertingXhr).status = 201;
+    (activeStageBXhr as ServerConvertingXhr).responseText = JSON.stringify(
+      makeDetail('doc-late-rollback'),
+    );
+    (activeStageBXhr as ServerConvertingXhr).onload?.();
+    const lateDetail = await pendingStageB;
+    expect(lateDetail.docId).toBe('doc-late-rollback');
+    expect(acStageB.signal.aborted).toBe(true);
+
+    // Abort AFTER upload body sent + server returns 400 (nothing persisted) -> rejects AbortError
+    const acStageBErr = new AbortController();
+    const pendingStageBErr = client.uploadDrawingWithAssets(new Blob(['hello']), 'bad.dxf', [], {
+      signal: acStageBErr.signal,
+      onUploadProgress: () => {},
+    });
+    acStageBErr.abort();
+    (activeStageBXhr as ServerConvertingXhr).status = 400;
+    (activeStageBXhr as ServerConvertingXhr).responseText = JSON.stringify({ message: 'bad dxf' });
+    (activeStageBXhr as ServerConvertingXhr).onload?.();
+    await expect(pendingStageBErr).rejects.toMatchObject({ name: 'AbortError' });
 
     client.dispose();
   });

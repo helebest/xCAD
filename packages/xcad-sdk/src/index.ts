@@ -566,24 +566,21 @@ export class XCadClient {
       return new Promise<DrawingDetailDto>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         let settled = false;
-        const cleanup = () => {
+        let uploadBodySent = false;
+        const finish = (err: Error | null, detail?: DrawingDetailDto) => {
+          if (settled) return;
+          settled = true;
           signal?.removeEventListener('abort', onAbort);
-        };
-        const finishReject = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(err);
-        };
-        const finishResolve = (detail: DrawingDetailDto) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve(detail);
+          if (err) reject(err);
+          else resolve(detail!);
         };
         const onAbort = () => {
+          if (uploadBodySent) {
+            // Request body already reached server; let 201 response arrive so callers can DELETE docId.
+            return;
+          }
           xhr.abort();
-          finishReject(createAbortError());
+          finish(createAbortError());
         };
         signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -594,23 +591,37 @@ export class XCadClient {
         if (xhr.upload) {
           xhr.upload.onprogress = (ev: ProgressEvent) => {
             const total = ev.lengthComputable && ev.total > 0 ? ev.total : approxTotalBytes;
+            if (ev.lengthComputable && ev.total > 0 && ev.loaded >= ev.total) {
+              uploadBodySent = true;
+            }
             onUploadProgress(ev.loaded, total);
           };
+          xhr.upload.onload = () => {
+            uploadBodySent = true;
+          };
         }
-        xhr.onabort = () => {
-          finishReject(createAbortError());
-        };
-        xhr.onerror = () => {
-          finishReject(new Error('Failed to convert drawing (network error)'));
-        };
+        xhr.onabort = () => finish(createAbortError());
+        xhr.onerror = () =>
+          finish(
+            signal?.aborted
+              ? createAbortError()
+              : new Error('Failed to convert drawing (network error)'),
+          );
         xhr.onload = () => {
           if (xhr.status >= 200 && xhr.status < 300) {
             try {
-              const parsed = JSON.parse(xhr.responseText) as DrawingDetailDto;
-              finishResolve(parsed);
+              finish(null, JSON.parse(xhr.responseText) as DrawingDetailDto);
             } catch {
-              finishReject(new Error(`Invalid drawing response payload (HTTP ${xhr.status})`));
+              finish(
+                signal?.aborted
+                  ? createAbortError()
+                  : new Error(`Invalid drawing response payload (HTTP ${xhr.status})`),
+              );
             }
+            return;
+          }
+          if (signal?.aborted) {
+            finish(createAbortError());
             return;
           }
           let msg = `Failed to convert drawing (HTTP ${xhr.status})`;
@@ -622,7 +633,7 @@ export class XCadClient {
           } catch {
             // Fallback to status message above.
           }
-          finishReject(new Error(msg));
+          finish(new Error(msg));
         };
         xhr.send(form);
       });
