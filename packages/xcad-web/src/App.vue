@@ -197,7 +197,9 @@ import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
 import UploadDrawingDialog, {
+  type ConfirmedUploadedDrawing,
   type UploadFileOutcome,
+  type UploadFileProgressOptions,
 } from './components/UploadDrawingDialog.vue';
 import XCadLogo from './components/XCadLogo.vue';
 import { Button, IconButton } from './components/ui/button';
@@ -217,6 +219,8 @@ import {
 } from './file-grouping';
 import {
   mergeLibraryDrawings,
+  pickPreferredThumbnailLayout,
+  resolveLibraryThumbnailSrc,
   type LibraryDrawingItem,
 } from './lib/drawing-library-store';
 import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
@@ -246,6 +250,8 @@ import { SNAP_KIND_LABELS, SNAP_MASK_RECOMMENDED, drawSnapReticle } from './snap
 const THEME_STORAGE_KEY = 'xcad-color-scheme';
 const THUMB_WIDTH = 256;
 const THUMB_HEIGHT = 192;
+const UPLOAD_THUMB_WIDTH = 320;
+const UPLOAD_THUMB_HEIGHT = 200;
 
 const props = defineProps<{
   client?: XCadClient;
@@ -341,6 +347,13 @@ const inFlightSearchLoads = new Map<string, Promise<boolean>>();
 const completedThumbnailScenes = new Set<string>();
 const closedDocIds = new Set<string>();
 const thumbnailsBySceneKey = ref<Record<string, string>>({});
+const persistedThumbnailsByDocId = ref<Record<string, string>>({});
+const persistedThumbnailSourceUrlByDocId = new Map<string, string>();
+const persistedThumbnailObjectUrls = new Set<string>();
+const inFlightPersistedThumbnailUrls = new Map<string, string>();
+const stagedUploadedThumbUrlByDocId = new Map<string, string>();
+let offscreenThumbSeq = 0;
+let offscreenThumbChain: Promise<void> = Promise.resolve();
 
 // UI overlays & display parameters
 const activeView = ref<ActiveAppView>(
@@ -371,7 +384,6 @@ let libraryFetchSeq = 0;
 let embedSessionEpoch = 0;
 let embedAuthTransitionPromise: Promise<void> | null = null;
 let uploadDialogSessionEpoch = 0;
-let uploadDialogCancelSeq = 0;
 const embedSessionKey = ref<number>(0);
 let viewNavSeq = 0;
 type ActiveWorkbenchPanel =
@@ -7144,6 +7156,328 @@ function thumbnailResultToDataUrl(result: ThumbnailBitmapResult): string | null 
   }
 }
 
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+  try {
+    const mime = match[1] ?? 'image/png';
+    const binary = atob(match[2] ?? '');
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+async function thumbnailResultToPng(
+  result: ThumbnailBitmapResult,
+): Promise<{ dataUrl: string; blob: Blob } | null> {
+  if (typeof document === 'undefined') {
+    result.bitmap?.close();
+    return null;
+  }
+  const offscreen = document.createElement('canvas');
+  offscreen.width = Math.max(1, result.width || UPLOAD_THUMB_WIDTH);
+  offscreen.height = Math.max(1, result.height || UPLOAD_THUMB_HEIGHT);
+  const ctx = offscreen.getContext('2d');
+  if (!ctx) {
+    result.bitmap?.close();
+    return null;
+  }
+  ctx.clearRect(0, 0, offscreen.width, offscreen.height);
+  if (result.bitmap) {
+    ctx.drawImage(result.bitmap, 0, 0, offscreen.width, offscreen.height);
+    result.bitmap.close();
+  } else if (result.imageData && typeof ImageData !== 'undefined') {
+    const imgData =
+      result.imageData instanceof ImageData
+        ? result.imageData
+        : new ImageData(
+            new Uint8ClampedArray(result.imageData.data),
+            result.imageData.width,
+            result.imageData.height,
+          );
+    ctx.putImageData(imgData, 0, 0);
+  } else {
+    return null;
+  }
+  let dataUrl: string;
+  try {
+    dataUrl = offscreen.toDataURL('image/png');
+  } catch {
+    return null;
+  }
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+    return null;
+  }
+  const blob = await new Promise<Blob | null>((resolve) => {
+    if (typeof offscreen.toBlob !== 'function') {
+      resolve(null);
+      return;
+    }
+    try {
+      offscreen.toBlob((out) => resolve(out), 'image/png');
+    } catch {
+      resolve(null);
+    }
+  });
+  const resolvedBlob = blob ?? dataUrlToBlob(dataUrl);
+  if (!resolvedBlob) return null;
+  return { dataUrl, blob: resolvedBlob };
+}
+
+function enqueueOffscreenThumbRender<T>(task: () => Promise<T>): Promise<T> {
+  const next = offscreenThumbChain.then(task, task);
+  offscreenThumbChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+function revokePersistedThumbnailUrl(url: string | undefined): void {
+  if (url && persistedThumbnailObjectUrls.has(url)) {
+    persistedThumbnailObjectUrls.delete(url);
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }
+}
+
+function clearAllPersistedThumbnails(): void {
+  for (const url of persistedThumbnailObjectUrls) {
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }
+  persistedThumbnailObjectUrls.clear();
+  persistedThumbnailSourceUrlByDocId.clear();
+  inFlightPersistedThumbnailUrls.clear();
+  stagedUploadedThumbUrlByDocId.clear();
+  persistedThumbnailsByDocId.value = {};
+}
+
+function seedPersistedThumbnail(
+  docId: string,
+  dataUrl: string,
+  serverThumbUrl?: string | null,
+): void {
+  const prevUrl = persistedThumbnailsByDocId.value[docId];
+  if (prevUrl && prevUrl !== dataUrl) {
+    revokePersistedThumbnailUrl(prevUrl);
+  }
+  if (serverThumbUrl) {
+    persistedThumbnailSourceUrlByDocId.set(docId, serverThumbUrl);
+  }
+  persistedThumbnailsByDocId.value = {
+    ...persistedThumbnailsByDocId.value,
+    [docId]: dataUrl,
+  };
+}
+
+function syncPersistedLibraryThumbnails(
+  summaries: readonly DrawingSummaryDto[],
+  sessionEpoch: number,
+): void {
+  if (
+    componentUnmounted ||
+    client.isDisposed() ||
+    typeof client.fetchDrawingThumbnailBlob !== 'function' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
+
+  const activeServerUrlByDoc = new Map<string, string | null>();
+  for (const summary of summaries) {
+    const rawUrl = summary.thumbnailUrl?.trim();
+    activeServerUrlByDoc.set(summary.docId, rawUrl && rawUrl.length > 0 ? rawUrl : null);
+  }
+
+  // Revoke stale cloud Object URLs for drawings removed or cleared on server
+  let pruned = false;
+  const nextMap = { ...persistedThumbnailsByDocId.value };
+  for (const [docId, sourceUrl] of Array.from(persistedThumbnailSourceUrlByDocId.entries())) {
+    const latestUrl = activeServerUrlByDoc.get(docId);
+    if (!latestUrl) {
+      if (persistedThumbnailObjectUrls.has(nextMap[docId] ?? '')) {
+        revokePersistedThumbnailUrl(nextMap[docId]);
+        delete nextMap[docId];
+        pruned = true;
+      }
+      persistedThumbnailSourceUrlByDocId.delete(docId);
+    } else if (latestUrl !== sourceUrl) {
+      // Updated thumbnail version will be fetched below
+      persistedThumbnailSourceUrlByDocId.delete(docId);
+    }
+  }
+  if (pruned) {
+    persistedThumbnailsByDocId.value = nextMap;
+  }
+
+  for (const summary of summaries) {
+    const thumbUrl = activeServerUrlByDoc.get(summary.docId);
+    if (!thumbUrl) continue;
+    if (
+      persistedThumbnailSourceUrlByDocId.get(summary.docId) === thumbUrl &&
+      persistedThumbnailsByDocId.value[summary.docId]
+    ) {
+      continue;
+    }
+    if (inFlightPersistedThumbnailUrls.get(summary.docId) === thumbUrl) {
+      continue;
+    }
+
+    const docId = summary.docId;
+    inFlightPersistedThumbnailUrls.set(docId, thumbUrl);
+    void client
+      .fetchDrawingThumbnailBlob(thumbUrl)
+      .then((blob) => {
+        if (
+          componentUnmounted ||
+          sessionEpoch !== embedSessionEpoch ||
+          client.isDisposed() ||
+          inFlightPersistedThumbnailUrls.get(docId) !== thumbUrl
+        ) {
+          return;
+        }
+        const objectUrl = URL.createObjectURL(blob);
+        persistedThumbnailObjectUrls.add(objectUrl);
+        const prevUrl = persistedThumbnailsByDocId.value[docId];
+        if (prevUrl && prevUrl !== objectUrl) {
+          revokePersistedThumbnailUrl(prevUrl);
+        }
+        persistedThumbnailSourceUrlByDocId.set(docId, thumbUrl);
+        persistedThumbnailsByDocId.value = {
+          ...persistedThumbnailsByDocId.value,
+          [docId]: objectUrl,
+        };
+      })
+      .catch(() => {
+        // Leave placeholder cleanly if thumbnail fetch fails
+      })
+      .finally(() => {
+        if (inFlightPersistedThumbnailUrls.get(docId) === thumbUrl) {
+          inFlightPersistedThumbnailUrls.delete(docId);
+        }
+      });
+  }
+}
+
+async function generateAndPersistDrawingThumbnail(
+  detail: DrawingDetailDto,
+  signal: AbortSignal,
+  onProgress?: (percent: number) => void,
+): Promise<string | null> {
+  const sessionEpoch = uploadDialogSessionEpoch;
+  if (
+    signal.aborted ||
+    componentUnmounted ||
+    client.isDisposed() ||
+    sessionEpoch !== embedSessionEpoch
+  ) {
+    return null;
+  }
+  const preferredLayout = pickPreferredThumbnailLayout(detail.layouts);
+  if (!preferredLayout || !viewer || viewer.isDisposed()) {
+    return null;
+  }
+
+  onProgress?.(15);
+  const xcfBuffer = await client.fetchLayoutXcf(preferredLayout.xcfUrl, 20, signal);
+  if (
+    signal.aborted ||
+    componentUnmounted ||
+    client.isDisposed() ||
+    sessionEpoch !== embedSessionEpoch ||
+    !viewer ||
+    viewer.isDisposed()
+  ) {
+    return null;
+  }
+
+  onProgress?.(45);
+  const tempSceneKey = `__thumb_staging_${detail.docId}_${Date.now()}_${++offscreenThumbSeq}__`;
+  const encoded = await enqueueOffscreenThumbRender(async () => {
+    if (
+      signal.aborted ||
+      componentUnmounted ||
+      client.isDisposed() ||
+      sessionEpoch !== embedSessionEpoch ||
+      !viewer ||
+      viewer.isDisposed()
+    ) {
+      return null;
+    }
+    try {
+      await viewer.loadSceneBuffer(tempSceneKey, xcfBuffer, {
+        docId: detail.docId,
+        ...(detail.revId ? { revId: detail.revId } : {}),
+        layoutId: preferredLayout.layoutId,
+        ...(preferredLayout.encoderVersion !== undefined
+          ? { encoderVersion: preferredLayout.encoderVersion }
+          : {}),
+        ...(preferredLayout.etag ? { etag: preferredLayout.etag } : {}),
+        ...(preferredLayout.layoutGeneration !== undefined
+          ? { layoutGeneration: preferredLayout.layoutGeneration }
+          : {}),
+        ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
+        client,
+        activate: false,
+      });
+      if (
+        signal.aborted ||
+        componentUnmounted ||
+        client.isDisposed() ||
+        sessionEpoch !== embedSessionEpoch ||
+        !viewer ||
+        viewer.isDisposed()
+      ) {
+        return null;
+      }
+      onProgress?.(70);
+      const bitmapResult = await viewer.renderThumbnailToBitmap(
+        UPLOAD_THUMB_WIDTH,
+        UPLOAD_THUMB_HEIGHT,
+        tempSceneKey,
+      );
+      if (signal.aborted) {
+        bitmapResult.bitmap?.close();
+        return null;
+      }
+      return await thumbnailResultToPng(bitmapResult);
+    } finally {
+      if (viewer && !viewer.isDisposed()) {
+        viewer.closeScene(tempSceneKey);
+      }
+    }
+  });
+
+  if (
+    signal.aborted ||
+    componentUnmounted ||
+    client.isDisposed() ||
+    sessionEpoch !== embedSessionEpoch ||
+    !encoded
+  ) {
+    return null;
+  }
+
+  onProgress?.(90);
+  if (typeof client.uploadDrawingThumbnail === 'function') {
+    const uploaded = await client.uploadDrawingThumbnail(detail.docId, encoded.blob, signal);
+    if (!signal.aborted && uploaded?.thumbnailUrl) {
+      stagedUploadedThumbUrlByDocId.set(detail.docId, uploaded.thumbnailUrl);
+    }
+  }
+  onProgress?.(100);
+  return encoded.dataUrl;
+}
+
 async function refreshSceneThumbnail(sceneKey: string): Promise<void> {
   if (!viewer || viewer.isDisposed() || !loadedSceneKeys.has(sceneKey)) return;
   try {
@@ -8066,7 +8400,12 @@ const libraryItems = computed<LibraryDrawingItem[]>(() =>
     serverSummaries: serverDrawingSummaries.value,
     sessionDrawings: drawings.value,
     activeDocId: activeDocId.value,
-    getThumbnail: (_docId, sessionDoc) => (sessionDoc ? getLibraryDocThumbnail(sessionDoc) : null),
+    getThumbnail: (docId, sessionDoc) =>
+      resolveLibraryThumbnailSrc(
+        docId,
+        sessionDoc ? getLibraryDocThumbnail(sessionDoc) : null,
+        persistedThumbnailsByDocId.value,
+      ),
     getAnnotationCount: (docId) => annotationCountByDocId.value[docId] ?? null,
   }),
 );
@@ -8137,6 +8476,7 @@ async function refreshLibraryDrawings(): Promise<void> {
     const list = await client.listDrawings();
     if (seq !== libraryFetchSeq || sessionEpoch !== embedSessionEpoch) return;
     serverDrawingSummaries.value = Array.isArray(list) ? list : [];
+    syncPersistedLibraryThumbnails(serverDrawingSummaries.value, sessionEpoch);
   } catch (err) {
     if (seq !== libraryFetchSeq || sessionEpoch !== embedSessionEpoch) return;
     libraryLoadError.value = err instanceof Error ? err.message : String(err);
@@ -8158,11 +8498,13 @@ async function refreshLibraryDrawings(): Promise<void> {
 async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
+  options?: UploadFileProgressOptions,
 ): Promise<UploadFileOutcome> {
   const sessionEpoch = uploadDialogSessionEpoch;
-  const cancelSeq = uploadDialogCancelSeq;
-  if (!(await isUploadSessionAlive(sessionEpoch)) || cancelSeq !== uploadDialogCancelSeq) {
-    throw new Error('会话已切换或已取消上传');
+  if (!(await isUploadSessionAlive(sessionEpoch)) || options?.signal.aborted) {
+    const abortErr = new Error('会话已切换或已取消上传');
+    abortErr.name = 'AbortError';
+    throw abortErr;
   }
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
     maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
@@ -8174,26 +8516,28 @@ async function handleUploadSingleFromDialog(
     file,
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
+    options
+      ? {
+          signal: options.signal,
+          onUploadProgress: options.onUploadProgress,
+        }
+      : undefined,
   );
   if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
-    throw new Error('会话已切换，上传结果已取消');
+    const abortErr = new Error('会话已切换，上传结果已取消');
+    abortErr.name = 'AbortError';
+    throw abortErr;
   }
   const createdRevId = detail.revId ?? undefined;
-  // Always reconcile a drawing that already committed on the server (even if user clicked 取消上传
-  // mid-flight) so session & library stay truthful without sending any remaining companion chunks.
-  closedDocIds.delete(detail.docId);
-  upsertDrawing(detail);
-
   const failedCompanionFiles: File[] = [];
   let companionWarning: string | undefined;
 
   for (let i = 0; i < extraImageChunks.length; i += 1) {
     if (
       !(await isUploadSessionAlive(sessionEpoch)) ||
-      cancelSeq !== uploadDialogCancelSeq ||
-      closedDocIds.has(detail.docId)
+      options?.signal.aborted
     ) {
-      if (cancelSeq !== uploadDialogCancelSeq && sessionEpoch === embedSessionEpoch) {
+      if (options?.signal.aborted && sessionEpoch === embedSessionEpoch) {
         companionWarning = '剩余关联配图上传已取消，可通过「补传配图」重试';
         for (let j = i; j < extraImageChunks.length; j += 1) {
           for (const item of extraImageChunks[j]!) {
@@ -8209,7 +8553,6 @@ async function handleUploadSingleFromDialog(
       if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
         break;
       }
-      await syncUpdatedCompanionDetail(detail);
     } catch (err) {
       if (sessionEpoch !== embedSessionEpoch) break;
       const reason = err instanceof Error ? err.message : String(err);
@@ -8224,13 +8567,52 @@ async function handleUploadSingleFromDialog(
       break;
     }
   }
-  if (
-    (cancelSeq !== uploadDialogCancelSeq || !uploadDialogOpen.value) &&
-    sessionEpoch === embedSessionEpoch &&
-    !componentUnmounted &&
-    !client.isDisposed()
-  ) {
-    void refreshLibraryDrawings();
+  return {
+    detail,
+    ...(failedCompanionFiles.length > 0 ? { failedCompanionFiles } : {}),
+    ...(companionWarning ? { companionWarning } : {}),
+  };
+}
+
+async function handleUploadCompanionFromDialog(
+  docId: string,
+  companionRasters: File[],
+  revId?: string,
+  signal?: AbortSignal,
+): Promise<UploadFileOutcome> {
+  const sessionEpoch = uploadDialogSessionEpoch;
+  if (!(await isUploadSessionAlive(sessionEpoch)) || signal?.aborted) {
+    const abortErr = new Error('会话已切换或已取消上传');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  const chunks = chunkCompanionImageUploads(companionRasters, undefined, {
+    maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+  });
+  let detail: DrawingDetailDto | null = null;
+  const failedCompanionFiles: File[] = [];
+  let companionWarning: string | undefined;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    if (!(await isUploadSessionAlive(sessionEpoch)) || signal?.aborted) {
+      break;
+    }
+    const chunk = chunks[i]!;
+    try {
+      detail = await client.uploadCompanionImages(docId, chunk, revId);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      companionWarning = `部分关联配图上传失败（${reason}）`;
+      for (let j = i; j < chunks.length; j += 1) {
+        for (const item of chunks[j]!) {
+          if (item.file instanceof File) failedCompanionFiles.push(item.file);
+        }
+      }
+      break;
+    }
+  }
+  if (!detail) {
+    throw new Error(companionWarning ?? '关联配图上传失败');
   }
   return {
     detail,
@@ -8239,12 +8621,44 @@ async function handleUploadSingleFromDialog(
   };
 }
 
-function handleDialogUploaded(_details: DrawingDetailDto[]): void {
-  void refreshLibraryDrawings();
+async function handleDiscardStagedDrawing(docId: string): Promise<void> {
+  stagedUploadedThumbUrlByDocId.delete(docId);
+  if (
+    !docId ||
+    uploadDialogSessionEpoch !== embedSessionEpoch ||
+    componentUnmounted ||
+    client.isDisposed() ||
+    typeof client.deleteDrawing !== 'function'
+  ) {
+    return;
+  }
+  try {
+    await client.deleteDrawing(docId);
+  } catch {
+    // Best-effort server rollback for unconfirmed staged drawing
+  }
 }
 
-function handleOpenUploadedFromDialog(detail: DrawingDetailDto): void {
-  void selectDrawing(detail);
+function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): void {
+  if (uploadDialogSessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+    return;
+  }
+  for (const outcome of outcomes) {
+    const docId = outcome.detail.docId;
+    const serverThumbUrl =
+      stagedUploadedThumbUrlByDocId.get(docId) ?? outcome.detail.thumbnailUrl ?? null;
+    stagedUploadedThumbUrlByDocId.delete(docId);
+    if (outcome.thumbnailDataUrl) {
+      seedPersistedThumbnail(docId, outcome.thumbnailDataUrl, serverThumbUrl);
+    }
+  }
+  uploadDialogOpen.value = false;
+  pendingUploadDialogFiles.value = [];
+  if (activeView.value !== 'library') {
+    handleSetActiveView('library');
+  } else {
+    void refreshLibraryDrawings();
+  }
 }
 
 function cancelPendingLibraryColdOpen(): void {
@@ -8263,10 +8677,6 @@ function handleOpenUploadDialog(): void {
   cancelPendingLibraryColdOpen();
   uploadDialogSessionEpoch = embedSessionEpoch;
   uploadDialogOpen.value = true;
-}
-
-function handleCancelActiveUploadDialog(): void {
-  uploadDialogCancelSeq += 1;
 }
 
 function handleSetActiveView(next: ActiveAppView): void {
@@ -9530,6 +9940,7 @@ async function handleSerializedEmbedInit(
           isLoadingDrawing.value = false;
           libraryFetchSeq += 1;
           serverDrawingSummaries.value = [];
+          clearAllPersistedThumbnails();
           libraryLoading.value = false;
           libraryLoadError.value = null;
           libraryOpeningReqId = null;
@@ -10348,6 +10759,7 @@ onUnmounted(() => {
   collabClient?.dispose();
   collabClient = null;
   snapshotBlobCache.dispose();
+  clearAllPersistedThumbnails();
   markupManager.dispose();
   window.removeEventListener('keydown', handleWindowKeyDown);
   window.removeEventListener('keyup', handleWindowKeyUp);
@@ -10691,10 +11103,13 @@ onUnmounted(() => {
       @refresh="refreshLibraryDrawings"
     />
 
-    <!-- v2.0.0 Add Drawing Modal Dialog (PR 2) -->
+    <!-- v2.0.0 Add Drawing Modal Dialog (Stitch v2) -->
     <UploadDrawingDialog
       :open="uploadDialogOpen"
       :upload-file="handleUploadSingleFromDialog"
+      :upload-companion-images="handleUploadCompanionFromDialog"
+      :generate-thumbnail="generateAndPersistDrawingThumbnail"
+      :discard-staged-drawing="handleDiscardStagedDrawing"
       :initial-files="pendingUploadDialogFiles"
       :source-view="activeView"
       @close="
@@ -10702,10 +11117,7 @@ onUnmounted(() => {
         pendingUploadDialogFiles = [];
       "
       @consumed-initial-files="pendingUploadDialogFiles = []"
-      @go-library="handleSetActiveView('library')"
-      @uploaded="handleDialogUploaded"
-      @open-uploaded="handleOpenUploadedFromDialog"
-      @cancel-upload="handleCancelActiveUploadDialog"
+      @confirm="handleConfirmUploadedDrawings"
     />
 
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->

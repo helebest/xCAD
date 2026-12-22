@@ -820,9 +820,21 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
     });
   });
 
-  describe('Slice 6: Library file drop -> UploadDrawingDialog & conflict-banner view guard (F13)', () => {
-    it('opens UploadDrawingDialog pre-populated with dropped files when dropping on DrawingLibraryView without auto-jumping to workbench', async () => {
+  describe('Slice 6: Library file drop -> UploadDrawingDialog staged auto-upload & rollback (F13)', () => {
+    it('opens UploadDrawingDialog on DrawingLibraryView drop, auto-uploads in staged isolation without jumping to workbench, and rolls back on cancel', async () => {
       let uploadPosts = 0;
+      const deletedDocIds: string[] = [];
+      const droppedDetail = {
+        docId: 'doc-dropped-staged',
+        title: 'dropped-library-sheet.dxf',
+        revId: 'rev-dropped-1',
+        revNo: 1,
+        sourceSha256: 'sha-dropped',
+        sourceFormat: 'dxf',
+        status: 'ready',
+        createdAtMs: 1_700_000_000_000,
+        layouts: [],
+      };
       const client = new XCadClient({
         baseUrl: 'http://127.0.0.1:8090',
         fetchImpl: async (input, init) => {
@@ -835,7 +847,14 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           }
           if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
             uploadPosts += 1;
-            return new Response(JSON.stringify({ docId: 'unexpected' }), { status: 201 });
+            return new Response(JSON.stringify(droppedDetail), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-dropped-staged') && init?.method === 'DELETE') {
+            deletedDocIds.push('doc-dropped-staged');
+            return new Response(null, { status: 204 });
           }
           if (url.endsWith('/api/v1/drawings')) {
             return new Response(JSON.stringify([]), {
@@ -866,11 +885,20 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain(
           'dropped-library-sheet.dxf',
         );
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('解析完成');
       });
 
-      // Must NOT silently upload or force-jump to workbench
-      expect(uploadPosts).toBe(0);
+      // Staged auto-upload runs inside dialog without polluting library rows or force-jumping to workbench
+      expect(uploadPosts).toBe(1);
       expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="library-row-doc-dropped-staged"]').exists()).toBe(false);
+
+      // Clicking 取消 rolls back staged docId via DELETE and closes modal
+      await wrapper.get('[data-testid="btn-cancel-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(deletedDocIds).toEqual(['doc-dropped-staged']);
+        expect(wrapper.find('[data-testid="upload-drawing-dialog"][open]').exists()).toBe(false);
+      });
 
       wrapper.unmount();
       client.dispose();
@@ -1105,8 +1133,9 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
     });
   });
 
-  describe('Slice 8: Unified empty-prompt (+ 添加图纸) & UploadDrawingDialog sourceView adaptation', () => {
-    it('shows 添加 DWG、DXF、DWS 或 DWT 图纸开始审阅 + 添加图纸 CTA opening UploadDrawingDialog(sourceView="workbench") with 前往图纸库 / 立即打开审阅 post-upload actions', async () => {
+  describe('Slice 8: Unified empty-prompt (+ 添加图纸) & Stitch v2 确认 unconditionally lands in 图纸库', () => {
+    it('shows 添加 DWG、DXF、DWS 或 DWT 图纸开始审阅 + 添加图纸 CTA, auto-uploads in UploadDrawingDialog, and clicking 确认 unconditionally lands in 图纸库', async () => {
+      let uploaded = false;
       const uploadedDetail = {
         docId: 'doc-uploaded-wb',
         title: 'wb-upload-sheet.dxf',
@@ -1136,13 +1165,25 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         fetchImpl: async (input, init) => {
           const url = String(input);
           if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+            uploaded = true;
             return new Response(JSON.stringify(uploadedDetail), {
               status: 201,
               headers: { 'Content-Type': 'application/json' },
             });
           }
           if (url.endsWith('/api/v1/drawings')) {
-            return new Response(JSON.stringify([]), {
+            const list = uploaded
+              ? [
+                  {
+                    docId: 'doc-uploaded-wb',
+                    title: 'wb-upload-sheet.dxf',
+                    latestRevId: 'rev-1',
+                    createdAtMs: 1_700_000_000_000,
+                    updatedAtMs: 1_700_000_000_000,
+                  },
+                ]
+              : [];
+            return new Response(JSON.stringify(list), {
               status: 200,
               headers: { 'Content-Type': 'application/json' },
             });
@@ -1169,7 +1210,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       await openBtn.trigger('click');
       expect(wrapper.find('[data-testid="upload-drawing-dialog"][open]').exists()).toBe(true);
 
-      // Queue & upload a DXF file
+      // Selecting a DXF file auto-uploads immediately and enables 确认
       const dialogInput = wrapper.get('[data-testid="upload-dialog-file-input"]')
         .element as HTMLInputElement;
       Object.defineProperty(dialogInput, 'files', {
@@ -1178,28 +1219,22 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       });
       await wrapper.get('[data-testid="upload-dialog-file-input"]').trigger('change');
       await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('解析完成');
         expect(
           (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
         ).toBe(false);
       });
+
+      // Zero legacy post-upload swap buttons
+      expect(wrapper.find('[data-testid="btn-go-library"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-open-first-uploaded"]').exists()).toBe(false);
+
+      // Clicking 确认 unconditionally closes dialog and switches to 图纸库 showing the committed drawing!
       await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
-
-      // Post-upload actions adapt for sourceView="workbench": 前往图纸库 + 立即打开审阅
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="btn-go-library"]').exists()).toBe(true);
-        expect(wrapper.get('[data-testid="btn-go-library"]').text()).toContain('前往图纸库');
-        expect(wrapper.get('[data-testid="btn-open-first-uploaded"]').text()).toContain(
-          '立即打开审阅',
-        );
-      });
-
-      // Clicking 立即打开审阅 loads the drawing and reveals full workbench chrome!
-      await wrapper.get('[data-testid="btn-open-first-uploaded"]').trigger('click');
-      await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(false);
-        expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
-        expect(wrapper.find('[data-testid="coord-readout"]').exists()).toBe(true);
-        expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="upload-drawing-dialog"][open]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="library-row-doc-uploaded-wb"]').exists()).toBe(true);
       });
 
       wrapper.unmount();

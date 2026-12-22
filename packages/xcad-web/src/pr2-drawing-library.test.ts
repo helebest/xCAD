@@ -239,7 +239,7 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
   });
 
   describe('UploadDrawingDialog.vue', () => {
-    it('validates <= 100 MB limit, disables unimplemented review metadata with 待实现, and uploads valid files through real handler', async () => {
+    it('validates <= 100 MB limit, omits unimplemented 待实现 metadata selects, auto-uploads valid files, and emits confirm payload on 确认', async () => {
       const uploadFile = vi.fn(async (file: File) => makeDetail(99, file.name));
       const wrapper = mount(UploadDrawingDialog, {
         props: {
@@ -248,15 +248,12 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
         },
       });
 
-      // Disabled metadata fields marked 待实现
-      const statusSel = wrapper.get('[data-testid="upload-initial-status-select"]');
-      const assigneeSel = wrapper.get('[data-testid="upload-assignee-select"]');
-      expect((statusSel.element as HTMLSelectElement).disabled).toBe(true);
-      expect(statusSel.attributes('title')).toContain('待实现');
-      expect((assigneeSel.element as HTMLSelectElement).disabled).toBe(true);
-      expect(assigneeSel.attributes('title')).toContain('待实现');
+      // Zero disabled 待实现 metadata selects
+      expect(wrapper.find('[data-testid="upload-initial-status-select"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="upload-assignee-select"]').exists()).toBe(false);
+      expect(wrapper.html()).not.toContain('待实现');
 
-      // Queue one valid DXF and one oversized (> 100 MB) DWG
+      // Queue one valid DXF and one oversized (> 100 MB) DWG -> valid DXF auto-uploads immediately
       const validFile = new File(['0\nEOF\n'], 'floor-plan-v1.dxf', { type: 'application/dxf' });
       const hugeFile = new File(['x'], 'oversized-site.dwg', { type: 'application/octet-stream' });
       Object.defineProperty(hugeFile, 'size', { value: 101 * 1024 * 1024 });
@@ -265,23 +262,32 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       Object.defineProperty(inputEl, 'files', { value: [validFile, hugeFile], configurable: true });
       await wrapper.get('[data-testid="upload-dialog-file-input"]').trigger('change');
 
-      expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('floor-plan-v1.dxf');
-      expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('100 MB');
-
-      // Submit valid files -> uploadFile called ONLY for valid file
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
       await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(1);
-        expect(wrapper.find('[data-testid="btn-open-first-uploaded"]').exists()).toBe(true);
+        const queueText = wrapper.get('[data-testid="upload-file-queue"]').text();
+        expect(queueText).toContain('floor-plan-v1.dxf');
+        expect(queueText).toContain('解析完成');
+        expect(queueText).toContain('100 MB');
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
       });
 
-      await wrapper.get('[data-testid="btn-open-first-uploaded"]').trigger('click');
-      expect(wrapper.emitted('openUploaded')?.[0]?.[0]).toMatchObject({ docId: 'doc-99' });
+      // Confirm emits committed outcome + close (no post-upload secondary button swap)
+      expect(wrapper.find('[data-testid="btn-open-first-uploaded"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      expect(wrapper.emitted('confirm')?.[0]?.[0]).toEqual([
+        {
+          detail: expect.objectContaining({ docId: 'doc-99' }),
+          thumbnailDataUrl: null,
+        },
+      ]);
+      expect(wrapper.emitted('close')).toHaveLength(1);
 
       wrapper.unmount();
     });
 
-    it('rejects >32 MB companion rasters, excludes unsupported .dwf, blocks close during upload, supports follow-up uploads after a completed batch, and guards async sniff on close', async () => {
+    it('rejects >32 MB companion rasters, excludes unsupported .dwf without 待实现 copy, keeps close enabled mid-upload, supports follow-up auto-uploads, and guards async sniff on close', async () => {
       let resolveFirstUpload!: (detail: DrawingDetailDto) => void;
       const firstUploadPromise = new Promise<DrawingDetailDto>((res) => {
         resolveFirstUpload = res;
@@ -295,12 +301,13 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
         props: { open: true, uploadFile },
       });
 
-      // Item 8: .dwf excluded from accept and marked 待实现 in helper copy
+      // .dwf excluded from accept and no 待实现 copy in dropzone
       const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
       expect(fileInput.attributes('accept')).not.toContain('.dwf');
-      expect(wrapper.get('[data-testid="upload-dropzone"]').text()).toContain('DWF 待实现');
+      expect(wrapper.get('[data-testid="upload-dropzone"]').text()).toContain('支持 DWG / DXF，最大 100 MB');
+      expect(wrapper.get('[data-testid="upload-dropzone"]').text()).not.toContain('待实现');
 
-      // Item 6: companion raster > 32 MiB rejected while <= 100 MiB CAD accepted
+      // Companion raster > 32 MiB rejected while <= 100 MiB CAD auto-uploads immediately
       const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
       const oversizedRaster = new File([pngHeader], 'huge-site.png', { type: 'image/png' });
       Object.defineProperty(oversizedRaster, 'size', { value: 33 * 1024 * 1024 });
@@ -310,39 +317,38 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       Object.defineProperty(inputEl, 'files', { value: [firstCad, oversizedRaster], configurable: true });
       await fileInput.trigger('change');
       await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(1);
         expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('32 MB');
       });
 
-      // Item 2: during upload, header close button is disabled and blocks close
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      // During upload, header close button remains enabled while 确认 stays disabled
       const closeBtn = wrapper.get('[data-testid="btn-close-upload-dialog"]').element as HTMLButtonElement;
-      expect(closeBtn.disabled).toBe(true);
-      await wrapper.get('[data-testid="upload-drawing-dialog"]').trigger('close');
-      expect(wrapper.emitted('close')).toBeUndefined();
+      expect(closeBtn.disabled).toBe(false);
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
 
-      // Finish first upload
+      // Finish first upload -> 确认 becomes enabled
       resolveFirstUpload(makeDetail(101, 'batch-one.dxf'));
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="btn-open-first-uploaded"]').exists()).toBe(true);
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
       });
-      expect(closeBtn.disabled).toBe(false);
 
-      // Item 4: queuing a new CAD file after a completed batch re-exposes 开始上传
+      // Adding a second CAD file in the same dialog session immediately auto-uploads it
       const secondCad = new File(['0\nEOF\n'], 'batch-two.dxf', { type: 'application/dxf' });
       Object.defineProperty(inputEl, 'files', { value: [secondCad], configurable: true });
       await fileInput.trigger('change');
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="btn-confirm-upload"]').exists()).toBe(true);
-        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
-          false,
-        );
-      });
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
-      await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(2);
+        expect(wrapper.get('[data-testid="upload-queue-heading"]').text()).toBe('待添加图纸：2');
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
       });
 
-      // Item 5: closing dialog while async sniff is pending discards stale files on reopen
+      // Closing dialog while async sniff is pending discards stale files on reopen
       let resolveSlowSlice!: (buf: ArrayBuffer) => void;
       const slowRaster = new File([pngHeader], 'slow-raster.png', { type: 'image/png' });
       Object.defineProperty(slowRaster, 'slice', {
@@ -413,17 +419,14 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
       const inputEl = fileInput.element as HTMLInputElement;
 
-      // Batch 1: cad1 + raster1 -> both become done
+      // Batch 1: cad1 + raster1 -> auto-uploads and both become done
       Object.defineProperty(inputEl, 'files', { value: [cad1, raster1], configurable: true });
       await fileInput.trigger('change');
       await vi.waitFor(() => {
-        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
-          false,
-        );
-      });
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
-      await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(1);
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
       });
       expect(uploadFile.mock.calls[0]?.[1]).toEqual([raster1]);
 
@@ -431,18 +434,10 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       Object.defineProperty(inputEl, 'files', { value: [cad2, raster2], configurable: true });
       await fileInput.trigger('change');
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="btn-confirm-upload"]').exists()).toBe(true);
-      });
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
-      await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(2);
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('分块上传超时');
       });
       expect(uploadFile.mock.calls[1]?.[1]).toEqual([raster2]);
-
-      // Partial companion failure surfaces inline warning on CAD + marks failed raster as 失败 inside modal queue
-      const queueText = wrapper.get('[data-testid="upload-file-queue"]').text();
-      expect(queueText).toContain('分块上传超时');
-      expect(queueText).toContain('失败');
 
       wrapper.unmount();
     });
@@ -471,24 +466,13 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       Object.defineProperty(inputEl, 'files', { value: [cadA, cadB, rasterR], configurable: true });
       await fileInput.trigger('change');
       await vi.waitFor(() => {
-        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
-          false,
-        );
-      });
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
-      await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(2);
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('corrupted sheet-b');
       });
 
-      // Because cadB failed, rasterR MUST remain queued -> uploading cadBRetry still includes [rasterR]!
+      // Because cadB failed, rasterR MUST remain queued -> adding cadBRetry still includes [rasterR]!
       Object.defineProperty(inputEl, 'files', { value: [cadBRetry], configurable: true });
       await fileInput.trigger('change');
-      await vi.waitFor(() => {
-        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
-          false,
-        );
-      });
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
       await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(3);
       });
@@ -497,7 +481,7 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       wrapper.unmount();
     });
 
-    it('rejects unsupported dropped files (.dwf/.pdf) with 不支持 while accepting disguised wrong-extension CAD files via magic sniff (R4 #5)', async () => {
+    it('rejects unsupported dropped files (.dwf/.pdf) with 不支持的文件格式 while accepting disguised wrong-extension CAD files via magic sniff (R4 #5)', async () => {
       const uploadFile = vi.fn(async (file: File) => makeDetail(350, file.name));
       const wrapper = mount(UploadDrawingDialog, {
         props: { open: true, uploadFile },
@@ -533,14 +517,9 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
 
       await vi.waitFor(() => {
         const text = wrapper.get('[data-testid="upload-file-queue"]').text();
-        expect(text).toContain('DWF 格式待实现');
         expect(text).toContain('不支持的文件格式');
-        expect(text).toContain('不支持');
+        expect(text).not.toContain('待实现');
         expect(text).toContain('wrong.png');
-      });
-
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
-      await vi.waitFor(() => {
         expect(uploadFile).toHaveBeenCalledTimes(1);
       });
       expect(uploadFile.mock.calls[0]?.[0]?.name).toBe('wrong.png');
@@ -1141,20 +1120,17 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
         await new Promise((r) => setTimeout(r, 5));
       }
 
-      // R4 #1: Start an upload under tenant-a via UploadDrawingDialog, then switch to tenant-b before POST resolves!
+      // R4 #1: Start an auto-upload under tenant-a via UploadDrawingDialog, then switch to tenant-b before POST resolves!
       await wrapper.get('[data-testid="btn-add-drawing"]').trigger('click');
       const uploadInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
       const cadA = new File(['0\nEOF\n'], 'tenant-a-leaked.dxf', { type: 'application/dxf' });
       Object.defineProperty(uploadInput.element, 'files', { value: [cadA], configurable: true });
       await uploadInput.trigger('change');
       await vi.waitFor(() => {
-        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
-          false,
-        );
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('tenant-a-leaked.dxf');
       });
-      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
 
-      // Switch embed session to tenant-b while tenant-a's POST is still pending
+      // Switch embed session to tenant-b while tenant-a's auto-upload POST is still pending
       window.dispatchEvent(
         new MessageEvent('message', {
           origin: window.location.origin,

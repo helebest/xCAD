@@ -14,6 +14,7 @@ const props = withDefaults(
     closeTestId?: string | undefined;
     closeDisabled?: boolean;
     closedBy?: 'any' | 'closerequest' | 'none';
+    headerClass?: string | undefined;
     class?: string | undefined;
   }>(),
   {
@@ -150,10 +151,13 @@ onUnmounted(() => {
     @cancel="handleNativeCancel"
     @close="handleNativeClose"
   >
-    <div class="flex items-center justify-between px-4 py-3 border-b border-border">
-      <h1 :id="titleId" class="m-0 text-title font-medium text-foreground">
-        {{ title }}
-      </h1>
+    <div :class="cn('flex items-center justify-between px-4 py-3 border-b border-border', props.headerClass)">
+      <div class="flex items-center gap-2 min-w-0">
+        <slot name="title-icon" />
+        <h1 :id="titleId" class="m-0 text-title font-medium text-foreground truncate">
+          {{ title }}
+        </h1>
+      </div>
       <form method="dialog" @submit="handleCloseFormSubmit">
         <button
           type="submit"

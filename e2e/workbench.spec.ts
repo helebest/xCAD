@@ -1102,4 +1102,96 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
 
     expect(pageErrors).toEqual([]);
   });
+
+  test('16. Stitch v2 Add Drawing modal: auto-upload + thumbnail persistence + cancel rollback + confirm lands in 图纸库', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 1024 });
+    await page.goto('/');
+    await expect(page.getByTestId('drawing-library-view')).toBeVisible();
+
+    // 1. Open 添加图纸 modal from 图纸库 -> verify Stitch v2 shell & zero 待实现
+    await page.getByTestId('btn-add-drawing').click();
+    const dialog = page.getByTestId('upload-drawing-dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog).not.toContainText('待实现');
+    await expect(page.getByTestId('upload-dropzone')).toContainText('拖拽图纸到此处，或点击上传');
+    await expect(page.getByTestId('upload-dropzone')).toContainText('支持 DWG / DXF，最大 100 MB');
+    await expect(page.getByTestId('btn-confirm-upload')).toBeDisabled();
+
+    // 2. Upload a DXF, wait for auto-upload + thumbnail -> 解析完成, then click 取消 -> zero ghost drawings on server!
+    const rollbackName = `rollback_modal_${Date.now()}.dxf`;
+    await page.getByTestId('upload-dialog-file-input').setInputFiles({
+      name: rollbackName,
+      mimeType: 'application/dxf',
+      buffer: buildDrawOrderDxf(),
+    });
+    await expect(page.getByTestId('upload-queue-heading')).toHaveText('待添加图纸：1');
+    await expect(page.getByTestId('upload-file-queue')).toContainText('解析完成', {
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('btn-confirm-upload')).toBeEnabled();
+
+    const deletePromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === 'DELETE' &&
+        res.url().includes('/api/v1/drawings/') &&
+        (res.status() === 204 || res.status() === 404),
+    );
+    await page.getByTestId('btn-cancel-upload').click();
+    await deletePromise;
+    await expect(dialog).not.toBeVisible();
+
+    const listAfterCancel = await page.evaluate(async () => {
+      const res = await fetch('/api/v1/drawings');
+      return (await res.json()) as Array<{ title: string }>;
+    });
+    expect(listAfterCancel.some((d) => d.title === rollbackName)).toBe(false);
+
+    // 3. Switch to empty 审阅台, open 添加图纸 from empty-prompt, upload DXF, click 确认 -> unconditionally lands in 图纸库 with persisted thumbnail!
+    await page.getByTestId('nav-tab-workbench').click();
+    await expect(page.getByTestId('empty-prompt')).toBeVisible();
+    await page.getByTestId('empty-open-btn').click();
+    await expect(dialog).toBeVisible();
+
+    const confirmName = `confirmed_thumb_${Date.now()}.dxf`;
+    await page.getByTestId('upload-dialog-file-input').setInputFiles({
+      name: confirmName,
+      mimeType: 'application/dxf',
+      buffer: buildMultiLayerDxf(),
+    });
+    await expect(page.getByTestId('upload-file-queue')).toContainText('解析完成', {
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('btn-confirm-upload')).toBeEnabled();
+    await page.getByTestId('btn-confirm-upload').click();
+
+    await expect(dialog).not.toBeVisible();
+    await expect(page.getByTestId('drawing-library-view')).toBeVisible();
+    const confirmedCard = page
+      .locator('[data-testid^="library-row-"]')
+      .filter({ hasText: confirmName })
+      .first();
+    await expect(confirmedCard).toBeVisible({ timeout: 10_000 });
+    await expect(confirmedCard.locator('img')).toBeVisible({ timeout: 10_000 });
+
+    // 4. Reload (F5) -> persisted cloud thumbnail loads cleanly from GET /api/v1/drawings/{id}/thumbnail
+    await page.reload();
+    await expect(page.getByTestId('drawing-library-view')).toBeVisible();
+    const reloadedCard = page
+      .locator('[data-testid^="library-row-"]')
+      .filter({ hasText: confirmName })
+      .first();
+    await expect(reloadedCard).toBeVisible({ timeout: 10_000 });
+    const reloadedImg = reloadedCard.locator('img');
+    await expect(reloadedImg).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(async () => reloadedImg.evaluate((el: HTMLImageElement) => el.naturalWidth))
+      .toBeGreaterThan(0);
+
+    expect(pageErrors).toEqual([]);
+  });
 });
