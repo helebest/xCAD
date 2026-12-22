@@ -1,0 +1,254 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  XCadClient,
+  type DrawingDetailDto,
+  type DrawingSummaryDto,
+  type DrawingThumbnailUploadDto,
+  type UploadDrawingOptions,
+} from './index.js';
+
+function makeDetail(docId = 'doc-1'): DrawingDetailDto {
+  return {
+    docId,
+    title: 'plan.dxf',
+    revId: 'rev-1',
+    revNo: 1,
+    sourceSha256: 'abc',
+    sourceFormat: 'dxf',
+    status: 'ready',
+    createdAtMs: 1_700_000_000_000,
+    layouts: [],
+    thumbnailUrl: `/api/v1/drawings/${docId}/thumbnail?v=0123456789abcdef`,
+  };
+}
+
+describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('uploadDrawingWithAssets preserves 1..3-arg calls, supports fetchImpl progress & AbortSignal', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), ...(init ? { init } : {}) });
+      if (init?.signal?.aborted) {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return new Response(JSON.stringify(makeDetail('doc-fetch')), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const client = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'tok-123',
+      fetchImpl,
+    });
+
+    const cadBlob = new Blob(['0\nEOF\n'], { type: 'application/octet-stream' });
+    const progressEvents: Array<[number, number]> = [];
+    const opts: UploadDrawingOptions = {
+      onUploadProgress: (loaded, total) => progressEvents.push([loaded, total]),
+    };
+
+    // Legacy 2-arg call works
+    const legacyDetail = await client.uploadDrawingWithAssets(cadBlob, 'legacy.dxf');
+    expect(legacyDetail.docId).toBe('doc-fetch');
+    expect(legacyDetail.thumbnailUrl).toBe('/api/v1/drawings/doc-fetch/thumbnail?v=0123456789abcdef');
+
+    // 4-arg call invokes onUploadProgress on response
+    const withProgress = await client.uploadDrawingWithAssets(cadBlob, 'plan.dxf', [], opts);
+    expect(withProgress.docId).toBe('doc-fetch');
+    expect(progressEvents).toEqual([[cadBlob.size, cadBlob.size]]);
+
+    // Pre-aborted signal rejects with AbortError without invoking fetch
+    const preAbort = new AbortController();
+    preAbort.abort();
+    const prevCount = calls.length;
+    await expect(
+      client.uploadDrawingWithAssets(cadBlob, 'aborted.dxf', [], { signal: preAbort.signal }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls.length).toBe(prevCount);
+
+    client.dispose();
+  });
+
+  it('uploadDrawingWithAssets uses XMLHttpRequest when no custom fetchImpl and onUploadProgress is set', async () => {
+    const sentHeaders: Record<string, string> = {};
+    let capturedMethod = '';
+    let capturedUrl = '';
+    let activeXhr: FakeXhr | null = null;
+
+    class FakeXhr {
+      status = 0;
+      responseText = '';
+      aborted = false;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open(method: string, url: string) {
+        capturedMethod = method;
+        capturedUrl = url;
+        activeXhr = this;
+      }
+      setRequestHeader(k: string, v: string) {
+        sentHeaders[k] = v;
+      }
+      send() {
+        queueMicrotask(() => {
+          if (this.aborted) return;
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 50,
+            total: 100,
+          } as ProgressEvent);
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 100,
+            total: 100,
+          } as ProgressEvent);
+          this.status = 201;
+          this.responseText = JSON.stringify(makeDetail('doc-xhr'));
+          this.onload?.();
+        });
+      }
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+    }
+
+    vi.stubGlobal('XMLHttpRequest', FakeXhr);
+    const client = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'tok-xhr',
+    });
+
+    const events: Array<[number, number]> = [];
+    const detail = await client.uploadDrawingWithAssets(
+      new Blob(['hello']),
+      'xhr.dxf',
+      undefined,
+      {
+        onUploadProgress: (loaded, total) => events.push([loaded, total]),
+      },
+    );
+    expect(capturedMethod).toBe('POST');
+    expect(capturedUrl).toBe('https://cad.example.com/api/v1/drawings');
+    expect(sentHeaders['Authorization']).toBe('Bearer tok-xhr');
+    expect(sentHeaders['Accept']).toBe('application/json');
+    expect(events).toEqual([
+      [50, 100],
+      [100, 100],
+    ]);
+    expect(detail.docId).toBe('doc-xhr');
+
+    // In-flight abort cancels XHR and rejects with AbortError
+    class HangingXhr extends FakeXhr {
+      override send() {
+        // Stay pending until aborted
+      }
+    }
+    vi.stubGlobal('XMLHttpRequest', HangingXhr);
+    const ac = new AbortController();
+    const pending = client.uploadDrawingWithAssets(new Blob(['hello']), 'cancel.dxf', [], {
+      signal: ac.signal,
+      onUploadProgress: () => {},
+    });
+    expect(activeXhr).not.toBeNull();
+    ac.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect((activeXhr as FakeXhr | null)?.aborted).toBe(true);
+
+    client.dispose();
+  });
+
+  it('deleteDrawing resolves on 204/200/404 and throws on 401/403/500', async () => {
+    const statuses = [204, 200, 404, 401, 403, 500];
+    let idx = 0;
+    const methods: string[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      methods.push(init?.method ?? '');
+      const status = statuses[idx++]!;
+      if (status === 204) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ message: `status-${status}` }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const client = new XCadClient({ baseUrl: 'http://127.0.0.1:8090', fetchImpl });
+    await expect(client.deleteDrawing('doc-a')).resolves.toBeUndefined();
+    await expect(client.deleteDrawing('doc-b')).resolves.toBeUndefined();
+    await expect(client.deleteDrawing('doc-c')).resolves.toBeUndefined();
+    await expect(client.deleteDrawing('doc-d')).rejects.toThrow('status-401 (HTTP 401)');
+    await expect(client.deleteDrawing('doc-e')).rejects.toThrow('status-403 (HTTP 403)');
+    await expect(client.deleteDrawing('doc-f')).rejects.toThrow('status-500 (HTTP 500)');
+    expect(methods).toEqual(['DELETE', 'DELETE', 'DELETE', 'DELETE', 'DELETE', 'DELETE']);
+
+    client.dispose();
+  });
+
+  it('uploadDrawingThumbnail and fetchDrawingThumbnailBlob handle auth headers & same-origin guard', async () => {
+    const requests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      requests.push({ url: String(input), method: init?.method ?? 'GET', headers });
+      if (init?.method === 'PUT') {
+        const dto: DrawingThumbnailUploadDto = {
+          docId: 'doc-9',
+          thumbnailHashHex: '0011223344556677',
+          thumbnailUrl: '/api/v1/drawings/doc-9/thumbnail?v=0011223344556677',
+        };
+        return new Response(JSON.stringify(dto), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(pngBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+    };
+
+    const client = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'secret-tok',
+      fetchImpl,
+    });
+
+    const summary: DrawingSummaryDto = {
+      docId: 'doc-9',
+      title: 'arch.dwg',
+      latestRevId: 'rev-1',
+      createdAtMs: 1,
+      updatedAtMs: 2,
+      thumbnailUrl: '/api/v1/drawings/doc-9/thumbnail?v=0011223344556677',
+    };
+    expect(summary.thumbnailUrl).toContain('/thumbnail?v=');
+
+    const uploaded = await client.uploadDrawingThumbnail('doc-9', new Blob([pngBytes], { type: 'image/png' }));
+    expect(uploaded.thumbnailHashHex).toBe('0011223344556677');
+    expect(requests[0]?.method).toBe('PUT');
+    expect(requests[0]?.headers['Content-Type']).toBe('image/png');
+    expect(requests[0]?.headers['Authorization']).toBe('Bearer secret-tok');
+
+    // Same-origin relative URL sends Authorization: Bearer
+    const blobSame = await client.fetchDrawingThumbnailBlob(uploaded.thumbnailUrl);
+    expect(blobSame.size).toBe(4);
+    expect(requests[1]?.headers['Accept']).toBe('image/*');
+    expect(requests[1]?.headers['Authorization']).toBe('Bearer secret-tok');
+
+    // Cross-origin URL MUST NOT leak Authorization: Bearer
+    await client.fetchDrawingThumbnailBlob('https://cdn.other.example/thumb.png');
+    expect(requests[2]?.headers['Accept']).toBe('image/*');
+    expect(requests[2]?.headers['Authorization']).toBeUndefined();
+
+    client.dispose();
+  });
+});

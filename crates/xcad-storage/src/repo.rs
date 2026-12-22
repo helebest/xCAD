@@ -1,3 +1,4 @@
+use crate::pack::{PackStore, VolumeKind};
 use crate::telemetry::DbTelemetry;
 use crate::StorageError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -8,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
@@ -686,6 +688,7 @@ pub struct DocumentSummary {
     pub latest_rev_id: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    pub thumbnail_hash64: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1128,6 +1131,25 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
 
     // Idempotently ensure M4 collaboration tables exist while keeping `XCAD_SCHEMA_VERSION == 2`.
     tx.execute_batch(SCHEMA_M4_COLLAB_TABLES_SQL)?;
+    // Idempotently ensure `thumbnail_hash64` exists on `xcad_documents` while keeping `XCAD_SCHEMA_VERSION == 2`.
+    {
+        let mut has_thumbnail_hash = false;
+        let mut stmt = tx.prepare("PRAGMA table_info(xcad_documents)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            if col? == "thumbnail_hash64" {
+                has_thumbnail_hash = true;
+                break;
+            }
+        }
+        drop(stmt);
+        if !has_thumbnail_hash {
+            tx.execute(
+                "ALTER TABLE xcad_documents ADD COLUMN thumbnail_hash64 INTEGER REFERENCES xcad_review_snapshots(snapshot_hash64)",
+                [],
+            )?;
+        }
+    }
     // Idempotently ensure `attachments_json` exists on pre-existing `xcad_annotations` tables.
     {
         let mut has_attachments = false;
@@ -1708,7 +1730,7 @@ impl StorageRepo {
         let mut out = Vec::new();
         if let Some(scope) = doc_scope {
             let mut stmt = conn.prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                  FROM xcad_documents
                  WHERE doc_id = ?1
                  ORDER BY created_at_ms DESC, doc_id ASC",
@@ -1719,7 +1741,7 @@ impl StorageRepo {
             }
         } else {
             let mut stmt = conn.prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                  FROM xcad_documents
                  ORDER BY created_at_ms DESC, doc_id ASC",
             )?;
@@ -1741,18 +1763,10 @@ impl StorageRepo {
 
         let doc = tx
             .prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                  FROM xcad_documents WHERE doc_id = ?1",
             )?
-            .query_row(params![doc_id], |row| {
-                Ok(DocumentSummary {
-                    doc_id: row.get(0)?,
-                    title: row.get(1)?,
-                    latest_rev_id: row.get(2)?,
-                    created_at_ms: row.get(3)?,
-                    updated_at_ms: row.get(4)?,
-                })
-            })
+            .query_row(params![doc_id], map_document_row)
             .optional()?;
 
         let Some(document) = doc else {
@@ -2805,7 +2819,7 @@ impl StorageRepo {
         let tx = conn.transaction()?;
         let doc = tx
             .prepare_cached(
-                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                  FROM xcad_documents WHERE doc_id = ?1",
             )?
             .query_row(params![doc_id], map_document_row)
@@ -2978,7 +2992,7 @@ impl StorageRepo {
         match (doc_scope, parsed_cursor) {
             (Some(scope), Some((ts, id))) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                      FROM xcad_documents
                      WHERE doc_id = ?1
                        AND (created_at_ms < ?2 OR (created_at_ms = ?2 AND doc_id > ?3))
@@ -2992,7 +3006,7 @@ impl StorageRepo {
             }
             (Some(scope), None) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                      FROM xcad_documents
                      WHERE doc_id = ?1
                      ORDER BY created_at_ms DESC, doc_id ASC
@@ -3005,7 +3019,7 @@ impl StorageRepo {
             }
             (None, Some((ts, id))) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                      FROM xcad_documents
                      WHERE created_at_ms < ?1 OR (created_at_ms = ?1 AND doc_id > ?2)
                      ORDER BY created_at_ms DESC, doc_id ASC
@@ -3018,7 +3032,7 @@ impl StorageRepo {
             }
             (None, None) => {
                 let mut stmt = conn.prepare_cached(
-                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms, thumbnail_hash64
                      FROM xcad_documents
                      ORDER BY created_at_ms DESC, doc_id ASC
                      LIMIT ?1",
@@ -3107,6 +3121,196 @@ impl StorageRepo {
         tx.commit()?;
         self.telemetry.record_tx_commit();
         Ok(true)
+    }
+
+    /// Atomically persists a deduplicated PNG thumbnail in `VolumeKind::ReviewMedia (vol=3)`,
+    /// records it in `xcad_review_snapshots` + `xcad_doc_snapshot_access`, and binds
+    /// `xcad_documents.thumbnail_hash64` without mutating `updated_at_ms`.
+    /// Returns `Ok(None)` if `doc_id` does not exist (without writing to `pack`).
+    pub fn set_document_thumbnail(
+        &self,
+        pack: &PackStore,
+        doc_id: &str,
+        png_bytes: &[u8],
+        width: u32,
+        height: u32,
+        now_ms: i64,
+    ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
+        {
+            let conn = self.lock_read()?;
+            let exists: Option<i64> = conn
+                .prepare_cached("SELECT 1 FROM xcad_documents WHERE doc_id = ?1")?
+                .query_row(params![doc_id], |row| row.get(0))
+                .optional()?;
+            if exists.is_none() {
+                return Ok(None);
+            }
+        }
+
+        let hash64 = match xxh3_64(png_bytes) {
+            0 => 1,
+            h => h,
+        };
+        let rec = if let Some(existing) = self.get_review_snapshot_by_hash(hash64)? {
+            existing
+        } else {
+            let slice = pack.append_raw(VolumeKind::ReviewMedia, png_bytes)?;
+            ReviewSnapshotRecord {
+                snapshot_hash64: hash64,
+                mime_type: "image/png".to_string(),
+                width,
+                height,
+                vol_seq: slice.vol_seq,
+                offset: slice.offset,
+                stored_len: slice.stored_len,
+            }
+        };
+
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let doc_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if doc_exists.is_none() {
+            return Ok(None);
+        }
+
+        let hash_i64 = u64_to_sql_i64(rec.snapshot_hash64);
+        tx.execute(
+            "INSERT OR IGNORE INTO xcad_review_snapshots (
+                snapshot_hash64, mime_type, width, height, vol_seq, offset, stored_len
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                hash_i64,
+                rec.mime_type,
+                i64::from(rec.width),
+                i64::from(rec.height),
+                i64::from(rec.vol_seq),
+                i64::try_from(rec.offset).unwrap_or(i64::MAX),
+                i64::try_from(rec.stored_len).unwrap_or(i64::MAX),
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO xcad_doc_snapshot_access (doc_id, snapshot_hash64, created_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![doc_id, hash_i64, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE xcad_documents SET thumbnail_hash64 = ?2 WHERE doc_id = ?1",
+            params![doc_id, hash_i64],
+        )?;
+        tx.commit()?;
+        self.telemetry.record_tx_commit();
+        Ok(Some(rec))
+    }
+
+    /// Fetches the persisted thumbnail snapshot metadata/pack locator for `doc_id`, if any.
+    pub fn get_document_thumbnail(
+        &self,
+        doc_id: &str,
+    ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
+        let conn = self.lock_read()?;
+        let rec = conn
+            .prepare_cached(
+                "SELECT s.snapshot_hash64, s.mime_type, s.width, s.height,
+                        s.vol_seq, s.offset, s.stored_len
+                 FROM xcad_documents d
+                 INNER JOIN xcad_review_snapshots s ON s.snapshot_hash64 = d.thumbnail_hash64
+                 WHERE d.doc_id = ?1",
+            )?
+            .query_row(params![doc_id], map_review_snapshot_row)
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// Atomically deletes a document and all dependent child rows in strict topological FK order
+    /// inside a `BEGIN IMMEDIATE` transaction, then prunes any unreferenced orphan rows from
+    /// `xcad_review_snapshots`. Returns `Ok(true)` if the document existed and was deleted.
+    pub fn delete_document(&self, doc_id: &str) -> Result<bool, StorageError> {
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+
+        tx.execute(
+            "DELETE FROM xcad_annotations WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_bookmarks WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_doc_snapshot_access WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_layout_tiles
+             WHERE rev_id IN (SELECT rev_id FROM xcad_revisions WHERE doc_id = ?1)",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_rev_raster_refs
+             WHERE rev_id IN (SELECT rev_id FROM xcad_revisions WHERE doc_id = ?1)",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_rev_expected_rasters
+             WHERE rev_id IN (SELECT rev_id FROM xcad_revisions WHERE doc_id = ?1)",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_rev_raster_access
+             WHERE rev_id IN (SELECT rev_id FROM xcad_revisions WHERE doc_id = ?1)",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_layouts
+             WHERE rev_id IN (SELECT rev_id FROM xcad_revisions WHERE doc_id = ?1)",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "UPDATE xcad_documents
+             SET latest_rev_id = NULL, thumbnail_hash64 = NULL
+             WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_revisions WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM xcad_documents WHERE doc_id = ?1",
+            params![doc_id],
+        )?;
+        tx.execute(
+            "DELETE FROM xcad_review_snapshots
+             WHERE snapshot_hash64 NOT IN (SELECT snapshot_hash64 FROM xcad_doc_snapshot_access)
+               AND snapshot_hash64 NOT IN (
+                   SELECT snapshot_hash64 FROM xcad_annotations WHERE snapshot_hash64 IS NOT NULL
+               )
+               AND snapshot_hash64 NOT IN (
+                   SELECT thumbnail_hash64 FROM xcad_documents WHERE thumbnail_hash64 IS NOT NULL
+               )",
+            [],
+        )?;
+
+        tx.commit()?;
+        self.telemetry.record_tx_commit();
+        Ok(deleted > 0)
     }
 
     /// Fetches a review snapshot ONLY if `doc_id` has an access row in `xcad_doc_snapshot_access`.
@@ -4200,6 +4404,7 @@ fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSummary
         latest_rev_id: row.get(2)?,
         created_at_ms: row.get(3)?,
         updated_at_ms: row.get(4)?,
+        thumbnail_hash64: row.get::<_, Option<i64>>(5)?.map(sql_i64_to_u64),
     })
 }
 
@@ -4899,5 +5104,374 @@ mod tests {
             .get_conversion_artifact("job-other", "art-001")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn migrates_preexisting_db_thumbnail_column_and_persists_dedup_thumbnail_without_bumping_updated_at(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v2.sqlite3");
+        let pack_dir = dir.path().join("packs");
+
+        // Create a pre-existing v2 database without `thumbnail_hash64` on `xcad_documents`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+            conn.execute_batch(SCHEMA_V2_TABLES_SQL).unwrap();
+            for (_, alter) in SCHEMA_V2_LAYOUT_ALTERS {
+                conn.execute(alter, []).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO xcad_schema_migrations (version, applied_at_ms) VALUES (2, 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO xcad_documents (doc_id, title, latest_rev_id, created_at_ms, updated_at_ms)
+                 VALUES ('doc-legacy', 'legacy.dxf', NULL, 5000, 5000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let repo = StorageRepo::open(&db_path).unwrap();
+        assert_eq!(repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+        let pack = crate::PackStore::open(&pack_dir).unwrap();
+
+        // Initially thumbnail_hash64 is None.
+        let initial_list = repo.list_documents().unwrap();
+        assert_eq!(initial_list.len(), 1);
+        assert_eq!(initial_list[0].thumbnail_hash64, None);
+        assert_eq!(
+            repo.get_document_detail("doc-legacy")
+                .unwrap()
+                .unwrap()
+                .document
+                .thumbnail_hash64,
+            None
+        );
+        assert!(repo.get_document_thumbnail("doc-legacy").unwrap().is_none());
+
+        // Missing doc returns Ok(None) without mutating pack.
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload-for-storage-test";
+        assert!(repo
+            .set_document_thumbnail(&pack, "doc-missing", png_bytes, 320, 200, 9999)
+            .unwrap()
+            .is_none());
+
+        // Persist thumbnail for existing doc; updated_at_ms must NOT change.
+        let snap1 = repo
+            .set_document_thumbnail(&pack, "doc-legacy", png_bytes, 320, 200, 8888)
+            .unwrap()
+            .expect("thumbnail snapshot stored");
+        assert_eq!(snap1.width, 320);
+        assert_eq!(snap1.height, 200);
+        assert_eq!(snap1.mime_type, "image/png");
+
+        let detail = repo.get_document_detail("doc-legacy").unwrap().unwrap();
+        assert_eq!(
+            detail.document.thumbnail_hash64,
+            Some(snap1.snapshot_hash64)
+        );
+        assert_eq!(detail.document.updated_at_ms, 5000);
+
+        let list = repo.list_documents().unwrap();
+        assert_eq!(list[0].thumbnail_hash64, Some(snap1.snapshot_hash64));
+
+        let fetched = repo
+            .get_document_thumbnail("doc-legacy")
+            .unwrap()
+            .expect("thumbnail record found");
+        assert_eq!(fetched, snap1);
+
+        // Re-setting identical PNG deduplicates to the exact same pack offset.
+        let snap2 = repo
+            .set_document_thumbnail(&pack, "doc-legacy", png_bytes, 320, 200, 9999)
+            .unwrap()
+            .expect("dedup thumbnail");
+        assert_eq!(snap2, snap1);
+
+        // Re-opening repo is idempotent.
+        drop(repo);
+        let reopened = StorageRepo::open(&db_path).unwrap();
+        assert_eq!(
+            reopened
+                .get_document_thumbnail("doc-legacy")
+                .unwrap()
+                .unwrap()
+                .snapshot_hash64,
+            snap1.snapshot_hash64
+        );
+    }
+
+    #[test]
+    fn delete_document_cascades_all_children_and_cleans_orphan_snapshots_without_affecting_siblings(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("delete_cascade.sqlite3");
+        let pack_dir = dir.path().join("packs");
+        let repo = StorageRepo::open(&db_path).unwrap();
+        let pack = crate::PackStore::open(&pack_dir).unwrap();
+
+        let shared_raster = RasterAssetRecord {
+            asset_hash64: 0xABCD_EF01_2345_6789,
+            mime_type: "image/png".to_string(),
+            width: 64,
+            height: 64,
+            vol_seq: 1,
+            offset: 0,
+            stored_len: 128,
+        };
+
+        // Insert doc-del with rev-1, layout, tile, expected raster, raster ref/access.
+        repo.insert_document_bundle_v3(
+            &NewDocumentInput {
+                doc_id: "doc-del".to_string(),
+                title: "to-delete.dwg".to_string(),
+                created_at_ms: 1_000,
+            },
+            &NewRevisionInput {
+                rev_id: "rev-del-1".to_string(),
+                doc_id: "doc-del".to_string(),
+                rev_no: 1,
+                source_sha256: "sha1".to_string(),
+                source_format: "dwg".to_string(),
+                source_vol_seq: 1,
+                source_offset: 0,
+                source_stored_len: 64,
+                status: "ready".to_string(),
+                created_at_ms: 1_000,
+            },
+            &[NewLayoutV3Input {
+                layout_id: "lay-del-1".to_string(),
+                rev_id: "rev-del-1".to_string(),
+                layout_index: 0,
+                name: "Model".to_string(),
+                is_paper: false,
+                xcf_vol_seq: 1,
+                xcf_offset: 64,
+                xcf_stored_len: 128,
+                xcf_raw_len: 256,
+                etag: "etag1".to_string(),
+                prim_count: 10,
+                xcf_mode: 1,
+                tile_count: 1,
+                conversion_state: "ready".to_string(),
+                layout_generation: 1,
+                search_vol_seq: 0,
+                search_offset: 0,
+                search_stored_len: 0,
+                search_raw_len: 0,
+                search_etag: String::new(),
+                encoder_version: CURRENT_XCF_ENCODER_VERSION,
+            }],
+            &[NewLayoutTileInput {
+                layout_id: "lay-del-1".to_string(),
+                tile_id: 0,
+                rev_id: "rev-del-1".to_string(),
+                hilbert_code: 0,
+                bbox_rte: [0.0, 0.0, 10.0, 10.0],
+                xcf_vol_seq: 1,
+                xcf_offset: 200,
+                xcf_stored_len: 64,
+                xcf_raw_len: 128,
+                etag_xxh3: 0x1111,
+                prim_count: 5,
+                state: "ready".to_string(),
+            }],
+            &["logo.png".to_string()],
+            std::slice::from_ref(&shared_raster),
+            &[("logo.png".to_string(), shared_raster.asset_hash64)],
+        )
+        .unwrap();
+
+        // Add rev-2 to doc-del.
+        repo.insert_revision_bundle_v3(
+            "doc-del",
+            &NewRevisionInput {
+                rev_id: "rev-del-2".to_string(),
+                doc_id: "doc-del".to_string(),
+                rev_no: 2,
+                source_sha256: "sha2".to_string(),
+                source_format: "dwg".to_string(),
+                source_vol_seq: 1,
+                source_offset: 300,
+                source_stored_len: 64,
+                status: "ready".to_string(),
+                created_at_ms: 2_000,
+            },
+            &[NewLayoutV3Input {
+                layout_id: "lay-del-2".to_string(),
+                rev_id: "rev-del-2".to_string(),
+                layout_index: 0,
+                name: "Model".to_string(),
+                is_paper: false,
+                xcf_vol_seq: 1,
+                xcf_offset: 400,
+                xcf_stored_len: 128,
+                xcf_raw_len: 256,
+                etag: "etag2".to_string(),
+                prim_count: 10,
+                xcf_mode: 0,
+                tile_count: 0,
+                conversion_state: "ready".to_string(),
+                layout_generation: 1,
+                search_vol_seq: 0,
+                search_offset: 0,
+                search_stored_len: 0,
+                search_raw_len: 0,
+                search_etag: String::new(),
+                encoder_version: CURRENT_XCF_ENCODER_VERSION,
+            }],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        // Insert sibling doc-keep sharing raster and snapshot.
+        repo.insert_document_bundle_v3(
+            &NewDocumentInput {
+                doc_id: "doc-keep".to_string(),
+                title: "keep.dwg".to_string(),
+                created_at_ms: 1_500,
+            },
+            &NewRevisionInput {
+                rev_id: "rev-keep-1".to_string(),
+                doc_id: "doc-keep".to_string(),
+                rev_no: 1,
+                source_sha256: "sha-keep".to_string(),
+                source_format: "dwg".to_string(),
+                source_vol_seq: 1,
+                source_offset: 600,
+                source_stored_len: 64,
+                status: "ready".to_string(),
+                created_at_ms: 1_500,
+            },
+            &[],
+            &[],
+            &["logo.png".to_string()],
+            std::slice::from_ref(&shared_raster),
+            &[("logo.png".to_string(), shared_raster.asset_hash64)],
+        )
+        .unwrap();
+
+        // Unique thumbnail for doc-del + shared snapshot for both docs.
+        let orphan_thumb = repo
+            .set_document_thumbnail(
+                &pack,
+                "doc-del",
+                b"\x89PNG\r\n\x1a\norphan-only",
+                320,
+                200,
+                2_500,
+            )
+            .unwrap()
+            .unwrap();
+        let shared_snap = repo
+            .set_document_thumbnail(
+                &pack,
+                "doc-keep",
+                b"\x89PNG\r\n\x1a\nshared-snap",
+                320,
+                200,
+                2_600,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(repo
+            .upsert_review_snapshot_and_grant_access("doc-del", &shared_snap, 2_700)
+            .unwrap());
+
+        // Add bookmark, annotation (pointing at orphan_thumb & rev-del-1), and reply on doc-del.
+        repo.create_bookmark(&NewBookmarkInput {
+            bookmark_id: "bm-1".to_string(),
+            doc_id: "doc-del".to_string(),
+            layout_name: "Model".to_string(),
+            title: "View 1".to_string(),
+            bbox_wcs_json: "[0,0,10,10]".to_string(),
+            author_name: "Alice".to_string(),
+            created_at_ms: 2_800,
+        })
+        .unwrap();
+        repo.create_annotation(&NewAnnotationInput {
+            annotation_id: "ann-1".to_string(),
+            doc_id: "doc-del".to_string(),
+            created_rev_id: "rev-del-1".to_string(),
+            layout_name: "Model".to_string(),
+            kind: "text".to_string(),
+            anchor_mode: "manual_wcs".to_string(),
+            entity_handle: 0,
+            viewport_id: 0,
+            entity_geom_hash32: 0,
+            entity_bbox_wcs_json: None,
+            anchor_wcs_json: "[1,2]".to_string(),
+            geometry_json: "{}".to_string(),
+            style_json: "{}".to_string(),
+            content_text: "fix".to_string(),
+            status: "open".to_string(),
+            severity: "minor".to_string(),
+            assignee: String::new(),
+            author_sub: "u1".to_string(),
+            author_name: "Alice".to_string(),
+            author_role: "reviewer".to_string(),
+            snapshot_hash64: Some(orphan_thumb.snapshot_hash64),
+            attachments_json: "[]".to_string(),
+            created_at_ms: 2_900,
+        })
+        .unwrap();
+        repo.add_annotation_reply(
+            "doc-del",
+            "ann-1",
+            &NewAnnotationReplyInput {
+                reply_id: "rep-1".to_string(),
+                author_sub: "u2".to_string(),
+                author_name: "Bob".to_string(),
+                author_role: "designer".to_string(),
+                body: "done".to_string(),
+                status_transition: Some("resolved".to_string()),
+                base_rev: Some(1),
+                created_at_ms: 3_000,
+            },
+        )
+        .unwrap();
+
+        // Missing doc -> Ok(false).
+        assert!(!repo.delete_document("doc-does-not-exist").unwrap());
+
+        // Delete doc-del -> Ok(true), idempotent second call -> Ok(false).
+        assert!(repo.delete_document("doc-del").unwrap());
+        assert!(!repo.delete_document("doc-del").unwrap());
+
+        // doc-del and all children gone.
+        assert!(repo.get_document_detail("doc-del").unwrap().is_none());
+        assert!(repo
+            .list_revisions_for_document("doc-del")
+            .unwrap()
+            .is_empty());
+        assert!(repo.list_bookmarks("doc-del", None).unwrap().is_empty());
+        assert!(repo.list_annotations("doc-del", None).unwrap().is_empty());
+        assert!(repo.get_document_thumbnail("doc-del").unwrap().is_none());
+
+        // Orphan snapshot removed; shared snapshot still referenced by doc-keep preserved.
+        assert!(repo
+            .get_review_snapshot_by_hash(orphan_thumb.snapshot_hash64)
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .get_review_snapshot_by_hash(shared_snap.snapshot_hash64)
+            .unwrap()
+            .is_some());
+
+        // Sibling doc-keep completely unaffected.
+        let list = repo.list_documents().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].doc_id, "doc-keep");
+        assert_eq!(list[0].thumbnail_hash64, Some(shared_snap.snapshot_hash64));
+        assert!(repo
+            .get_raster_asset_for_document("doc-keep", shared_raster.asset_hash64)
+            .unwrap()
+            .is_some());
     }
 }
