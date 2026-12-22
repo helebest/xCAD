@@ -1200,11 +1200,10 @@ fn build_drawing_detail_dto(
         .map(|l| layout_record_to_dto(&detail.document.doc_id, l))
         .collect();
 
-    let file_size_bytes = detail
-        .revision
-        .as_ref()
-        .and_then(|r| r.file_size_bytes)
-        .or(detail.document.file_size_bytes);
+    let file_size_bytes = match detail.revision.as_ref() {
+        Some(rev) => rev.file_size_bytes,
+        None => detail.document.file_size_bytes,
+    };
     let thumbnail_url =
         format_thumbnail_url(&detail.document.doc_id, detail.document.thumbnail_hash64);
     Ok(DrawingDetailDto {

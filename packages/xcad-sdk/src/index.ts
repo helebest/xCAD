@@ -729,6 +729,35 @@ export class XCadClient {
   }
 
   /**
+   * Snapshots the current API base URL, transport, and authorization headers into an isolated
+   * `DELETE /api/v1/drawings/{doc_id}/revisions/{rev_id}` rollback closure so unconfirmed staged
+   * revisions can still be rolled back under the original tenant's credentials across token switches.
+   */
+  createRevisionRollbackDeleter(): (
+    docId: string,
+    revId: string,
+    signal?: AbortSignal,
+  ) => Promise<void> {
+    this.assertActive();
+    const fetchFn = this.fetchFn;
+    const baseUrl = this.baseUrl;
+    const headers = this.buildHeaders({ Accept: 'application/json' });
+    return async (docId: string, revId: string, signal?: AbortSignal): Promise<void> => {
+      if (signal?.aborted) throw createAbortError();
+      const path = `/api/v1/drawings/${encodeURIComponent(docId)}/revisions/${encodeURIComponent(revId)}`;
+      const response = await fetchFn(`${baseUrl}${path}`, {
+        method: 'DELETE',
+        headers,
+        ...(signal ? { signal } : {}),
+      });
+      if (response.status === 204 || response.status === 200 || response.status === 404) {
+        return;
+      }
+      throw new Error(await readApiErrorMessage(response, 'Failed to delete drawing revision'));
+    };
+  }
+
+  /**
    * Deletes a drawing via `DELETE /api/v1/drawings/{doc_id}`.
    * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`5xx`.
    */

@@ -502,5 +502,22 @@ describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
       method: 'DELETE',
     });
     delClient.dispose();
+
+    // createRevisionRollbackDeleter snapshots tenant auth headers across setAuthToken() + dispose()
+    const capturedAuthHeaders: string[] = [];
+    const tenantClient = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'tenant-a-token',
+      fetchImpl: async (_input, init) => {
+        const hdrs = new Headers(init?.headers);
+        capturedAuthHeaders.push(hdrs.get('Authorization') ?? '');
+        return new Response(null, { status: 204 });
+      },
+    });
+    const rollbackRev = tenantClient.createRevisionRollbackDeleter();
+    tenantClient.setAuthToken('tenant-b-token');
+    tenantClient.dispose();
+    await expect(rollbackRev('doc-rev', 'rev-staged')).resolves.toBeUndefined();
+    expect(capturedAuthHeaders).toEqual(['Bearer tenant-a-token']);
   });
 });

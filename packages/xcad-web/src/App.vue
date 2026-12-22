@@ -9078,7 +9078,6 @@ function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): vo
       // Keep in-session drawings synced and background-reload active workbench drawing to latest revision
       const isInSession = drawings.value.some((d) => d.docId === docId);
       if (isInSession) {
-        upsertDrawing(nextSessionDetail);
         if (activeDocId.value === docId) {
           const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
           const matchedLayout =
@@ -9090,9 +9089,21 @@ function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): vo
             null;
           if (matchedLayout) {
             const reqId = ++loadRequestSeq;
-            void activateDrawingLayout(nextSessionDetail, matchedLayout, reqId, true);
+            void activateDrawingLayout(nextSessionDetail, matchedLayout, reqId, true).catch(
+              (err) => {
+                if (reqId === loadRequestSeq && !componentUnmounted) {
+                  errorMessage.value =
+                    err instanceof Error && err.message
+                      ? `刷新最新图纸版本失败：${err.message}`
+                      : '刷新最新图纸版本失败';
+                }
+              },
+            );
+          } else {
+            upsertDrawing(nextSessionDetail);
           }
         } else {
+          upsertDrawing(nextSessionDetail);
           const prevLayId = docLastLayoutMap.get(docId);
           if (prevLayId && !nextSessionDetail.layouts.some((l) => l.layoutId === prevLayId)) {
             docLastLayoutMap.delete(docId);
@@ -9214,20 +9225,20 @@ async function handleDeleteDrawingFromLibrary(docId: string): Promise<void> {
     delete nextCounts[docId];
     annotationCountByDocId.value = nextCounts;
   }
-  if (revisionsByDocId.has(docId)) {
-    revisionsByDocId.delete(docId);
-    revisionsCacheVersion.value += 1;
-  }
-  if (docId in revisionSummariesByDocId.value) {
-    const nextRevSummaries = { ...revisionSummariesByDocId.value };
-    delete nextRevSummaries[docId];
-    revisionSummariesByDocId.value = nextRevSummaries;
-  }
-
-  // Reuse full session/workbench cleanup path when drawing is in session (or currently active)
+  // Reuse full session/workbench cleanup path when drawing is in session (or currently active).
+  // Retain revisionsByDocId until closeDrawing finishes so all historical revision scenes are evicted.
   if (drawings.value.some((d) => d.docId === docId)) {
     await closeDrawing(docId);
   } else {
+    if (revisionsByDocId.has(docId)) {
+      revisionsByDocId.delete(docId);
+      revisionsCacheVersion.value += 1;
+    }
+    if (docId in revisionSummariesByDocId.value) {
+      const nextRevSummaries = { ...revisionSummariesByDocId.value };
+      delete nextRevSummaries[docId];
+      revisionSummariesByDocId.value = nextRevSummaries;
+    }
     closedDocIds.add(docId);
     measureStore.disposeDocument(docId);
     measureVersion.value += 1;

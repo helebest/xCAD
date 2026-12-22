@@ -142,10 +142,16 @@ export function mergeLibraryDrawings(input: MergeLibraryDrawingsInput): LibraryD
     const missingImages = sessionDoc?.missingImages ? [...sessionDoc.missingImages] : [];
     const createdAtMs = sessionDoc?.createdAtMs ?? summary.createdAtMs;
     const updatedAtMs = Math.max(summary.updatedAtMs, sessionDoc?.createdAtMs ?? 0);
-    const fileSizeBytes =
-      normalizeFileSizeBytes(summary.fileSizeBytes) ??
-      normalizeFileSizeBytes(sessionDoc?.fileSizeBytes) ??
-      normalizeFileSizeBytes(input.getFileSizeBytes?.(summary.docId, sessionDoc));
+    const matchesSummaryRev =
+      !sessionDoc ||
+      !sessionDoc.revId ||
+      !summary.latestRevId ||
+      sessionDoc.revId === summary.latestRevId;
+    const fileSizeBytes = matchesSummaryRev
+      ? (normalizeFileSizeBytes(sessionDoc?.fileSizeBytes) ??
+          normalizeFileSizeBytes(summary.fileSizeBytes) ??
+          normalizeFileSizeBytes(input.getFileSizeBytes?.(summary.docId, sessionDoc)))
+      : (normalizeFileSizeBytes(sessionDoc.fileSizeBytes) ?? null);
 
     mergedById.set(summary.docId, {
       docId: summary.docId,

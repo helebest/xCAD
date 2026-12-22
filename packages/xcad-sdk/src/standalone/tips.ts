@@ -1,6 +1,8 @@
 import { createDomEl } from './hud.js';
 import type { XCadTipsApi } from './types.js';
 
+let tipSeq = 0;
+
 /** Non-blocking `.xcad-sdk-stage`-scoped progress overlay and transient toast controller (`sdk.Tips`). */
 export class XCadSdkTips implements XCadTipsApi {
   private readonly _progressEl: HTMLDivElement;
@@ -13,14 +15,15 @@ export class XCadSdkTips implements XCadTipsApi {
 
   constructor(stageEl: HTMLElement, defaultLoadingText: string) {
     const doc = stageEl.ownerDocument ?? document;
-    const textEl = createDomEl(doc, 'div', 'xcad-sdk-progress-text', undefined, [defaultLoadingText]);
+    const labelId = `xcad-sdk-pt-${++tipSeq}`;
+    const textEl = createDomEl(doc, 'div', 'xcad-sdk-progress-text', { id: labelId }, [defaultLoadingText]);
     const fillEl = createDomEl(doc, 'div', 'xcad-sdk-progress-fill');
     fillEl.style.width = '38%';
     const trackEl = createDomEl(
       doc,
       'div',
       'xcad-sdk-progress-track',
-      { role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100' },
+      { role: 'progressbar', 'aria-labelledby': labelId, 'aria-valuemin': '0', 'aria-valuemax': '100' },
       [fillEl],
     );
     const progressEl = createDomEl(

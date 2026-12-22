@@ -103,6 +103,8 @@
       var drawingsList = [];
       var eventLog = [];
       var uploadInProgress = false;
+      var progressOwnerSeq = 0;
+      var activeProgressOwner = 0;
       var stageEl = document.getElementById('cad-stage');
       var statusEl = document.getElementById('host-status');
       var chkStitchRail = document.getElementById('chk-stitch-rail');
@@ -184,6 +186,7 @@
       }
 
       function initSdk(opts) {
+        activeProgressOwner = ++progressOwnerSeq;
         if (sdk && !sdk.isDisposed()) {
           sdk.destroy();
         }
@@ -323,8 +326,15 @@
             ? opts._progressLabel
             : '正在加载图纸视图';
         var managedByUpload = Boolean(opts._managedByUpload);
+        var myProgressOwner =
+          managedByUpload && typeof opts._progressOwner === 'number'
+            ? opts._progressOwner
+            : !managedByUpload && !uploadInProgress
+              ? (activeProgressOwner = ++progressOwnerSeq)
+              : 0;
         delete opts._progressLabel;
         delete opts._managedByUpload;
+        delete opts._progressOwner;
         if (!opts.fileId) {
           opts.fileId = activeFileId || 'default-file';
         }
@@ -333,34 +343,35 @@
         if (findDrawingById(activeFileId)) {
           selDrawing.value = activeFileId;
         }
-        var showOwnProgress = !managedByUpload && !uploadInProgress;
-        if (managedByUpload) {
-          sdk.Tips.showProgress(progressLabel, 90);
-        } else if (showOwnProgress) {
-          sdk.Tips.showProgress(progressLabel, 35);
+        function ownsProgressOverlay() {
+          return (
+            myProgressOwner > 0 &&
+            myProgressOwner === activeProgressOwner &&
+            sdk &&
+            !sdk.isDisposed()
+          );
+        }
+        if (ownsProgressOverlay()) {
+          sdk.Tips.showProgress(progressLabel, managedByUpload ? 90 : 35);
         }
         try {
           await sdk.render(url, opts);
-          if (sdk && !sdk.isDisposed()) {
-            if (managedByUpload) {
-              sdk.Tips.showProgress(progressLabel, 96);
-            } else if (showOwnProgress) {
-              sdk.Tips.showProgress(progressLabel, 85);
-            }
+          if (ownsProgressOverlay()) {
+            sdk.Tips.showProgress(progressLabel, managedByUpload ? 96 : 85);
           }
           await syncAnnotationsFromHost();
-          if (sdk && !sdk.isDisposed() && (managedByUpload || showOwnProgress)) {
+          if (ownsProgressOverlay()) {
             sdk.Tips.showProgress(progressLabel, 100);
           }
           setStatus('rendered:' + (sdk.layoutInfo ? sdk.layoutInfo.nickName : 'ok'));
           return sdk.layoutInfo;
         } catch (err) {
-          if (showOwnProgress && sdk && !sdk.isDisposed()) {
+          if (!managedByUpload && ownsProgressOverlay()) {
             sdk.Tips.showToast('图纸视图加载失败: ' + (err && err.message ? err.message : '未知错误'));
           }
           throw err;
         } finally {
-          if ((managedByUpload || showOwnProgress) && sdk && !sdk.isDisposed()) {
+          if (ownsProgressOverlay()) {
             sdk.Tips.closeProgress();
           }
         }
@@ -370,6 +381,7 @@
         if (!file || uploadInProgress) return;
         if (!sdk || sdk.isDisposed()) initSdk();
         uploadInProgress = true;
+        var uploadOwner = (activeProgressOwner = ++progressOwnerSeq);
         btnUploadCad.disabled = true;
         setStatus('uploading:' + file.name);
         var uploadPct = 2;
@@ -448,6 +460,7 @@
                   fileId: ready.fileId,
                   _progressLabel: '正在加载图纸视图 ' + file.name,
                   _managedByUpload: true,
+                  _progressOwner: uploadOwner,
                 });
               } else if (sdk && !sdk.isDisposed()) {
                 sdk.Tips.closeProgress();

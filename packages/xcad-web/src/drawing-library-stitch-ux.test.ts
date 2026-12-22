@@ -1618,6 +1618,14 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
               headers: { 'Content-Type': 'application/json' },
             });
           }
+          const delRevMatch = url.match(/\/api\/v1\/drawings\/([^/]+)\/revisions\/([^/]+)$/);
+          if (delRevMatch && init?.method === 'DELETE') {
+            deletedRevisions.push({
+              docId: decodeURIComponent(delRevMatch[1]!),
+              revId: decodeURIComponent(delRevMatch[2]!),
+            });
+            return new Response(null, { status: 204 });
+          }
           if (url.endsWith('/api/v1/drawings/doc-e2e-1') && init?.method === 'DELETE') {
             deletedDrawings.push('doc-e2e-1');
             serverSummaries = [];
@@ -1636,12 +1644,6 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           return new Response('Not Found', { status: 404 });
         },
       });
-
-      // Attach parallel-compatible deleteRevision mock (matches backend-sdk-client-dev contract)
-      (client as unknown as { deleteRevision: (docId: string, revId: string) => Promise<void> }).deleteRevision =
-        async (docId: string, revId: string) => {
-          deletedRevisions.push({ docId, revId });
-        };
 
       const wrapper = mount(App, { props: { client }, attachTo: document.body });
       try {
@@ -1748,6 +1750,68 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         wrapper.unmount();
         client.dispose();
       }
+    });
+
+    it('isolates historical session revision fileSizeBytes from newer summary.latestRevId metadata', () => {
+      const merged = mergeLibraryDrawings({
+        serverSummaries: [
+          {
+            docId: 'doc-hist',
+            title: 'plan.dxf',
+            latestRevId: 'rev-2',
+            createdAtMs: 1_000,
+            updatedAtMs: 2_000,
+            fileSizeBytes: 5_242_880,
+          },
+        ],
+        sessionDrawings: [
+          {
+            docId: 'doc-hist',
+            title: 'plan.dxf',
+            revId: 'rev-1',
+            revNo: 1,
+            sourceSha256: 'sha1',
+            sourceFormat: 'dxf',
+            status: 'ready',
+            createdAtMs: 1_000,
+            layouts: [],
+            fileSizeBytes: 1_048_576,
+          } as never,
+        ],
+        activeDocId: 'doc-hist',
+        getFileSizeBytes: () => 9_999_999,
+      });
+      expect(merged[0]?.revNo).toBe(1);
+      expect(merged[0]?.fileSizeBytes).toBe(1_048_576);
+
+      const unknownHist = mergeLibraryDrawings({
+        serverSummaries: [
+          {
+            docId: 'doc-hist-unknown',
+            title: 'legacy.dxf',
+            latestRevId: 'rev-2',
+            createdAtMs: 1_000,
+            updatedAtMs: 2_000,
+            fileSizeBytes: 5_242_880,
+          },
+        ],
+        sessionDrawings: [
+          {
+            docId: 'doc-hist-unknown',
+            title: 'legacy.dxf',
+            revId: 'rev-1',
+            revNo: 1,
+            sourceSha256: 'sha1',
+            sourceFormat: 'dxf',
+            status: 'ready',
+            createdAtMs: 1_000,
+            layouts: [],
+          },
+        ],
+        activeDocId: 'doc-hist-unknown',
+        getFileSizeBytes: () => 5_242_880,
+      });
+      expect(unknownHist[0]?.fileSizeBytes).toBeNull();
     });
   });
 });
