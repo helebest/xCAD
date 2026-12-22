@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import {
-  RiAddLine,
   RiBookmarkLine,
   RiCheckLine,
   RiCloseLine,
@@ -10,18 +9,23 @@ import {
 } from '@remixicon/vue';
 import type { BookmarkItem } from '@xcad/sdk';
 import { ref } from 'vue';
-import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
 import { FloatingPanel } from './ui/floating-panel';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
 
-defineProps<{
-  open: boolean;
-  bookmarks: readonly BookmarkItem[];
-  activeLayoutName: string;
-  canWrite?: boolean;
-}>();
+withDefaults(
+  defineProps<{
+    open: boolean;
+    bookmarks: readonly BookmarkItem[];
+    activeLayoutName?: string;
+    canWrite?: boolean;
+  }>(),
+  {
+    activeLayoutName: '',
+    canWrite: true,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -72,46 +76,36 @@ function commitRename(bookmarkId: string): void {
     @close="emit('close')"
   >
     <template #icon>
-      <RiBookmarkLine class="w-[15px] h-[15px] text-text-secondary shrink-0" aria-hidden="true" />
-    </template>
-    <template #title-meta>
-      <Badge mono>{{ bookmarks.length }}</Badge>
+      <RiBookmarkLine class="w-[15px] h-[15px] text-foreground shrink-0" aria-hidden="true" />
     </template>
 
-    <div class="flex flex-col gap-2 px-3 py-2.5 border-b border-border shrink-0">
-      <div class="flex items-center gap-1.5">
-        <Input
-          v-model="newTitle"
-          placeholder="输入书签名称（回车保存当前视口）"
-          :disabled="canWrite === false"
-          data-testid="bookmark-title-input"
-          @keydown.enter.prevent="handleCreate"
-        />
-        <Button
-          variant="primary"
-          size="sm"
-          :disabled="canWrite === false"
-          class="shrink-0 gap-1"
-          data-testid="btn-save-bookmark"
-          @click="handleCreate"
-        >
-          <RiAddLine class="w-[14px] h-[14px]" aria-hidden="true" />
-          <span>保存</span>
-        </Button>
-      </div>
-      <div class="flex items-center justify-between text-meta text-text-secondary">
-        <span class="truncate">当前布局：{{ activeLayoutName || 'Model' }}</span>
-        <span v-if="canWrite === false" class="text-status-warning shrink-0">只读</span>
-      </div>
+    <div class="flex items-center gap-1.5 px-3 py-2.5 border-b border-border shrink-0">
+      <Input
+        v-model="newTitle"
+        placeholder="输入书签名称"
+        :disabled="canWrite === false"
+        data-testid="bookmark-title-input"
+        @keydown.enter.prevent="handleCreate"
+      />
+      <Button
+        variant="primary"
+        size="sm"
+        :disabled="canWrite === false"
+        class="shrink-0"
+        data-testid="btn-save-bookmark"
+        @click="handleCreate"
+      >
+        创建
+      </Button>
     </div>
 
     <ScrollArea class="flex-1 min-h-0">
       <div
         v-if="bookmarks.length === 0"
-        class="px-3 py-6 text-center text-control text-text-secondary"
+        class="px-3 py-5 text-center text-meta text-text-secondary"
         data-testid="bookmark-empty-state"
       >
-        暂无视口书签，缩放定位后点击「保存」记录常用区域。
+        暂无书签
       </div>
 
       <ul v-else class="m-0 p-0 list-none divide-y divide-border" data-testid="bookmark-list">
@@ -149,8 +143,10 @@ function commitRename(bookmarkId: string): void {
               :data-testid="`bookmark-jump-${bm.bookmarkId}`"
               @click="emit('jump', bm)"
             >
-              <span class="text-control font-medium truncate w-full">{{ bm.title }}</span>
-              <span class="text-meta text-text-secondary font-mono tabular-nums truncate w-full">
+              <span class="font-sans text-control font-medium tabular-nums truncate w-full">
+                {{ bm.title }}
+              </span>
+              <span class="font-sans text-meta text-text-secondary tabular-nums truncate w-full">
                 {{ bm.layoutName }} · {{ bm.authorName }}
               </span>
             </button>

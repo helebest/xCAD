@@ -214,16 +214,20 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     await waitForDrawingSettled(page, 'sample_r2000_cp936.dwg');
     await expect(page.getByTestId('prim-readout')).not.toHaveText('0');
 
-    // With an active drawing loaded in 审阅台, 显示设置 opens in full mode with live WASM + xcad-server + WebGL2 diagnostics.
+    // With an active drawing loaded in 审阅台, 设置 opens in full mode (canvas display controls visible, system diagnostics omitted).
+    const healthResp = await page.request.get('/api/v1/health');
+    expect(healthResp.ok()).toBe(true);
+    const healthJson = (await healthResp.json()) as { status: string; xcfVersion: number };
+    expect(healthJson.status).toBe('ok');
+    expect(healthJson.xcfVersion).toBe(1);
+
     await page.getByTestId('btn-display-settings').click();
     await expect(page.getByTestId('display-settings-panel')).toBeVisible();
     await expect(page.getByTestId('toggle-lineweight')).toBeVisible();
-    await expect(page.getByTestId('diagnostics-disclosure')).toBeVisible();
-    await page.getByTestId('diagnostics-toggle').click();
-    await expect(page.getByTestId('diag-wasm')).toContainText('XCF1:v1');
-    await expect(page.getByTestId('diag-server')).toContainText('ok');
-    await expect(page.getByTestId('diag-server')).toContainText('XCF v1');
-    await expect(page.getByTestId('diag-webgl')).toContainText('WebGL2');
+    await expect(page.getByTestId('diagnostics-disclosure')).toHaveCount(0);
+    await expect(page.getByTestId('diag-wasm')).toHaveCount(0);
+    await expect(page.getByTestId('diag-server')).toHaveCount(0);
+    await expect(page.getByTestId('diag-webgl')).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('display-settings-panel')).toHaveCount(0);
 
@@ -845,14 +849,21 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
 
     const zoomBefore = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '100%';
 
-    // Press Ctrl+F to open Search Panel and lazily fetch search.xcf.
+    // Press Ctrl+F to open Search Panel (single-focus highlights 查找 and clears 平移) and lazily fetch search.xcf.
     await page.keyboard.press('Control+f');
     await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await expect(page.getByTestId('tool-search')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.getByTestId('search-count')).toHaveCount(0);
+    await expect(page.getByTestId('search-prev')).toHaveCount(0);
+    await expect(page.getByTestId('search-next')).toHaveCount(0);
+    await expect(page.getByTestId('search-case-toggle')).toHaveCount(0);
     await expect.poll(() => searchUrls.length).toBeGreaterThanOrEqual(1);
 
     // Search CJK + Latin substring on rotated/oblique text.
     await page.getByTestId('search-input').fill('轴网A-01');
-    await expect(page.getByTestId('search-count')).toHaveText('1/1');
+    await expect(page.getByTestId('search-results-list').locator('li')).toHaveCount(1);
+    await expect(page.getByTestId('search-result-0')).toContainText('轴网A-01');
     await page.getByTestId('search-result-0').click();
 
     // Smooth flyToRteBbox zooms in significantly and draws CHR0 parallelograms on the 2D overlay canvas!
@@ -886,9 +897,11 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
       await page.screenshot({ path: screenshotPath, fullPage: false });
     }
 
-    // Verify case-insensitive Latin search ("beam-b12") also matches "BEAM-B12-STRUCT".
+    // Verify case-insensitive Latin search ("beam-b12") also matches "BEAM-B12-STRUCT" and Enter steps results cleanly.
     await page.getByTestId('search-input').fill('beam-b12');
-    await expect(page.getByTestId('search-count')).toHaveText('1/1');
+    await expect(page.getByTestId('search-results-list').locator('li')).toHaveCount(1);
+    await expect(page.getByTestId('search-result-0')).toContainText('BEAM-B12-STRUCT');
+    await page.getByTestId('search-input').press('Enter');
 
     // F4: TextSearchPanel anchors at left=90px aligned to left-tool-rail top edge on desktop
     const railBox = (await page.getByTestId('left-tool-rail').boundingBox())!;
@@ -898,6 +911,8 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
 
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('text-search-panel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-search')).toHaveAttribute('aria-pressed', 'false');
 
     expect(pageErrors).toEqual([]);
   });

@@ -545,18 +545,23 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
-    // P1-e: At 1440×900, Ctrl+F search panel displaces MeasureToolSubPanel and Escape restores it
+    // P1-e: At 1440×900, Ctrl+F exits Measure cleanly under left-rail single-focus and Escape returns to 平移
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.keyboard.press('m');
     await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
     await page.keyboard.press('Control+f');
     await expect(page.getByTestId('text-search-panel')).toBeVisible();
     await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-search')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'false');
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('text-search-panel')).toHaveCount(0);
-    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
 
-    // Populate 8 coordinate measurements so MeasureLedgerPanel overflows & scrolls on narrow viewports (P1-f)
+    // Re-enter Measure mode & populate 8 coordinate measurements so MeasureLedgerPanel overflows & scrolls on narrow viewports (P1-f)
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
     await page.getByTestId('measure-mode-coordinate').click();
     const canvas = page.getByTestId('cad-canvas');
     const cbox = (await canvas.boundingBox())!;

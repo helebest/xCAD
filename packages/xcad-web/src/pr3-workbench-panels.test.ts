@@ -179,7 +179,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
   });
 
   describe('DisplaySettingsPanel.vue', () => {
-    it('renders as non-blocking FloatingPanel preserving 3 themes, UCS icon, 2D rotation, enforced watermark lock, and collapsible diagnostics', async () => {
+    it('renders as non-blocking FloatingPanel preserving 3 themes, UCS icon, 2D rotation, and enforced watermark lock without system diagnostics', async () => {
       const wrapper = mount(DisplaySettingsPanel, {
         props: {
           open: true,
@@ -218,11 +218,15 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await wrapper.get('[data-testid="toggle-watermark"]').trigger('click');
       expect(wrapper.emitted('update:watermarkEnabled')).toBeUndefined();
 
-      // Diagnostics disclosure collapsed by default, opens on click
-      const details = wrapper.get('[data-testid="diagnostics-disclosure"]').element as HTMLDetailsElement;
-      expect(details.open).toBe(false);
-      details.open = true;
-      expect(wrapper.get('[data-testid="diag-sdk"]').text()).toContain('0.1.0');
+      // System diagnostics disclosure is omitted in both full and theme-only modes
+      expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diag-sdk"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diag-wasm"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diag-server"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diag-webgl"]').exists()).toBe(false);
+
+      await wrapper.setProps({ mode: 'theme-only' });
+      expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
 
       wrapper.unmount();
     });
@@ -510,16 +514,21 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
       });
 
-      // 4. Open TextSearchPanel on desktop -> left slot coexists with right-hand LayerPanel!
+      // 4. Open TextSearchPanel on desktop -> left slot coexists with right-hand LayerPanel and removes 平移 highlight!
       await wrapper.get('[data-testid="tool-search"]').trigger('click');
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="tool-search"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
 
       // 4b. Open BookmarkPanel on desktop -> switches left slot from search to bookmarks while keeping LayerPanel open!
       await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-search"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
       expect(wrapper.get('[data-testid="bookmark-panel"]').classes().join(' ')).toContain('left-[90px]');
       expect(wrapper.get('[data-testid="bookmark-panel"]').classes().join(' ')).toContain('var(--xcad-left-rail-top');
 
@@ -870,8 +879,8 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         'true',
       );
 
-      // Enter Markup mode -> toggle right ledger ON -> set detailed filters -> open BookmarkPanel on LEFT
-      // Desktop coexistence: BookmarkPanel hides left MarkupToolSubPanel while keeping right MarkupListPanel OPEN!
+      // Enter Markup mode -> toggle right ledger ON -> set detailed filters
+      // Right-hand LayerPanel displaces MarkupListPanel and restores it with filters intact on close
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
       expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
       await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
@@ -880,16 +889,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await wrapper.get('[data-testid="markup-filter-severity"]').setValue('critical');
       await wrapper.get('[data-testid="markup-filter-assignee"]').setValue('张工');
       await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
-      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
-      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
-      await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
-      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
 
-      // Right-hand LayerPanel displaces MarkupListPanel and restores it with filters intact on close
       await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
@@ -905,6 +905,18 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(
         wrapper.get('[data-testid="markup-quick-filter-open"]').attributes('aria-pressed'),
       ).toBe('true');
+
+      // Single-focus rule: opening Bookmarks from Markup exits Markup mode & closes ledger; closing returns to 平移
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-markup"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
+      await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
 
       wrapper.unmount();
       client.dispose();
@@ -937,6 +949,166 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(bmClasses).toContain('var(--xcad-left-rail-top');
       expect(bmClasses).toContain('max-[640px]:left-[78px]');
       bmWrap.unmount();
+    });
+
+    it('enforces left-rail single-focus state machine across search, bookmarks, pan, zoom-window, measure, and markup', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
+      await openStubDrawingInApp(wrapper);
+
+      const assertSingleActiveRailTool = (expectedTestId: string): void => {
+        const exclusiveTools = [
+          'tool-zoom-window',
+          'tool-pan',
+          'tool-measure',
+          'tool-markup',
+          'tool-search',
+          'tool-bookmarks',
+        ];
+        for (const tid of exclusiveTools) {
+          expect(wrapper.get(`[data-testid="${tid}"]`).attributes('aria-pressed'), tid).toBe(
+            tid === expectedTestId ? 'true' : 'false',
+          );
+        }
+      };
+
+      // Default active tool is 平移
+      assertSingleActiveRailTool('tool-pan');
+
+      // Keep a desktop right-hand non-mode inspector open to verify desktop coexistence
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // 1. Open Search via rail click -> 平移 loses highlight, only 查找 is highlighted, LayerPanel coexists
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      assertSingleActiveRailTool('tool-search');
+
+      // Close Search via × -> returns to 平移 with zero residual focus on search button/panel
+      (wrapper.get('[data-testid="tool-search"]').element as HTMLButtonElement).focus();
+      await wrapper.get('[data-testid="search-close"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+      expect(document.activeElement?.closest('[data-testid="tool-search"], [data-testid="text-search-panel"]')).toBeNull();
+
+      // 2. Open Search via Ctrl+F from Measure mode -> exits Measure & MeasureLedger cleanly, keeps LayerPanel
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      assertSingleActiveRailTool('tool-search');
+
+      // Close Search via Escape -> returns to 平移 and blurs search focus
+      (wrapper.get('[data-testid="search-input"]').element as HTMLInputElement).focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+      expect(document.activeElement?.closest('[data-testid="tool-search"], [data-testid="text-search-panel"]')).toBeNull();
+
+      // 3. Open Bookmarks via 'b' from Markup mode -> exits Markup & MarkupList cleanly, keeps LayerPanel
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      assertSingleActiveRailTool('tool-bookmarks');
+
+      // Clicking 平移 while Bookmarks is open closes Bookmarks and restores 平移 highlight
+      await wrapper.get('[data-testid="tool-pan"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+
+      // 4. Open Search -> pressing 'p' closes Search and restores 平移; open Bookmarks -> pressing 'p' closes Bookmarks
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+      // Blur search-input so single-key 'p' is dispatched outside editable input
+      (document.activeElement as HTMLElement | null)?.blur();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+
+      // 5. Open Bookmarks -> enter zoom-window ('z') closes Bookmarks -> open Search exits zoom-window cleanly
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      assertSingleActiveRailTool('tool-bookmarks');
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-zoom-window');
+
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+      assertSingleActiveRailTool('tool-search');
+
+      // Re-clicking tool-search toggles Search closed and returns to 平移
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+
+      // Open Bookmarks -> re-clicking tool-bookmarks toggles closed and returns to 平移 without focus ring
+      const bmRailBtn = wrapper.get('[data-testid="tool-bookmarks"]').element as HTMLButtonElement;
+      bmRailBtn.focus();
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      assertSingleActiveRailTool('tool-bookmarks');
+      bmRailBtn.focus();
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      assertSingleActiveRailTool('tool-pan');
+      expect(document.activeElement?.closest('[data-testid="tool-bookmarks"], [data-testid="bookmark-panel"]')).toBeNull();
+
+      // 6. Modal dialog guard & print window crop symmetry:
+      // Ctrl+F while PrintExportDialog is open must NOT open search behind the modal;
+      // entering print window crop while Bookmarks is open closes Bookmarks so captureMode has no rail occlusion.
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="btn-export-print"]').trigger('click');
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="print-export-dialog"][open]').exists()).toBe(true);
+
+      const modalCtrlF = new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true });
+      window.dispatchEvent(modalCtrlF);
+      await wrapper.vm.$nextTick();
+      expect(modalCtrlF.defaultPrevented).toBe(false);
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="print-scope-window"]').trigger('click');
+      await wrapper.get('[data-testid="btn-pick-print-window"]').trigger('click');
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
+
+      wrapper.unmount();
+      client.dispose();
     });
   });
 });

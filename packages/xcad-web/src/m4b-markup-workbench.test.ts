@@ -242,7 +242,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
 
-    // Shortcut 'b' opens BookmarkPanel on left-rail, temporarily hiding MarkupToolSubPanel while keeping right-hand LayerPanel open on desktop
+    // Shortcut 'b' opens BookmarkPanel on left-rail (single-focus exits markup mode cleanly) while keeping desktop LayerPanel open
     await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', cancelable: true }));
@@ -250,6 +250,9 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.get('[data-testid="tool-markup"]').attributes('aria-pressed')).toBe('false');
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
 
     // Ctrl+Z inside editable input MUST NOT be intercepted (defaultPrevented === false)
     const bmInput = wrapper.get('[data-testid="bookmark-title-input"]').element as HTMLInputElement;
@@ -263,15 +266,19 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     bmInput.dispatchEvent(inputUndo);
     expect(inputUndo.defaultPrevented).toBe(false);
 
-    // Deterministic Escape unwind: bookmark panel (restores MarkupToolSubPanel) -> layer panel -> stamp popover -> markup mode
+    // Deterministic Escape unwind: bookmark panel (returns to 平移) -> layer panel; then markup stamp popover -> markup mode
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', cancelable: true }));
+    await nextTick();
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
     await wrapper.get('[data-testid="markup-tool-stamp"]').trigger('click');
     expect(wrapper.find('[data-testid="stamp-picker-popover"]').exists()).toBe(true);
 
@@ -283,14 +290,18 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
 
-    // Re-open BookmarkPanel and verify Escape closes it cleanly
+    // Re-open BookmarkPanel and verify Escape closes it cleanly back to 平移
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
 
     wrapper.unmount();
   });

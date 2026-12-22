@@ -91,7 +91,7 @@ function createMockClient(handlers: {
 }
 
 describe('@xcad/web Workbench App', () => {
-  it('mounts M1 detached capsule layout, refreshes diagnostics on open, and persists theme states including system', async () => {
+  it('mounts M1 detached capsule layout, refreshes server health on open without diagnostics disclosure, and persists 3 theme states', async () => {
     let healthCalls = 0;
     const client = createMockClient({
       healthOk: true,
@@ -119,16 +119,17 @@ describe('@xcad/web Workbench App', () => {
     });
     const callsBeforeOpen = healthCalls;
 
-    // Open Display Settings native <dialog> -> refreshes diagnostics and exposes WASM + server + WebGL status.
+    // Open Display Settings panel -> refreshes server health in full mode without rendering system diagnostics disclosure.
     await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
     await vi.waitFor(() => {
       expect(healthCalls).toBeGreaterThan(callsBeforeOpen);
-      expect(wrapper.get('[data-testid="diag-sdk"]').text()).toContain('0.1.0');
-      expect(wrapper.get('[data-testid="diag-wasm"]').text()).toContain('XCF1:v1');
-      expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('ok');
-      expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('XCF v1');
-      expect(wrapper.get('[data-testid="diag-webgl"]').text().length).toBeGreaterThan(0);
+      expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
     });
+    expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="diag-sdk"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="diag-wasm"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="diag-server"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="diag-webgl"]').exists()).toBe(false);
 
     // Switch theme across light / gray / dark and verify explicit persistence in localStorage (no system option).
     await wrapper.get('[data-testid="theme-option-light"]').trigger('click');
@@ -274,16 +275,19 @@ describe('@xcad/web Workbench App', () => {
     const client = createMockClient({ healthOk: false, uploadFail: () => failNextUpload });
     const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
 
-    // Empty workbench keeps DisplaySettingsPanel in theme-only mode (no diagnostics until a drawing is active).
+    // Empty workbench keeps DisplaySettingsPanel in theme-only mode (no canvas controls or diagnostics).
     await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
 
-    // Loading a drawing switches DisplaySettingsPanel to full mode and exposes offline server diagnostics.
+    // Loading a drawing switches DisplaySettingsPanel to full mode while keeping diagnostics omitted.
     await openStubDrawingInApp(wrapper);
     await vi.waitFor(() => {
-      expect(wrapper.get('[data-testid="diag-wasm"]').text()).toContain('XCF1:v1');
-      expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('ECONNREFUSED');
+      expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
     });
+    expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="diag-wasm"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="diag-server"]').exists()).toBe(false);
 
     failNextUpload = true;
     const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;

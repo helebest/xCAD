@@ -901,13 +901,13 @@ async function uploadBuffer(page: Page, name: string, buffer: Buffer): Promise<v
 
 async function assertSearchHit(page: Page, query: string): Promise<void> {
   await page.getByTestId('search-input').fill(query);
-  await expect(page.getByTestId('search-count')).toHaveText('1/1');
+  await expect(page.getByTestId('search-results-list').locator('li')).toHaveCount(1);
   await expect(page.getByTestId('search-result-0')).toContainText(query);
 }
 
 async function assertSearchMiss(page: Page, query: string): Promise<void> {
   await page.getByTestId('search-input').fill(query);
-  await expect(page.getByTestId('search-count')).toHaveText('0');
+  await expect(page.getByTestId('search-empty')).toBeVisible();
   await expect(page.getByTestId('search-result-0')).toHaveCount(0);
 }
 

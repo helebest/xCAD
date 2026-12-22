@@ -245,7 +245,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(fullPanel.text()).not.toContain('画布与界面主题');
       expect(fullPanel.text()).not.toContain('实时切换底色并自动触发 ACI 7 黑白反色');
       expect(fullWrap.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
-      expect(fullWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
+      expect(fullWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       fullWrap.unmount();
 
       const themeOnlyWrap = mount(DisplaySettingsPanel, {
@@ -404,7 +404,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           expect(wrapper.find('[data-testid="toggle-show-ucs-icon"]').exists()).toBe(true);
           expect(wrapper.find('[data-testid="view-rotation-0"]').exists()).toBe(true);
           expect(wrapper.find('[data-testid="toggle-watermark"]').exists()).toBe(true);
-          expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
+          expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
           expect(healthCalls).toBe(healthCallsAfterMount + 1);
         });
         expect(wrapper.get('[data-testid="display-settings-panel"]').text()).toContain('外观主题');
@@ -419,7 +419,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
         await vi.waitFor(() => {
           expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
-          expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
+          expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
           expect(healthCalls).toBe(healthCallsAfterMount + 2);
         });
       } finally {

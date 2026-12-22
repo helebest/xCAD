@@ -706,19 +706,27 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
       await nextTick();
       expect(wrapper.find('[data-testid="minimap-overlay"]').exists()).toBe(true);
 
-      // P1-e: Ctrl+F search panel displaces MeasureToolSubPanel so they never overlap, and Escape restores it
+      // P1-e: Ctrl+F opens search panel under left-rail single-focus (exits Measure cleanly) and Escape returns to 平移
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true }));
       await nextTick();
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-search"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
 
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       await nextTick();
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+
+      // Re-enter Measure mode before narrow-screen right-inspector displacement check (P1-h)
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      await nextTick();
       expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
-      // P1-h: On narrow viewport (390px), ANY inspector (layers / display settings / bookmarks)
-      // displaces MeasureToolSubPanel, restores it on close, and clicking tool-measure closes the inspector.
+      // P1-h: On narrow viewport (390px), right-hand inspectors (layers / display settings)
+      // displace MeasureToolSubPanel, restore it on close, and clicking tool-measure closes the inspector.
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true }));
       await nextTick();
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);

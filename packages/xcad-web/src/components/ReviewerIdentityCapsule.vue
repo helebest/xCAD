@@ -7,11 +7,11 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Popover } from './ui/popover';
 
-const ROLE_OPTIONS: readonly { value: ReviewerRole; label: string; desc: string }[] = [
-  { value: 'reviewer', label: '校审人', desc: '提出批注、复核关闭、驳回重开与清空' },
-  { value: 'designer', label: '设计师', desc: '回复处理、标记已改与编辑本人批注' },
-  { value: 'admin', label: '管理员', desc: '完整校审与管理权限' },
-  { value: 'viewer', label: '只读访客', desc: '仅可浏览图纸与批注列表' },
+const ROLE_OPTIONS: readonly { value: ReviewerRole; label: string }[] = [
+  { value: 'reviewer', label: '校审人' },
+  { value: 'designer', label: '设计师' },
+  { value: 'admin', label: '管理员' },
+  { value: 'viewer', label: '只读访客' },
 ];
 
 const props = defineProps<{
@@ -151,7 +151,7 @@ function handleApply(): void {
               <RiLockLine class="w-3.5 h-3.5 text-text-secondary shrink-0" aria-hidden="true" />
               <span>审图身份</span>
             </span>
-            <Badge mono data-testid="reviewer-connection-badge">
+            <Badge class="font-sans tabular-nums" data-testid="reviewer-connection-badge">
               {{ popoverConnectionBadgeText }}
             </Badge>
           </div>
@@ -168,7 +168,7 @@ function handleApply(): void {
           </div>
           <div
             v-if="peerCount > 0"
-            class="inline-flex items-center gap-1 text-meta font-mono tabular-nums text-status-success"
+            class="inline-flex items-center gap-1 text-meta font-sans tabular-nums text-status-success"
             data-testid="collab-peer-count"
           >
             <RiGroupLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -193,7 +193,7 @@ function handleApply(): void {
         <div class="px-3 py-2.5 flex flex-col gap-1.5">
           <div class="flex items-center justify-between">
             <span class="text-section font-medium text-foreground">审图身份</span>
-            <Badge mono data-testid="reviewer-connection-badge">{{ popoverConnectionBadgeText }}</Badge>
+            <Badge class="font-sans tabular-nums" data-testid="reviewer-connection-badge">{{ popoverConnectionBadgeText }}</Badge>
           </div>
           <label class="flex flex-col gap-1">
             <span class="text-meta text-text-secondary">显示名称</span>
@@ -221,7 +221,7 @@ function handleApply(): void {
             role="radio"
             :aria-checked="draftRole === opt.value"
             :tabindex="draftRole === opt.value ? 0 : -1"
-            class="flex items-start justify-between gap-2 px-2 py-1.5 rounded-sm border text-left cursor-pointer transition-colors duration-150 ease-out"
+            class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm border text-left cursor-pointer transition-colors duration-150 ease-out"
             :class="
               draftRole === opt.value
                 ? 'border-outline bg-surface-container text-foreground'
@@ -231,33 +231,23 @@ function handleApply(): void {
             @click="draftRole = opt.value"
             @keydown="handleRoleKeyDown($event, idx)"
           >
-            <span class="flex flex-col min-w-0">
-              <span class="text-control font-medium">{{ opt.label }}</span>
-              <span class="text-meta text-text-secondary">{{ opt.desc }}</span>
-            </span>
+            <span class="text-control font-medium truncate">{{ opt.label }}</span>
             <RiCheckLine
               v-if="draftRole === opt.value"
-              class="w-3.5 h-3.5 text-foreground shrink-0 mt-0.5"
+              class="w-3.5 h-3.5 text-foreground shrink-0"
               aria-hidden="true"
             />
           </button>
         </div>
 
-        <div class="px-3 py-2 flex items-center justify-between gap-2">
-          <span
-            class="text-meta font-mono text-text-muted truncate"
-            :title="userSub"
-            data-testid="reviewer-session-id"
-          >
-            {{ shortSessionId }}
-          </span>
+        <div class="px-3 py-2 flex items-center justify-end">
           <Button
             variant="primary"
             size="sm"
             data-testid="btn-apply-identity"
             @click="handleApply"
           >
-            应用身份
+            应用
           </Button>
         </div>
       </div>

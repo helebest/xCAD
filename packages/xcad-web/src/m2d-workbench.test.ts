@@ -315,18 +315,26 @@ describe('M2d MinimapOverlay (B-11) & TextSearchPanel (B-12)', () => {
       },
     });
 
-    expect(wrapper.get('[data-testid="search-count"]').text()).toBe('1/2');
+    expect(wrapper.find('[data-testid="search-count"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="search-prev"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="search-next"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="search-case-toggle"]').exists()).toBe(false);
+
+    expect(wrapper.find('[data-testid="search-results-list"]').exists()).toBe(true);
     const items = wrapper.findAll('[data-testid^="search-result-"]');
     expect(items.length).toBe(2);
 
     await wrapper.get('[data-testid="search-result-1"]').trigger('click');
     expect(wrapper.emitted('selectResult')?.[0]).toEqual([1, matches[1]]);
 
-    await wrapper.get('[data-testid="search-next"]').trigger('click');
+    await wrapper.get('[data-testid="search-input"]').trigger('keydown', { key: 'Enter' });
     expect(wrapper.emitted('nextResult')?.length).toBe(1);
 
-    await wrapper.get('[data-testid="search-case-toggle"]').trigger('click');
-    expect(wrapper.emitted('update:caseSensitive')?.[0]).toEqual([true]);
+    await wrapper.get('[data-testid="search-input"]').trigger('keydown', { key: 'Enter', shiftKey: true });
+    expect(wrapper.emitted('prevResult')?.length).toBe(1);
+
+    await wrapper.setProps({ results: [], activeResultIndex: -1 });
+    expect(wrapper.find('[data-testid="search-empty"]').exists()).toBe(true);
 
     // Verify oriented CHR0 parallelogram corner projection
     const cam = new CadCamera();

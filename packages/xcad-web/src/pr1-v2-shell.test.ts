@@ -271,6 +271,28 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       await wrapper.get('[data-testid="tool-pan"]').trigger('click');
       expect(wrapper.emitted('select-pan')).toHaveLength(1);
 
+      // Single-focus rule: opening search or bookmarks removes highlight from 平移 & 放大
+      await wrapper.setProps({ searchPanelOpen: true, bookmarkPanelOpen: false, activeTool: 'pan' });
+      expect(wrapper.get('[data-testid="tool-search"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe('false');
+
+      await wrapper.setProps({ searchPanelOpen: true, activeTool: 'zoom-window' });
+      expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe('false');
+
+      await wrapper.setProps({ searchPanelOpen: false, bookmarkPanelOpen: true, activeTool: 'pan' });
+      expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-search"]').attributes('aria-pressed')).toBe('false');
+
+      await wrapper.setProps({ searchPanelOpen: false, bookmarkPanelOpen: true, activeTool: 'zoom-window' });
+      expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe('false');
+
+      // Closing both panels restores 平移 highlight
+      await wrapper.setProps({ searchPanelOpen: false, bookmarkPanelOpen: false, activeTool: 'pan' });
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="tool-bookmarks"]').attributes('aria-pressed')).toBe('false');
+
       wrapper.unmount();
     });
   });
