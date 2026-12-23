@@ -1255,7 +1255,7 @@ export class XCadSdkHud {
                 'data-xcad-layout-id': String(layout.id),
               },
               [
-                this._el('span', undefined, [layout.nickName]),
+                this._el('span', 'xcad-sdk-layer-name', { title: layout.nickName }, [layout.nickName]),
                 layout.isActive ? this._icon('check', 'xcad-sdk-layout-check') : null,
               ],
               () => {

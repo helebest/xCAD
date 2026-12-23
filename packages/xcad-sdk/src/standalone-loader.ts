@@ -51,6 +51,55 @@ function parseContentRangeTotalLength(header: string | null): number | null {
   return Number.isSafeInteger(total) && total >= 0 ? total : null;
 }
 
+function parsePositiveContentLength(header: string | null): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const total = Number(trimmed);
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
+async function readResponseArrayBuffer(
+  resp: Response,
+  signal?: AbortSignal,
+  onBytes?: (loaded: number) => void,
+): Promise<ArrayBuffer> {
+  if (onBytes && resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let loaded = 0;
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          void reader.cancel().catch(() => {});
+          throw createAbortError();
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          onBytes(loaded);
+        }
+      }
+    } catch (err) {
+      void reader.cancel().catch(() => {});
+      if (signal?.aborted) throw createAbortError();
+      throw err;
+    }
+    const merged = new Uint8Array(loaded);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return merged.buffer;
+  }
+  const buf = await resp.arrayBuffer();
+  onBytes?.(buf.byteLength);
+  return buf;
+}
+
 function normalizeToUint8Array(source: ArrayBuffer | Uint8Array): Uint8Array {
   return source instanceof Uint8Array ? source : new Uint8Array(source);
 }
@@ -95,10 +144,16 @@ export class IncrementalArchiveStreamBuffer {
   private readonly _waiters = new Set<StreamWaiter>();
   private readonly _doneWaiters = new Set<StreamWaiter>();
   private readonly _reader: ReadableStreamDefaultReader<Uint8Array>;
+  private _onProgress: ((receivedBytes: number) => void) | null;
 
-  constructor(stream: ReadableStream<Uint8Array>) {
+  constructor(stream: ReadableStream<Uint8Array>, onProgress?: (receivedBytes: number) => void) {
     this._reader = stream.getReader();
+    this._onProgress = onProgress ?? null;
     void this._pump();
+  }
+
+  clearProgressListener(): void {
+    this._onProgress = null;
   }
 
   private async _pump(): Promise<void> {
@@ -136,6 +191,7 @@ export class IncrementalArchiveStreamBuffer {
     this._ensureCapacity(nextLen);
     this._buf.set(chunk, this._receivedLen);
     this._receivedLen = nextLen;
+    this._onProgress?.(nextLen);
 
     for (const waiter of Array.from(this._waiters)) {
       if (this._receivedLen >= waiter._requiredBytes) {
@@ -395,6 +451,7 @@ async function fetchExactRange(
   offset: number,
   length: number,
   signal?: AbortSignal,
+  onBytes?: (loaded: number) => void,
 ): Promise<ArrayBuffer> {
   if (signal?.aborted) throw createAbortError();
   if (length <= 0) return new ArrayBuffer(0);
@@ -408,10 +465,10 @@ async function fetchExactRange(
     ...(signal ? { signal } : {}),
   });
   if (resp.status === 206) {
-    return resp.arrayBuffer();
+    return readResponseArrayBuffer(resp, signal, onBytes);
   }
   if (resp.status === 200) {
-    const full = new Uint8Array(await resp.arrayBuffer());
+    const full = new Uint8Array(await readResponseArrayBuffer(resp, signal, onBytes));
     if (offset + length > full.byteLength) {
       throw new Error(
         `Range fallback response truncated (${offset + length} > ${full.byteLength})`,
@@ -441,6 +498,22 @@ export async function resolveStandaloneXcfSource(
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const baseHeaders: Record<string, string> = { ...(options.headers ?? {}) };
   const signal = options.signal;
+  const onProgress = options.onProgress;
+  const emitDownload = (
+    loadedBytes: number,
+    totalBytes: number | null,
+    percentOverride?: number | null,
+  ) => {
+    if (!onProgress) return;
+    const percent =
+      percentOverride !== undefined
+        ? percentOverride
+        : totalBytes && totalBytes > 0
+          ? Math.min(82, Math.max(0, Math.round((loadedBytes / totalBytes) * 82)))
+          : null;
+    onProgress({ phase: 'download', loadedBytes, totalBytes, percent });
+  };
+  onProgress?.({ phase: 'probe', loadedBytes: 0, totalBytes: null, percent: null });
 
   const probeResp = await fetchFn(source, {
     method: 'GET',
@@ -475,10 +548,20 @@ export async function resolveStandaloneXcfSource(
         throw new Error('ProgressiveArchive is missing a Lod0 subframe entry');
       }
       const lod0End = lod0.fileOffset + lod0.byteLen;
+      emitDownload(Math.min(prefix.byteLength, lod0End), lod0End);
       const lod0Buffer =
         prefix.byteLength >= lod0End
           ? prefix.slice(lod0.fileOffset, lod0End).buffer
-          : await fetchExactRange(fetchFn, source, baseHeaders, lod0.fileOffset, lod0.byteLen, signal);
+          : await fetchExactRange(
+              fetchFn,
+              source,
+              baseHeaders,
+              lod0.fileOffset,
+              lod0.byteLen,
+              signal,
+              (n) => emitDownload(Math.min(lod0End, lod0.fileOffset + n), lod0End),
+            );
+      emitDownload(lod0End, lod0End, 82);
       verifySubframeWireChecksum(lod0Buffer, lod0.etagXxh3Hex, 'Archive Lod0');
 
       const archiveAbort = new AbortController();
@@ -553,9 +636,11 @@ export async function resolveStandaloneXcfSource(
 
     // Non-archive (Compact / Lod0) returned 206 Partial Content:
     if (totalLength !== null && prefix.byteLength >= totalLength) {
+      emitDownload(totalLength, totalLength, 82);
       return { kind: 'singleFrame', buffer: toStandaloneArrayBuffer(prefix) };
     }
     if (totalLength !== null && totalLength > prefix.byteLength) {
+      emitDownload(prefix.byteLength, totalLength);
       const tailBuf = await fetchExactRange(
         fetchFn,
         source,
@@ -563,7 +648,9 @@ export async function resolveStandaloneXcfSource(
         prefix.byteLength,
         totalLength - prefix.byteLength,
         signal,
+        (n) => emitDownload(Math.min(totalLength, prefix.byteLength + n), totalLength),
       );
+      emitDownload(totalLength, totalLength, 82);
       return {
         kind: 'singleFrame',
         buffer: toStandaloneArrayBuffer(concatUint8Arrays(prefix, new Uint8Array(tailBuf))),
@@ -577,12 +664,25 @@ export async function resolveStandaloneXcfSource(
     if (!fullResp.ok) {
       throw new Error(`Failed to fetch standalone XCF (${source}): HTTP ${fullResp.status}`);
     }
-    return resolveFromMemoryBytes(new Uint8Array(await fullResp.arrayBuffer()));
+    const fullLen = parsePositiveContentLength(fullResp.headers?.get?.('Content-Length') ?? null);
+    const fullBuf = await readResponseArrayBuffer(fullResp, signal, (n) => emitDownload(n, fullLen));
+    emitDownload(fullBuf.byteLength, fullLen ?? fullBuf.byteLength, 82);
+    return resolveFromMemoryBytes(new Uint8Array(fullBuf));
   }
 
   if (probeResp.status === 200) {
+    const contentLength = parsePositiveContentLength(
+      probeResp.headers?.get?.('Content-Length') ?? null,
+    );
     if (probeResp.body && typeof probeResp.body.getReader === 'function') {
-      const streamBuf = new IncrementalArchiveStreamBuffer(probeResp.body);
+      let targetBytes = contentLength;
+      const streamBuf = new IncrementalArchiveStreamBuffer(
+        probeResp.body,
+        onProgress
+          ? (received) =>
+              emitDownload(targetBytes ? Math.min(received, targetBytes) : received, targetBytes)
+          : undefined,
+      );
       try {
         await streamBuf.waitForBytes(XCF_HEADER_BYTES, signal);
         const header32 = inspectXcfHeader(streamBuf.peekPrefix(XCF_HEADER_BYTES));
@@ -596,8 +696,13 @@ export async function resolveStandaloneXcfSource(
           if (!lod0) {
             throw new Error('ProgressiveArchive is missing a Lod0 subframe entry');
           }
+          const lod0End = lod0.fileOffset + lod0.byteLen;
+          targetBytes = lod0End;
+          emitDownload(Math.min(streamBuf.peekPrefix(lod0End).byteLength, lod0End), lod0End);
           // Wait ONLY until Lod0 bytes have arrived so first paint happens immediately!
           const lod0Buffer = await streamBuf.readRange(lod0.fileOffset, lod0.byteLen, signal);
+          streamBuf.clearProgressListener();
+          emitDownload(lod0End, lod0End, 82);
           verifySubframeWireChecksum(lod0Buffer, lod0.etagXxh3Hex, 'Archive Lod0');
           const tileDescriptors = buildTileDescriptorsFromArchive(directory.tiles);
           const tileMap = buildTileLookupMap(directory.tiles);
@@ -638,6 +743,8 @@ export async function resolveStandaloneXcfSource(
 
         // Compact / single-frame over 200 stream: drain full frame.
         const fullBuffer = await streamBuf.waitForAll(signal);
+        streamBuf.clearProgressListener();
+        emitDownload(fullBuffer.byteLength, targetBytes ?? fullBuffer.byteLength, 82);
         return { kind: 'singleFrame', buffer: fullBuffer };
       } catch (err) {
         streamBuf.cancel();
@@ -646,6 +753,7 @@ export async function resolveStandaloneXcfSource(
     }
 
     const fullBytes = new Uint8Array(await probeResp.arrayBuffer());
+    emitDownload(fullBytes.byteLength, contentLength ?? fullBytes.byteLength, 82);
     return resolveFromMemoryBytes(fullBytes);
   }
 

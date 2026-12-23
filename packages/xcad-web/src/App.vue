@@ -75,7 +75,6 @@ import {
   RiFileList2Line,
   RiFolderOpenLine,
   RiImageAddLine,
-  RiRefreshLine,
 } from '@remixicon/vue';
 import {
   AnnotationConflictError,
@@ -204,6 +203,7 @@ import UploadDrawingDialog, {
   type UploadFileOutcome,
   type UploadFileProgressOptions,
 } from './components/UploadDrawingDialog.vue';
+import WorkbenchLoadingCard from './components/WorkbenchLoadingCard.vue';
 import XCadLogo from './components/XCadLogo.vue';
 import { Button, IconButton } from './components/ui/button';
 import { Dialog } from './components/ui/dialog';
@@ -331,6 +331,49 @@ const serverError = ref<string | null>(null);
 const webglError = ref<string | null>(null);
 const errorMessage = ref<string | null>(null);
 const isLoadingDrawing = ref<boolean>(false);
+const DEFAULT_LOADING_TITLE = '正在加载图纸…';
+const DEFAULT_LOADING_STAGE_CAPTION = '服务端正在按需矢量化布局图元';
+const STREAMING_LOADING_STAGE_CAPTION = '正在流式传输几何图元块';
+const DECODE_LOADING_STAGE_CAPTION = '正在构建 WebGL2 几何缓冲与捕捉索引';
+const DEFAULT_LOADING_TELEMETRY = 'TTFB 等待';
+const loadingStageTitle = ref<string>(DEFAULT_LOADING_TITLE);
+const loadingProgressPct = ref<number | null>(null);
+const loadingStageCaption = ref<string>(DEFAULT_LOADING_STAGE_CAPTION);
+const loadingTelemetryText = ref<string>(DEFAULT_LOADING_TELEMETRY);
+
+function formatLoadingTransferMb(loadedBytes: number, totalBytes: number | null): string {
+  const safeLoaded = Math.max(0, Number.isFinite(loadedBytes) ? loadedBytes : 0);
+  const loadedMb = (safeLoaded / 1_048_576).toFixed(1);
+  if (totalBytes !== null && Number.isFinite(totalBytes) && totalBytes > 0) {
+    const totalMb = (totalBytes / 1_048_576).toFixed(1);
+    return `${loadedMb} / ${totalMb} MB`;
+  }
+  return safeLoaded > 0 ? `${loadedMb} MB` : DEFAULT_LOADING_TELEMETRY;
+}
+
+function beginLoadingProgress(
+  title: string,
+  caption = DEFAULT_LOADING_STAGE_CAPTION,
+  telemetry = DEFAULT_LOADING_TELEMETRY,
+): void {
+  loadingStageTitle.value = title;
+  loadingProgressPct.value = null;
+  loadingStageCaption.value = caption;
+  loadingTelemetryText.value = telemetry;
+}
+
+function resetLoadingProgress(): void {
+  loadingStageTitle.value = DEFAULT_LOADING_TITLE;
+  loadingProgressPct.value = null;
+  loadingStageCaption.value = DEFAULT_LOADING_STAGE_CAPTION;
+  loadingTelemetryText.value = DEFAULT_LOADING_TELEMETRY;
+}
+
+function isLayoutSceneCached(docId: string, layoutId: string): boolean {
+  return Boolean(
+    viewer && !viewer.isDisposed() && loadedSceneKeys.has(makeSceneKey(docId, layoutId)),
+  );
+}
 const isDragOver = ref<boolean>(false);
 
 // Drawings, layouts, layers, multi-scene caches
@@ -7174,6 +7217,9 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
   const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
+  beginLoadingProgress(
+    targetDoc.title ? `正在加载图纸：${targetDoc.title}` : DEFAULT_LOADING_TITLE,
+  );
   isLoadingDrawing.value = true;
   activeView.value = 'workbench';
   try {
@@ -7241,6 +7287,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
   } finally {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
   }
 }
@@ -7251,12 +7298,32 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
   if (doc.revId === rev.revId) return;
 
   const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
+  const cachedRevDetail = revisionsByDocId.get(doc.docId)?.get(rev.revId);
+  const cachedMatchedLayout = cachedRevDetail
+    ? (cachedRevDetail.layouts.find((l) => l.name.normalize('NFC').trim() === prevLayoutNorm) ??
+      cachedRevDetail.layouts.find((l) => !l.isPaper) ??
+      cachedRevDetail.layouts[0] ??
+      null)
+    : null;
+  const cached = Boolean(
+    cachedRevDetail &&
+      cachedMatchedLayout &&
+      isLayoutSceneCached(cachedRevDetail.docId, cachedMatchedLayout.layoutId),
+  );
+  const loadingTitle = rev.revNo
+    ? `正在加载图纸：${doc.title} [v${rev.revNo}]`
+    : doc.title
+      ? `正在加载图纸：${doc.title}`
+      : DEFAULT_LOADING_TITLE;
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
-  isLoadingDrawing.value = true;
+  if (!cached) {
+    beginLoadingProgress(loadingTitle);
+    isLoadingDrawing.value = true;
+  }
   try {
     cacheRevisionDetail(doc);
-    let revDetail = revisionsByDocId.get(doc.docId)?.get(rev.revId);
+    let revDetail = cachedRevDetail;
     if (!revDetail) {
       revDetail = await client.getDrawing(doc.docId, rev.revId);
       cacheRevisionDetail(revDetail);
@@ -7269,7 +7336,7 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
       revDetail.layouts[0] ??
       null;
     if (matchedLayout) {
-      await activateDrawingLayout(revDetail, matchedLayout, reqId);
+      await activateDrawingLayout(revDetail, matchedLayout, reqId, false, loadingTitle);
     }
   } catch (err) {
     if (reqId === loadRequestSeq) {
@@ -7278,6 +7345,7 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
   } finally {
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
   }
 }
@@ -7897,6 +7965,7 @@ async function activateDrawingLayout(
   layout: LayoutDto,
   reqId: number,
   forceReload = false,
+  loadingTitle?: string,
 ): Promise<boolean> {
   const sceneKey = makeSceneKey(doc.docId, layout.layoutId);
   const isDocStillOpen = () =>
@@ -7932,75 +8001,119 @@ async function activateDrawingLayout(
     }
   }
 
-  const xcfBuffer = await client.fetchLayoutXcf(layout.xcfUrl);
-  if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
+  const resolvedTitle =
+    loadingTitle ?? (doc.title ? `正在加载图纸：${doc.title}` : DEFAULT_LOADING_TITLE);
+  let acquiredLoading = false;
+  if (reqId === loadRequestSeq) {
+    if (!isLoadingDrawing.value) {
+      beginLoadingProgress(resolvedTitle);
+      isLoadingDrawing.value = true;
+      acquiredLoading = true;
+    } else {
+      loadingStageTitle.value = resolvedTitle;
+    }
+  }
 
-  if (viewer && !viewer.isDisposed()) {
-    const loadDoc = resolveLatestRevisionSnapshot(doc);
-    const summary = await viewer.loadSceneBuffer(sceneKey, xcfBuffer, {
-      docId: loadDoc.docId,
-      ...(loadDoc.revId ? { revId: loadDoc.revId } : {}),
-      layoutId: layout.layoutId,
-      ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
-      ...(layout.etag ? { etag: layout.etag } : {}),
-      ...(layout.layoutGeneration !== undefined
-        ? { layoutGeneration: layout.layoutGeneration }
-        : {}),
-      ...(loadDoc.rasterBindings ? { rasterBindings: loadDoc.rasterBindings } : {}),
-      client,
-      activate: false,
-    });
-    if (!isDocStillOpen()) {
-      viewer.closeScene(sceneKey);
-      return false;
+  try {
+    const onDownloadProgress = (loadedBytes: number, totalBytes: number | null): void => {
+      if (reqId !== loadRequestSeq || !isDocStillOpen()) return;
+      loadingStageCaption.value = STREAMING_LOADING_STAGE_CAPTION;
+      loadingTelemetryText.value = formatLoadingTransferMb(loadedBytes, totalBytes);
+      if (totalBytes !== null && Number.isFinite(totalBytes) && totalBytes > 0) {
+        const ratio = Math.max(0, Math.min(1, loadedBytes / totalBytes));
+        loadingProgressPct.value = Math.round(15 + ratio * 70);
+      } else {
+        loadingProgressPct.value = null;
+      }
+    };
+
+    const xcfBuffer = await client.fetchLayoutXcf(
+      layout.xcfUrl,
+      20,
+      undefined,
+      onDownloadProgress,
+    );
+    if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
+
+    if (viewer && !viewer.isDisposed()) {
+      loadingProgressPct.value = 92;
+      loadingStageCaption.value = DECODE_LOADING_STAGE_CAPTION;
+      if (layout.primCount > 0) {
+        loadingTelemetryText.value = `${layout.primCount.toLocaleString('en-US')} 图元`;
+      } else if (loadingTelemetryText.value === DEFAULT_LOADING_TELEMETRY) {
+        loadingTelemetryText.value = '';
+      }
+      const loadDoc = resolveLatestRevisionSnapshot(doc);
+      const summary = await viewer.loadSceneBuffer(sceneKey, xcfBuffer, {
+        docId: loadDoc.docId,
+        ...(loadDoc.revId ? { revId: loadDoc.revId } : {}),
+        layoutId: layout.layoutId,
+        ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
+        ...(layout.etag ? { etag: layout.etag } : {}),
+        ...(layout.layoutGeneration !== undefined
+          ? { layoutGeneration: layout.layoutGeneration }
+          : {}),
+        ...(loadDoc.rasterBindings ? { rasterBindings: loadDoc.rasterBindings } : {}),
+        client,
+        activate: false,
+      });
+      if (!isDocStillOpen()) {
+        viewer.closeScene(sceneKey);
+        return false;
+      }
+      loadedSceneKeys.add(sceneKey);
+      const normalizedExtents = normalizeExtentsFromSummary(summary);
+      sceneExtentsByKey.set(sceneKey, normalizedExtents);
+      if (reqId !== loadRequestSeq) {
+        return false;
+      }
+      viewer.switchScene(sceneKey);
+      completedThumbnailScenes.delete(sceneKey);
+      evictSearchIndexKey(sceneKey);
+      const committedDoc = resolveLatestRevisionSnapshot(doc);
+      upsertDrawing(committedDoc);
+      activeDocId.value = committedDoc.docId;
+      activeLayoutId.value = layout.layoutId;
+      docLastLayoutMap.set(committedDoc.docId, layout.layoutId);
+      sceneSummary.value = summary;
+      layers.value = summary.layers.map((l) => ({ ...l }));
+      sceneExtents.value = normalizedExtents;
+      tileProgress.value = viewer.getTileProgress(sceneKey);
+      syncLayoutPrimCount(committedDoc.docId, layout.layoutId, summary);
+      resetSearchForSceneChange();
+      syncCameraSnapshot();
+      if (
+        committedDoc.rasterBindings &&
+        committedDoc.rasterBindings !== loadDoc.rasterBindings &&
+        Object.keys(committedDoc.rasterBindings).length > 0
+      ) {
+        void viewer.updateRasterBindings(committedDoc.rasterBindings, sceneKey, client);
+      }
+      void refreshSceneThumbnail(sceneKey);
+      if (searchPanelOpen.value) {
+        void ensureSearchIndexAndRun();
+      }
+      return true;
     }
-    loadedSceneKeys.add(sceneKey);
-    const normalizedExtents = normalizeExtentsFromSummary(summary);
-    sceneExtentsByKey.set(sceneKey, normalizedExtents);
-    if (reqId !== loadRequestSeq) {
-      return false;
-    }
-    viewer.switchScene(sceneKey);
-    completedThumbnailScenes.delete(sceneKey);
-    evictSearchIndexKey(sceneKey);
+
+    // Headless / no-WebGL2 fallback: still commit selection atomically after fetch succeeds.
+    if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
     const committedDoc = resolveLatestRevisionSnapshot(doc);
     upsertDrawing(committedDoc);
     activeDocId.value = committedDoc.docId;
     activeLayoutId.value = layout.layoutId;
-    docLastLayoutMap.set(committedDoc.docId, layout.layoutId);
-    sceneSummary.value = summary;
-    layers.value = summary.layers.map((l) => ({ ...l }));
-    sceneExtents.value = normalizedExtents;
-    tileProgress.value = viewer.getTileProgress(sceneKey);
-    syncLayoutPrimCount(committedDoc.docId, layout.layoutId, summary);
+    docLastLayoutMap.set(doc.docId, layout.layoutId);
     resetSearchForSceneChange();
-    syncCameraSnapshot();
-    if (
-      committedDoc.rasterBindings &&
-      committedDoc.rasterBindings !== loadDoc.rasterBindings &&
-      Object.keys(committedDoc.rasterBindings).length > 0
-    ) {
-      void viewer.updateRasterBindings(committedDoc.rasterBindings, sceneKey, client);
-    }
-    void refreshSceneThumbnail(sceneKey);
     if (searchPanelOpen.value) {
       void ensureSearchIndexAndRun();
     }
     return true;
+  } finally {
+    if (acquiredLoading && reqId === loadRequestSeq) {
+      isLoadingDrawing.value = false;
+      resetLoadingProgress();
+    }
   }
-
-  // Headless / no-WebGL2 fallback: still commit selection atomically after fetch succeeds.
-  if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
-  const committedDoc = resolveLatestRevisionSnapshot(doc);
-  upsertDrawing(committedDoc);
-  activeDocId.value = committedDoc.docId;
-  activeLayoutId.value = layout.layoutId;
-  docLastLayoutMap.set(doc.docId, layout.layoutId);
-  resetSearchForSceneChange();
-  if (searchPanelOpen.value) {
-    void ensureSearchIndexAndRun();
-  }
-  return true;
 }
 
 function upsertDrawing(detail: DrawingDetailDto): void {
@@ -8044,6 +8157,7 @@ async function uploadFileBatch(
 
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
+  beginLoadingProgress(DEFAULT_LOADING_TITLE);
   isLoadingDrawing.value = true;
 
   const errors: string[] = [];
@@ -8149,6 +8263,7 @@ async function uploadFileBatch(
   } finally {
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
   }
 }
@@ -8202,6 +8317,7 @@ async function selectDrawing(
       loadRequestSeq += 1;
     }
     isLoadingDrawing.value = false;
+    resetLoadingProgress();
     if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
       viewer.switchScene(activeSceneKey.value);
     }
@@ -8215,14 +8331,19 @@ async function selectDrawing(
     null;
   if (!targetLayout) return;
 
+  const loadingTitle = doc.title ? `正在加载图纸：${doc.title}` : DEFAULT_LOADING_TITLE;
+  const cached = isLayoutSceneCached(doc.docId, targetLayout.layoutId);
   const reqId = options?.requestSeq ?? ++loadRequestSeq;
   errorMessage.value = null;
-  isLoadingDrawing.value = true;
+  if (!cached) {
+    beginLoadingProgress(loadingTitle);
+    isLoadingDrawing.value = true;
+  }
   if (!options?.preserveView) {
     activeView.value = 'workbench';
   }
   try {
-    await activateDrawingLayout(doc, targetLayout, reqId);
+    await activateDrawingLayout(doc, targetLayout, reqId, false, loadingTitle);
   } catch (err) {
     if (reqId === loadRequestSeq) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
@@ -8230,6 +8351,7 @@ async function selectDrawing(
   } finally {
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
   }
 }
@@ -8468,16 +8590,22 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
       loadRequestSeq += 1;
       inFlightLayoutSwitchReqId = null;
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
     return;
   }
 
+  const loadingTitle = `正在切换布局：${layout.name}`;
+  const cached = isLayoutSceneCached(doc.docId, layout.layoutId);
   const reqId = ++loadRequestSeq;
   inFlightLayoutSwitchReqId = reqId;
   errorMessage.value = null;
-  isLoadingDrawing.value = true;
+  if (!cached) {
+    beginLoadingProgress(loadingTitle);
+    isLoadingDrawing.value = true;
+  }
   try {
-    await activateDrawingLayout(doc, layout, reqId);
+    await activateDrawingLayout(doc, layout, reqId, false, loadingTitle);
   } catch (err) {
     if (reqId === loadRequestSeq) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
@@ -8489,6 +8617,7 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
     }
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
   }
 }
@@ -9207,16 +9336,30 @@ function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): vo
             null;
           if (matchedLayout) {
             const reqId = ++loadRequestSeq;
-            void activateDrawingLayout(nextSessionDetail, matchedLayout, reqId, true).catch(
-              (err) => {
+            const reloadTitle = nextSessionDetail.title
+              ? `正在加载图纸：${nextSessionDetail.title}`
+              : DEFAULT_LOADING_TITLE;
+            void activateDrawingLayout(
+              nextSessionDetail,
+              matchedLayout,
+              reqId,
+              true,
+              reloadTitle,
+            )
+              .catch((err) => {
                 if (reqId === loadRequestSeq && !componentUnmounted) {
                   errorMessage.value =
                     err instanceof Error && err.message
                       ? `刷新最新图纸版本失败：${err.message}`
                       : '刷新最新图纸版本失败';
                 }
-              },
-            );
+              })
+              .finally(() => {
+                if (reqId === loadRequestSeq && !componentUnmounted) {
+                  isLoadingDrawing.value = false;
+                  resetLoadingProgress();
+                }
+              });
           } else {
             upsertDrawing(nextSessionDetail);
           }
@@ -11166,6 +11309,7 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
   const sessionEpoch = embedSessionEpoch;
   const startViewNavSeq = viewNavSeq;
   errorMessage.value = null;
+  beginLoadingProgress(DEFAULT_LOADING_TITLE);
   isLoadingDrawing.value = true;
   try {
     const detail = await client.getDrawing(docId, revId);
@@ -11188,7 +11332,13 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
     const initialLayout =
       detail.layouts.find((l) => !l.isPaper) ?? detail.layouts[0] ?? null;
     if (initialLayout) {
-      await activateDrawingLayout(detail, initialLayout, reqId, true);
+      await activateDrawingLayout(
+        detail,
+        initialLayout,
+        reqId,
+        true,
+        detail.title ? `正在加载图纸：${detail.title}` : DEFAULT_LOADING_TITLE,
+      );
     }
   } catch (err) {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
@@ -11198,6 +11348,7 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
   } finally {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       isLoadingDrawing.value = false;
+      resetLoadingProgress();
     }
   }
 }
@@ -11711,20 +11862,15 @@ onUnmounted(() => {
         aria-hidden="true"
       ></div>
 
-      <!-- Centered cold-load indicator when workbench has no active drawing yet -->
-      <div
-        v-if="activeView === 'workbench' && !hasActiveDrawing && isLoadingDrawing"
-        class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] inline-flex items-center gap-2.5 px-5 py-3.5 bg-surface backdrop-blur-md border border-border rounded-lg shadow-window text-body text-foreground"
-        role="status"
-        aria-live="polite"
-        data-testid="loading-indicator"
-      >
-        <RiRefreshLine
-          class="w-[18px] h-[18px] text-text-secondary animate-spin motion-reduce:animate-none shrink-0"
-          aria-hidden="true"
-        />
-        <span>正在加载图纸…</span>
-      </div>
+      <!-- Centered frosted-glass loading progress card across cold-load, uncached drawing open, and layout/revision switches -->
+      <WorkbenchLoadingCard
+        v-if="activeView === 'workbench' && isLoadingDrawing"
+        :data-testid="!hasActiveDrawing ? 'loading-indicator' : 'workbench-loading-card'"
+        :title="loadingStageTitle"
+        :percent="loadingProgressPct"
+        :stage-caption="loadingStageCaption"
+        :telemetry-text="loadingTelemetryText"
+      />
 
       <!-- Subtle empty-state onboarding capsule when no drawing is open -->
       <div

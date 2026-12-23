@@ -1,4 +1,5 @@
 import {
+  LAYOUT_FLAG_UCSICON_OFF,
   getCachedWasmModule,
   type TextSearchMatch,
   type TextSearchOptions,
@@ -6,6 +7,7 @@ import {
 } from 'xcad-wasm-worker';
 import { solveThreePointDirectedArc } from '../measurement.js';
 import type { SnapKindName, SnapQueryResult, ViewerSceneSummary } from '../types.js';
+import { computeUcsIconGeometry } from '../ucs-icon.js';
 import { XCadViewer } from '../viewer.js';
 import {
   XCadAnnotationsEngine,
@@ -51,6 +53,7 @@ function resolveContainer(options: XCadSdkOptions): HTMLElement {
 function buildLayouts(summary: ViewerSceneSummary): {
   layouts: XCadLayoutInfo[];
   activeLayout: XCadLayoutInfo;
+  activeUcsOff: boolean;
 } {
   const encoderVersion = summary.head.encoderVersion;
   const raw: XcfLayoutMeta[] = summary.layouts ?? [];
@@ -66,7 +69,7 @@ function buildLayouts(summary: ViewerSceneSummary): {
       isActive: true,
       ...versionField,
     };
-    return { layouts: [fallback], activeLayout: fallback };
+    return { layouts: [fallback], activeLayout: fallback, activeUcsOff: false };
   }
   let activeIdx = raw.findIndex((l) => l.isActive);
   if (activeIdx < 0) activeIdx = raw.findIndex((l) => l.isPaper === (summary.head.layoutKind !== 0));
@@ -90,7 +93,11 @@ function buildLayouts(summary: ViewerSceneSummary): {
       ...versionField,
     };
   });
-  return { layouts, activeLayout: layouts[activeIdx]! };
+  const activeRaw = raw[activeIdx];
+  const activeUcsOff = Boolean(
+    activeRaw && ((activeRaw.flags & LAYOUT_FLAG_UCSICON_OFF) !== 0 || activeRaw.ucsIconOff),
+  );
+  return { layouts, activeLayout: layouts[activeIdx]!, activeUcsOff };
 }
 
 function sampleLayoutArcCurve(
@@ -124,6 +131,15 @@ function sampleAnalyticArcWorld(
 }
 
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(Math.max(lo, hi), v));
+const sanitizeErrorDetail = (msg: string): string =>
+  msg.replace(/\bhttps?:\/\/[^\s)'"`<>]+/gi, (raw) => {
+    try {
+      const u = new URL(raw);
+      return `${u.origin}${u.pathname}`;
+    } catch {
+      return raw.replace(/\/\/[^/@\s]+@/, '//').replace(/[?#].*$/, '');
+    }
+  });
 const stopAll = (ev: Event): void => {
   ev.stopImmediatePropagation?.();
   ev.stopPropagation?.();
@@ -206,6 +222,7 @@ export class XCadSDK {
   private _bgMode: XCadBackgroundMode = 'dark';
   private _annotationsVisible = true;
   private _activeLayout: XCadLayoutInfo | null = null;
+  private _activeUcsOff = false;
   private _layouts: XCadLayoutInfo[] = [];
   private _measureAccuracy = 2;
   private _measureProportion = 1;
@@ -230,6 +247,8 @@ export class XCadSDK {
   private _hoverSnap: SnapQueryResult | null = null;
   private readonly _strings: XCadSdkStrings;
   private _bookmarkSeq = 0;
+  private _renderSeq = 0;
+  private _autoTipsSeq: number | null = null;
   private _resizeObserver: ResizeObserver | null = null;
   private _disposed = false;
 
@@ -584,6 +603,17 @@ export class XCadSDK {
     if (this._options.requireAuth && !this._accessToken) {
       throw new Error('Access token is required before render() when requireAuth=true');
     }
+    const mySeq = ++this._renderSeq;
+    this._tips._hideErrorCard();
+    const wantAutoTips = options.autoTips ?? this._options.autoRenderTips ?? true;
+    const hostOwnsProgress = this._tips.isProgressOpen() && this._autoTipsSeq === null;
+    if (!wantAutoTips && this._autoTipsSeq !== null) {
+      this._autoTipsSeq = null;
+      this._tips.closeProgress();
+    }
+    const manageTips = wantAutoTips && !hostOwnsProgress;
+    const progressLabel = options.progressLabel ?? this._strings.loading;
+
     const switchedFile =
       options.fileId !== undefined && this._fileId !== null && options.fileId !== this._fileId;
     this._fileId = options.fileId ?? this._fileId;
@@ -610,19 +640,63 @@ export class XCadSDK {
         headers['Authorization'] = `Bearer ${this._accessToken}`;
       }
     }
-    const summary = await this._viewer.loadStandaloneXcf(resolvedSource, {
-      defaultViewport: options.defaultViewport ?? true,
-      ...(headers && Object.keys(headers).length ? { headers } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-    });
-    if (this._disposed) return;
-    const { layouts, activeLayout } = buildLayouts(summary);
-    this._layouts = layouts;
-    this._activeLayout = activeLayout;
-    this._hud._setSceneData(this.layers, layouts);
-    this._annEngine.onLayoutChanged();
-    this._redrawOverlay();
+    if (manageTips) {
+      this._autoTipsSeq = mySeq;
+      this._tips.showProgress(progressLabel, 8);
+    }
+    try {
+      const summary = await this._viewer.loadStandaloneXcf(resolvedSource, {
+        defaultViewport: options.defaultViewport ?? true,
+        ...(headers && Object.keys(headers).length ? { headers } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+        ...(manageTips
+          ? {
+              onProgress: (p) => {
+                if (this._disposed || this._renderSeq !== mySeq) return;
+                if (p.phase === 'decode') {
+                  this._tips.showProgress(progressLabel, 92);
+                } else if (p.phase === 'download') {
+                  const pct =
+                    p.percent !== null ? Math.round(15 + (p.percent / 82) * 70) : undefined;
+                  this._tips.showProgress(progressLabel, pct);
+                }
+              },
+            }
+          : {}),
+      });
+      if (this._disposed || this._renderSeq !== mySeq) return;
+      const { layouts, activeLayout, activeUcsOff } = buildLayouts(summary);
+      this._layouts = layouts;
+      this._activeLayout = activeLayout;
+      this._activeUcsOff = activeUcsOff;
+      this._hud._setSceneData(this.layers, layouts);
+      this._annEngine.onLayoutChanged();
+      this._redrawOverlay();
+      if (manageTips) {
+        this._autoTipsSeq = null;
+        this._tips.closeProgress();
+      }
+    } catch (err) {
+      if (!this._disposed && manageTips && this._renderSeq === mySeq) {
+        this._autoTipsSeq = null;
+        this._tips.closeProgress();
+        const isAbort =
+          (err instanceof Error && err.name === 'AbortError') || Boolean(options.signal?.aborted);
+        if (!isAbort) {
+          const detail = sanitizeErrorDetail(err instanceof Error ? err.message : String(err));
+          if (this._activeLayout === null) {
+            this._tips._showErrorCard(this._strings.loadFailed, detail, this._strings.close);
+          } else {
+            this._tips._showErrorToast(
+              detail ? `${this._strings.loadFailed}: ${detail}` : this._strings.loadFailed,
+              5000,
+            );
+          }
+        }
+      }
+      throw err;
+    }
   }
 
   async waitForBackgroundHydration(): Promise<void> {
@@ -1381,6 +1455,62 @@ export class XCadSDK {
     }
     this._annEngine?.renderOverlay(ctx);
 
+    if (this._activeLayout && !this._activeUcsOff) {
+      const ucs = computeUcsIconGeometry({
+        isPaper: !this._activeLayout.isModel,
+        rotationRad: viewer.getCamera().rotationRad,
+        widthPx: width,
+        heightPx: height,
+      });
+      if (ucs) {
+        const tracePoly = (pts: ReadonlyArray<readonly [number, number]>) => {
+          ctx.moveTo(pts[0]![0], pts[0]![1]);
+          for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i]![0], pts[i]![1]);
+          ctx.closePath();
+        };
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'miter';
+        ctx.lineWidth = 1.35;
+        if (ucs.kind === 'paper') {
+          const paperCol = isLight ? '#2563eb' : '#60a5fa';
+          ctx.beginPath();
+          tracePoly(ucs.outerTriangle);
+          tracePoly(ucs.innerTriangle);
+          ctx.fillStyle = paperCol;
+          ctx.globalAlpha = 0.14;
+          ctx.fill('evenodd');
+          ctx.globalAlpha = 0.96;
+          ctx.strokeStyle = paperCol;
+          ctx.beginPath();
+          tracePoly(ucs.outerTriangle);
+          tracePoly(ucs.innerTriangle);
+          tracePoly(ucs.cornerSquare);
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = secondaryFg;
+          ctx.globalAlpha = 0.96;
+          ctx.beginPath();
+          tracePoly(ucs.originSquare);
+          for (const ax of [ucs.xAxis, ucs.yAxis]) {
+            ctx.moveTo(ax.start[0], ax.start[1]);
+            ctx.lineTo(ax.tip[0], ax.tip[1]);
+            ctx.moveTo(ax.arrowLeft[0], ax.arrowLeft[1]);
+            ctx.lineTo(ax.tip[0], ax.tip[1]);
+            ctx.lineTo(ax.arrowRight[0], ax.arrowRight[1]);
+          }
+          ctx.stroke();
+          ctx.fillStyle = primaryFg;
+          ctx.font = `500 11px ${SANS_FONT}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('X', ucs.xAxis.labelPos[0], ucs.xAxis.labelPos[1]);
+          ctx.fillText('Y', ucs.yAxis.labelPos[0], ucs.yAxis.labelPos[1]);
+        }
+        ctx.restore();
+      }
+    }
+
     if (this._hoverSnap && viewer.getSnapSettings().enabled) {
       const s = viewer.wcsToScreen(this._hoverSnap.x, this._hoverSnap.y);
       const sx = Math.round(s.x) + 0.5;
@@ -1441,6 +1571,7 @@ export class XCadSDK {
     this._measurePoints = [];
     this._measureShapes = [];
     this._activeLayout = null;
+    this._activeUcsOff = false;
     this._measureCursor = null;
     this._hoverSnap = null;
   }

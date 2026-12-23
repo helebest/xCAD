@@ -129,6 +129,13 @@ export interface DrawingThumbnailUploadDto {
 
 export type StandaloneXcfSource = ArrayBuffer | Uint8Array | string;
 
+export interface StandaloneXcfLoadProgress {
+  phase: 'probe' | 'download' | 'decode';
+  loadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
 export interface LoadStandaloneXcfOptions {
   /** Optional scene key override (defaults to viewer's default scene key). */
   sceneKey?: string;
@@ -142,6 +149,8 @@ export interface LoadStandaloneXcfOptions {
   fetchImpl?: typeof fetch;
   /** Optional callback fired once Phase-B background hydration (RAS0 textures, SnapPack, inline search) finishes. */
   onBackgroundHydrated?: () => void;
+  /** Optional streaming download and decode stage progress callback. */
+  onProgress?: (progress: StandaloneXcfLoadProgress) => void;
 }
 
 export interface XCadClientOptions {

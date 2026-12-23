@@ -51,6 +51,12 @@ export interface XCadSdkOptions {
   requireAuth?: boolean;
   /** Disable spawning a Web Worker (primarily for Node/Vitest unit tests). */
   disableWorker?: boolean;
+  /**
+   * Automatically display the built-in frosted-glass progress card and load-error notice
+   * during `sdk.render()` when the host has not manually opened `sdk.Tips.showProgress()`
+   * (default `true`).
+   */
+  autoRenderTips?: boolean;
 }
 
 export interface XCadRenderOptions {
@@ -60,6 +66,10 @@ export interface XCadRenderOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  /** Per-call override for `autoRenderTips` (default inherits `XCadSdkOptions.autoRenderTips ?? true`). */
+  autoTips?: boolean;
+  /** Custom label shown in the built-in progress card during `render()`. */
+  progressLabel?: string;
 }
 
 export interface XCadLayoutInfo {

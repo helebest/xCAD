@@ -106,6 +106,7 @@ import {
   type SnapQueryOptions,
   type SnapQueryResult,
   type SnapSettings,
+  type StandaloneXcfLoadProgress,
   type StandaloneXcfSource,
   type ThumbnailBitmapResult,
   type TileStreamProgress,
@@ -2699,7 +2700,17 @@ export class XCadViewer {
     const mySeq = ++this._viewerLoadSeq;
     this._cancelFlyAnimation();
 
-    const resolved = await resolveStandaloneXcfSource(source, options);
+    const guardedOnProgress = options.onProgress
+      ? (progress: StandaloneXcfLoadProgress) => {
+          if (this._disposed || mySeq !== this._viewerLoadSeq) return;
+          options.onProgress!(progress);
+        }
+      : undefined;
+
+    const resolved = await resolveStandaloneXcfSource(source, {
+      ...options,
+      ...(guardedOnProgress ? { onProgress: guardedOnProgress } : {}),
+    });
     if (this._disposed || mySeq !== this._viewerLoadSeq) {
       if (resolved.kind === 'progressiveArchive') {
         resolved.cancel();
@@ -2714,6 +2725,24 @@ export class XCadViewer {
       const abortErr = new Error('Standalone XCF load superseded by a newer request');
       abortErr.name = 'AbortError';
       throw abortErr;
+    }
+
+    const decodeBytes =
+      resolved.kind === 'singleFrame'
+        ? resolved.buffer.byteLength
+        : resolved.lod0Buffer.byteLength;
+    try {
+      guardedOnProgress?.({
+        phase: 'decode',
+        loadedBytes: decodeBytes,
+        totalBytes: decodeBytes,
+        percent: 90,
+      });
+    } catch (err) {
+      if (resolved.kind === 'progressiveArchive') {
+        resolved.cancel();
+      }
+      throw err;
     }
 
     if (resolved.kind === 'singleFrame') {
