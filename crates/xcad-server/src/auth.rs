@@ -61,33 +61,57 @@ impl AuthMode {
     }
 
     /// Issues a short-lived HMAC-signed staged upload rollback token in Bearer mode (`None` in Open mode).
+    /// - `is_doc_rollback = true`: rolls back a newly created document ONLY while `rev_id` remains its sole revision.
+    /// - `is_doc_rollback = false`: rolls back the specific newly uploaded revision `rev_id`.
     #[must_use]
     pub fn issue_upload_rollback_token(
         &self,
         sub: &str,
         doc_id: &str,
-        rev_id: Option<&str>,
+        rev_id: &str,
+        is_doc_rollback: bool,
     ) -> Option<String> {
         let Self::Bearer { secret } = self else {
             return None;
         };
         let exp = now_unix_secs().saturating_add(UPLOAD_ROLLBACK_TOKEN_TTL_SECS);
-        sign_upload_rollback_token(secret, sub, doc_id, rev_id, exp).ok()
+        sign_upload_rollback_token(secret, sub, doc_id, rev_id, is_doc_rollback, exp).ok()
     }
 
-    /// Verifies a staged upload rollback token against `(expected_sub, expected_doc_id, expected_rev_id)`.
+    /// Verifies a document-level staged upload rollback token and returns the bound `initial_rev_id`.
     #[must_use]
-    pub fn verify_upload_rollback_token(
+    pub fn verify_doc_rollback_token(
         &self,
         token: &str,
         expected_sub: &str,
         expected_doc_id: &str,
-        expected_rev_id: Option<&str>,
+    ) -> Option<String> {
+        let Self::Bearer { secret } = self else {
+            return None;
+        };
+        verify_doc_rollback_token(
+            secret,
+            token,
+            expected_sub,
+            expected_doc_id,
+            now_unix_secs(),
+        )
+        .ok()
+    }
+
+    /// Verifies a revision-level staged upload rollback token against `(expected_sub, expected_doc_id, expected_rev_id)`.
+    #[must_use]
+    pub fn verify_revision_rollback_token(
+        &self,
+        token: &str,
+        expected_sub: &str,
+        expected_doc_id: &str,
+        expected_rev_id: &str,
     ) -> bool {
         let Self::Bearer { secret } = self else {
             return false;
         };
-        verify_upload_rollback_token(
+        verify_revision_rollback_token(
             secret,
             token,
             expected_sub,
@@ -616,8 +640,8 @@ pub const UPLOAD_ROLLBACK_TOKEN_TTL_SECS: u64 = 1800;
 struct UploadRollbackClaims {
     sub: String,
     doc_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    rev_id: Option<String>,
+    rev_id: String,
+    is_doc_rollback: bool,
 }
 
 /// Derives a cryptographically disjoint 32-byte HMAC signing key for v2 structured bearer tokens
@@ -645,21 +669,23 @@ fn derive_upload_rollback_key(secret: &[u8]) -> [u8; 32] {
 }
 
 /// Signs a short-lived HMAC-SHA256 staged upload rollback token (`rb1.<hex_claims>.<exp>.<hex_mac>`)
-/// bound to `{ sub, doc_id, rev_id }` using a disjoint key-derivation domain.
+/// bound to `{ sub, doc_id, rev_id, is_doc_rollback }` using a disjoint key-derivation domain.
 pub fn sign_upload_rollback_token(
     secret: &[u8],
     sub: &str,
     doc_id: &str,
-    rev_id: Option<&str>,
+    rev_id: &str,
+    is_doc_rollback: bool,
     exp_unix_secs: u64,
 ) -> Result<String, AuthError> {
-    if sub.trim().is_empty() || doc_id.trim().is_empty() {
+    if sub.trim().is_empty() || doc_id.trim().is_empty() || rev_id.trim().is_empty() {
         return Err(AuthError::MalformedHeader);
     }
     let claims = UploadRollbackClaims {
         sub: sub.to_string(),
         doc_id: doc_id.to_string(),
-        rev_id: rev_id.map(ToOwned::to_owned),
+        rev_id: rev_id.to_string(),
+        is_doc_rollback,
     };
     let claims_json = serde_json::to_vec(&claims).map_err(|_| AuthError::MalformedHeader)?;
     let claims_hex = hex::encode(claims_json);
@@ -671,15 +697,11 @@ pub fn sign_upload_rollback_token(
     Ok(format!("{payload}.{sig}"))
 }
 
-/// Verifies a staged upload rollback token against the expected `(sub, doc_id, rev_id)` and timestamp.
-pub fn verify_upload_rollback_token(
+fn decode_and_verify_upload_rollback_claims(
     secret: &[u8],
     token: &str,
-    expected_sub: &str,
-    expected_doc_id: &str,
-    expected_rev_id: Option<&str>,
     now_secs: u64,
-) -> Result<(), AuthError> {
+) -> Result<UploadRollbackClaims, AuthError> {
     let trimmed = token.trim();
     let Some(rest) = trimmed.strip_prefix("rb1.") else {
         return Err(AuthError::MalformedHeader);
@@ -709,11 +731,42 @@ pub fn verify_upload_rollback_token(
         return Err(AuthError::Expired);
     }
     let claims_bytes = hex::decode(claims_hex).map_err(|_| AuthError::MalformedHeader)?;
-    let claims: UploadRollbackClaims =
-        serde_json::from_slice(&claims_bytes).map_err(|_| AuthError::MalformedHeader)?;
-    if claims.sub != expected_sub
+    serde_json::from_slice(&claims_bytes).map_err(|_| AuthError::MalformedHeader)
+}
+
+/// Verifies a document-level staged upload rollback token and returns its bound `initial_rev_id`.
+pub fn verify_doc_rollback_token(
+    secret: &[u8],
+    token: &str,
+    expected_sub: &str,
+    expected_doc_id: &str,
+    now_secs: u64,
+) -> Result<String, AuthError> {
+    let claims = decode_and_verify_upload_rollback_claims(secret, token, now_secs)?;
+    if !claims.is_doc_rollback
+        || claims.sub != expected_sub
         || claims.doc_id != expected_doc_id
-        || claims.rev_id.as_deref() != expected_rev_id
+        || claims.rev_id.trim().is_empty()
+    {
+        return Err(AuthError::ForbiddenScope);
+    }
+    Ok(claims.rev_id)
+}
+
+/// Verifies a revision-level staged upload rollback token against `(expected_sub, expected_doc_id, expected_rev_id)`.
+pub fn verify_revision_rollback_token(
+    secret: &[u8],
+    token: &str,
+    expected_sub: &str,
+    expected_doc_id: &str,
+    expected_rev_id: &str,
+    now_secs: u64,
+) -> Result<(), AuthError> {
+    let claims = decode_and_verify_upload_rollback_claims(secret, token, now_secs)?;
+    if claims.is_doc_rollback
+        || claims.sub != expected_sub
+        || claims.doc_id != expected_doc_id
+        || claims.rev_id != expected_rev_id
     {
         return Err(AuthError::ForbiddenScope);
     }
@@ -1196,59 +1249,42 @@ mod tests {
         let secret = b"xcad-unit-test-rollback-secret-32bytes";
         let now = 1_800_000_000u64;
         let doc_tok =
-            sign_upload_rollback_token(secret, "uploader-1", "doc-1", None, now + 600).unwrap();
-        assert!(
-            verify_upload_rollback_token(secret, &doc_tok, "uploader-1", "doc-1", None, now)
-                .is_ok()
+            sign_upload_rollback_token(secret, "uploader-1", "doc-1", "rev-1", true, now + 600)
+                .unwrap();
+        assert_eq!(
+            verify_doc_rollback_token(secret, &doc_tok, "uploader-1", "doc-1", now).unwrap(),
+            "rev-1"
         );
-        // Reject wrong sub, wrong doc, wrong rev, expired, tampered.
-        assert!(
-            verify_upload_rollback_token(secret, &doc_tok, "uploader-2", "doc-1", None, now)
-                .is_err()
-        );
-        assert!(
-            verify_upload_rollback_token(secret, &doc_tok, "uploader-1", "doc-2", None, now)
-                .is_err()
-        );
-        assert!(verify_upload_rollback_token(
+        // Reject wrong sub, wrong doc, revision-endpoint misuse, expired, tampered.
+        assert!(verify_doc_rollback_token(secret, &doc_tok, "uploader-2", "doc-1", now).is_err());
+        assert!(verify_doc_rollback_token(secret, &doc_tok, "uploader-1", "doc-2", now).is_err());
+        assert!(verify_revision_rollback_token(
             secret,
             &doc_tok,
             "uploader-1",
             "doc-1",
-            Some("rev-1"),
+            "rev-1",
             now
         )
         .is_err());
-        assert!(verify_upload_rollback_token(
-            secret,
-            &doc_tok,
-            "uploader-1",
-            "doc-1",
-            None,
-            now + 601
-        )
-        .is_err());
-        let tampered = format!("{doc_tok}00");
         assert!(
-            verify_upload_rollback_token(secret, &tampered, "uploader-1", "doc-1", None, now)
-                .is_err()
+            verify_doc_rollback_token(secret, &doc_tok, "uploader-1", "doc-1", now + 601).is_err()
         );
+        let tampered = format!("{doc_tok}00");
+        assert!(verify_doc_rollback_token(secret, &tampered, "uploader-1", "doc-1", now).is_err());
 
         let rev_tok =
-            sign_upload_rollback_token(secret, "uploader-1", "doc-1", Some("rev-2"), now + 600)
+            sign_upload_rollback_token(secret, "uploader-1", "doc-1", "rev-2", false, now + 600)
                 .unwrap();
-        assert!(verify_upload_rollback_token(
+        assert!(verify_revision_rollback_token(
             secret,
             &rev_tok,
             "uploader-1",
             "doc-1",
-            Some("rev-2"),
+            "rev-2",
             now
         )
         .is_ok());
-        assert!(
-            verify_upload_rollback_token(secret, &rev_tok, "uploader-1", "doc-1", None, now)
-                .is_err()
-        );
+        assert!(verify_doc_rollback_token(secret, &rev_tok, "uploader-1", "doc-1", now).is_err());
     }
 }

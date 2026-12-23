@@ -1486,6 +1486,14 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
     }
 }
 
+/// Outcome of atomically rolling back a newly staged document under a rollback token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackDocumentOutcome {
+    Deleted,
+    NotFound,
+    Conflict,
+}
+
 impl StorageRepo {
     /// Opens or creates the SQLite metadata database with `DEFAULT_READ_POOL_SIZE` (`16`)
     /// concurrent WAL read-only connections and one serialized writer connection.
@@ -3435,7 +3443,70 @@ impl StorageRepo {
     pub fn delete_document(&self, doc_id: &str) -> Result<bool, StorageError> {
         let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = Self::delete_document_in_tx(&tx, doc_id)?;
+        if !deleted {
+            return Ok(false);
+        }
+        tx.commit()?;
+        self.telemetry.record_tx_commit();
+        Ok(true)
+    }
 
+    /// Atomically rolls back a staged document inside a single `BEGIN IMMEDIATE` transaction ONLY
+    /// when its sole remaining revision equals `expected_rev_id` and it has zero annotations.
+    /// Prevents TOCTOU races with concurrent V2 uploads and prevents reusing an old V1 rollback
+    /// token after V1 was replaced by a newer revision.
+    pub fn rollback_staged_document(
+        &self,
+        doc_id: &str,
+        expected_rev_id: &str,
+    ) -> Result<RollbackDocumentOutcome, StorageError> {
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(RollbackDocumentOutcome::NotFound);
+        }
+
+        let mut rev_stmt =
+            tx.prepare("SELECT rev_id FROM xcad_revisions WHERE doc_id = ?1 ORDER BY rev_no ASC")?;
+        let rev_ids: Vec<String> = rev_stmt
+            .query_map(params![doc_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(rev_stmt);
+        if rev_ids.len() != 1 || rev_ids[0] != expected_rev_id {
+            return Ok(RollbackDocumentOutcome::Conflict);
+        }
+
+        let has_annotations: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM xcad_annotations WHERE doc_id = ?1)",
+            params![doc_id],
+            |row| row.get(0),
+        )?;
+        if has_annotations != 0 {
+            return Ok(RollbackDocumentOutcome::Conflict);
+        }
+
+        let deleted = Self::delete_document_in_tx(&tx, doc_id)?;
+        if !deleted {
+            return Ok(RollbackDocumentOutcome::NotFound);
+        }
+        tx.commit()?;
+        self.telemetry.record_tx_commit();
+        Ok(RollbackDocumentOutcome::Deleted)
+    }
+
+    fn delete_document_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        doc_id: &str,
+    ) -> Result<bool, StorageError> {
         let exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM xcad_documents WHERE doc_id = ?1",
@@ -3509,9 +3580,6 @@ impl StorageRepo {
                )",
             [],
         )?;
-
-        tx.commit()?;
-        self.telemetry.record_tx_commit();
         Ok(deleted > 0)
     }
 

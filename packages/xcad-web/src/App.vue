@@ -10936,6 +10936,7 @@ async function handleSerializedEmbedInit(
           libraryOpeningDocId.value = null;
           uploadDialogOpen.value = false;
           uploadTargetDrawing.value = null;
+          photoPinLightbox.value = null;
           activeUploadSessionDeleter = null;
           activeRevisionRollbackDeleter = null;
           stagedRevisionThumbBlobByKey.clear();

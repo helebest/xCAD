@@ -514,6 +514,34 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
       expect(mgr.peekUndo()).toEqual({ opKind: 'create', authorSub: 'author-a' });
       mgr.undo();
       expect(mgr.peekRedo()).toEqual({ opKind: 'delete', authorSub: 'author-a' });
+
+      // Remote deletion of a later updated target B must not block peeking/undoing earlier valid edit A
+      mgr.setActiveSceneScope('doc-peek-prune:Model');
+      const itemA = createLocalAnnotation({
+        annotationId: 'ann-a',
+        docId: 'doc-peek-prune',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 0, 10, 0],
+        authorSub: 'author-a',
+      });
+      const itemB = createLocalAnnotation({
+        annotationId: 'ann-b',
+        docId: 'doc-peek-prune',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 5, 10, 5],
+        authorSub: 'author-b',
+      });
+      mgr.upsert(itemA, false);
+      mgr.upsert(itemB, false);
+      mgr.upsert({ ...itemA, contentText: 'A-edited' }, true);
+      mgr.upsert({ ...itemB, contentText: 'B-edited' }, true);
+      // Collaborator deletes B remotely (recordHistory = false)
+      mgr.remove('ann-b', false);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'update', authorSub: 'author-a' });
+      const opA = mgr.undo();
+      expect(opA).toMatchObject({ kind: 'update', annotationId: 'ann-a', contentText: '' });
     } finally {
       mgr.dispose();
     }

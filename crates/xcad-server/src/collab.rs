@@ -617,8 +617,7 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
                                         }
                                     }
                                     "grip.drag" => {
-                                        if !(identity.can_create_annotation()
-                                            || identity.can_reply_annotation()
+                                        if !(identity.can_reply_annotation()
                                             || identity.can_manage_annotation())
                                         {
                                             continue;

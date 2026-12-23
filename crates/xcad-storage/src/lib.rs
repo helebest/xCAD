@@ -16,7 +16,7 @@ pub use repo::{
     NewConversionArtifactInput, NewConversionJobInput, NewDocumentInput, NewLayoutInput,
     NewLayoutTileInput, NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput, OutdatedLayoutItem,
     OutdatedRevisionRecord, RasterAssetRecord, ReplyMutationOutcome, ReviewSnapshotRecord,
-    RevisionRecord, StorageRepo, TileReadySliceInput, ANNOTATION_KINDS,
+    RevisionRecord, RollbackDocumentOutcome, StorageRepo, TileReadySliceInput, ANNOTATION_KINDS,
     CURRENT_XCF_ENCODER_VERSION, DEFAULT_READ_POOL_SIZE, XCAD_SCHEMA_VERSION,
 };
 

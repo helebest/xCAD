@@ -185,6 +185,9 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
     expect((subWrap.get('[data-testid="markup-tool-rect"]').element as HTMLButtonElement).disabled).toBe(true);
     expect(subWrap.find('[data-testid="stamp-picker-popover"]').exists()).toBe(false);
     expect((subWrap.get('[data-testid="btn-markup-toggle-visible"]').element as HTMLButtonElement).disabled).toBe(false);
+    // History undo/redo buttons follow operation-specific canUndo/canRedo, not creation-only canCreateAnnotation
+    expect((subWrap.get('[data-testid="btn-markup-undo"]').element as HTMLButtonElement).disabled).toBe(false);
+    expect((subWrap.get('[data-testid="btn-markup-redo"]').element as HTMLButtonElement).disabled).toBe(false);
     subWrap.unmount();
 
     const ownAnn: AnnotationItem = createLocalAnnotation({

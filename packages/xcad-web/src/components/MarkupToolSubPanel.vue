@@ -237,7 +237,7 @@ function handleSelectTool(kind: MarkupKind): void {
       <div class="inline-flex items-center gap-0.5 shrink-0">
         <IconButton
           label="撤销批注操作 (Ctrl+Z)"
-          :disabled="!canUndo || !canWrite"
+          :disabled="!canUndo"
           class="min-w-6 min-h-6"
           data-testid="btn-markup-undo"
           @click="emit('undo')"
@@ -246,7 +246,7 @@ function handleSelectTool(kind: MarkupKind): void {
         </IconButton>
         <IconButton
           label="重做批注操作 (Ctrl+Shift+Z)"
-          :disabled="!canRedo || !canWrite"
+          :disabled="!canRedo"
           class="min-w-6 min-h-6"
           data-testid="btn-markup-redo"
           @click="emit('redo')"

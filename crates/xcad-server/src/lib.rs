@@ -49,8 +49,8 @@ use xcad_dwg_sandbox::CadDocument;
 use xcad_storage::{
     DeleteRevisionOutcome, IncompleteLayoutRecord, LayoutRecord, Log2Histogram, NewDocumentInput,
     NewLayoutTileInput, NewLayoutV3Input, NewRevisionInput, OutdatedRevisionRecord, PackStore,
-    RasterAssetRecord, StorageError, StorageRepo, TileReadySliceInput, VolumeKind, XcpkCodec,
-    CURRENT_XCF_ENCODER_VERSION,
+    RasterAssetRecord, RollbackDocumentOutcome, StorageError, StorageRepo, TileReadySliceInput,
+    VolumeKind, XcpkCodec, CURRENT_XCF_ENCODER_VERSION,
 };
 use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
 
@@ -2929,16 +2929,14 @@ async fn ingest_drawing_multipart(
         }
 
         let mut final_detail = commit_result.detail;
-        let rollback_rev_id = if existing_doc_id.is_some() {
-            final_detail.rev_id.as_deref()
-        } else {
-            None
-        };
-        final_detail.rollback_token = state_for_commit.auth_mode.issue_upload_rollback_token(
-            &identity.sub,
-            &final_detail.doc_id,
-            rollback_rev_id,
-        );
+        final_detail.rollback_token = final_detail.rev_id.as_deref().and_then(|rev_id| {
+            state_for_commit.auth_mode.issue_upload_rollback_token(
+                &identity.sub,
+                &final_detail.doc_id,
+                rev_id,
+                existing_doc_id.is_none(),
+            )
+        });
 
         Ok::<(DrawingDetailDto, String), ApiError>((final_detail, commit_result.server_timing))
     })
@@ -3797,44 +3795,43 @@ async fn delete_drawing_handler(
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
-    let rollback_authorized = if identity.can_delete_drawing() {
-        false
+    let rollback_expected_rev_id: Option<String> = if identity.can_delete_drawing() {
+        None
     } else if identity.can_upload_drawing() {
-        let valid_rollback = extract_rollback_token(&headers, &query).is_some_and(|tok| {
+        let Some(expected_rev_id) = extract_rollback_token(&headers, &query).and_then(|tok| {
             state
                 .auth_mode
-                .verify_upload_rollback_token(&tok, &identity.sub, &doc_id, None)
-        });
-        if !valid_rollback {
+                .verify_doc_rollback_token(&tok, &identity.sub, &doc_id)
+        }) else {
             return Err(AuthError::ForbiddenCapability.into());
-        }
-        true
+        };
+        Some(expected_rev_id)
     } else {
         return Err(AuthError::ForbiddenCapability.into());
     };
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
-    let deleted = tokio::task::spawn_blocking(move || -> Result<Option<bool>, ApiError> {
-        if rollback_authorized {
-            let revs = repo
-                .list_revisions_for_document(&doc_c)
-                .map_err(|e| ApiError::internal(format!("failed checking revisions: {e}")))?;
-            if revs.len() > 1 {
-                return Ok(None);
+    if let Some(expected_rev_id) = rollback_expected_rev_id {
+        let outcome = tokio::task::spawn_blocking(move || {
+            repo.rollback_staged_document(&doc_c, &expected_rev_id)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+        .map_err(|e| ApiError::internal(format!("failed rolling back staged drawing: {e}")))?;
+        return match outcome {
+            RollbackDocumentOutcome::Deleted => Ok(StatusCode::NO_CONTENT.into_response()),
+            RollbackDocumentOutcome::NotFound => {
+                Err(ApiError::not_found(format!("drawing '{doc_id}' not found")))
             }
-        }
-        let removed = repo
-            .delete_document(&doc_c)
-            .map_err(|e| ApiError::internal(format!("failed deleting drawing: {e}")))?;
-        Ok(Some(removed))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
-    let Some(deleted) = deleted else {
-        return Err(ApiError::conflict(format!(
-            "cannot roll back drawing '{doc_id}' because subsequent revisions already exist"
-        )));
-    };
+            RollbackDocumentOutcome::Conflict => Err(ApiError::conflict(format!(
+                "cannot roll back drawing '{doc_id}' because its revisions or annotations have changed"
+            ))),
+        };
+    }
+    let deleted = tokio::task::spawn_blocking(move || repo.delete_document(&doc_c))
+        .await
+        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+        .map_err(|e| ApiError::internal(format!("failed deleting drawing: {e}")))?;
     if !deleted {
         return Err(ApiError::not_found(format!("drawing '{doc_id}' not found")));
     }
@@ -4139,11 +4136,11 @@ async fn delete_revision_handler(
     if !identity.can_delete_drawing() {
         let valid_rollback = identity.can_upload_drawing()
             && extract_rollback_token(&headers, &query).is_some_and(|tok| {
-                state.auth_mode.verify_upload_rollback_token(
+                state.auth_mode.verify_revision_rollback_token(
                     &tok,
                     &identity.sub,
                     &doc_id,
-                    Some(&rev_id),
+                    &rev_id,
                 )
             });
         if !valid_rollback {
