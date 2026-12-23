@@ -10,7 +10,6 @@ import {
   type MarkupSessionManager,
   type MarkupStyle,
   type MarkupTextBorderStyle,
-  type ReviewerRole,
 } from '@xcad/sdk';
 import { readSemanticTokenColor } from './search-highlight';
 
@@ -73,7 +72,7 @@ export interface MarkupDraftOverlay {
 export interface RemoteCursorState {
   clientId: string;
   displayName: string;
-  role: ReviewerRole;
+  roleLabel?: string | null;
   targetX: number;
   targetY: number;
   renderX: number;

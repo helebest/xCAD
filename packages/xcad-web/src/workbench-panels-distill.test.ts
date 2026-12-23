@@ -271,12 +271,12 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
   });
 
   describe('Slice 4: ReviewerIdentityCapsule.vue', () => {
-    it('distills Open mode popover: single-line centered roles without descriptions, removes session ID with justify-end footer, renames CTA to 应用, and uses font-sans tabular-nums badge', async () => {
+    it('distills Open mode popover without legacy role radios, removes session ID with justify-end footer, renames CTA to 应用, and uses font-sans tabular-nums badge', async () => {
       const wrapper = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'open',
           userName: '王校审',
-          userRole: 'reviewer',
+          roleLabel: null,
           userSub: 'open-reviewer',
           peerCount: 0,
           connectionState: 'connected',
@@ -296,19 +296,8 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
       expect(badge.classes()).toContain('tabular-nums');
       expect(badge.classes()).not.toContain('font-mono');
 
-      // Role descriptions completely removed; radio buttons single-line vertically centered
-      expect(popover.text()).not.toContain('提出批注、复核关闭、驳回重开与清空');
-      expect(popover.text()).not.toContain('回复处理、标记已改与编辑本人批注');
-      expect(popover.text()).not.toContain('完整校审与管理权限');
-      expect(popover.text()).not.toContain('仅可浏览图纸与批注列表');
-
-      const reviewerRadio = popover.get('[data-testid="identity-role-reviewer"]');
-      expect(reviewerRadio.text().trim()).toBe('校审人');
-      expect(reviewerRadio.classes()).toContain('items-center');
-      expect(reviewerRadio.classes()).not.toContain('items-start');
-      const checkSvg = reviewerRadio.find('svg');
-      expect(checkSvg.exists()).toBe(true);
-      expect(checkSvg.classes()).not.toContain('mt-0.5');
+      // Legacy 4-role radios completely removed
+      expect(popover.findAll('[role="radio"]')).toHaveLength(0);
 
       // Session ID removed in Open mode; footer right-aligned with justify-end; CTA renamed to 应用
       expect(popover.find('[data-testid="reviewer-session-id"]').exists()).toBe(false);
@@ -318,11 +307,8 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
       expect(applyBtn.element.parentElement?.className).toContain('justify-end');
 
       await popover.get('[data-testid="identity-name-input"]').setValue('赵设计');
-      await popover.get('[data-testid="identity-role-designer"]').trigger('click');
       await applyBtn.trigger('click');
-      expect(wrapper.emitted('updateIdentity')?.[0]).toEqual([
-        { userName: '赵设计', userRole: 'designer' },
-      ]);
+      expect(wrapper.emitted('updateIdentity')?.[0]).toEqual([{ userName: '赵设计' }]);
 
       wrapper.unmount();
     });
@@ -332,7 +318,7 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
         props: {
           authMode: 'bearer',
           userName: '张总工',
-          userRole: 'admin',
+          roleLabel: '系统管理员',
           userSub: 'sso-user-99',
           peerCount: 2,
           connectionState: 'connected',

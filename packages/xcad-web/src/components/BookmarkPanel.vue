@@ -19,11 +19,11 @@ withDefaults(
     open: boolean;
     bookmarks: readonly BookmarkItem[];
     activeLayoutName?: string;
-    canWrite?: boolean;
+    canManageBookmarks?: boolean;
   }>(),
   {
     activeLayoutName: '',
-    canWrite: true,
+    canManageBookmarks: true,
   },
 );
 
@@ -79,18 +79,19 @@ function commitRename(bookmarkId: string): void {
       <RiBookmarkLine class="w-[15px] h-[15px] text-foreground shrink-0" aria-hidden="true" />
     </template>
 
-    <div class="flex items-center gap-1.5 px-3 py-2.5 border-b border-border shrink-0">
+    <div
+      v-if="canManageBookmarks"
+      class="flex items-center gap-1.5 px-3 py-2.5 border-b border-border shrink-0"
+    >
       <Input
         v-model="newTitle"
         placeholder="输入书签名称"
-        :disabled="canWrite === false"
         data-testid="bookmark-title-input"
         @keydown.enter.prevent="handleCreate"
       />
       <Button
         variant="primary"
         size="sm"
-        :disabled="canWrite === false"
         class="shrink-0"
         data-testid="btn-save-bookmark"
         @click="handleCreate"
@@ -159,7 +160,7 @@ function commitRename(bookmarkId: string): void {
                 <RiFocus3Line class="w-[14px] h-[14px]" aria-hidden="true" />
               </IconButton>
               <IconButton
-                v-if="canWrite !== false"
+                v-if="canManageBookmarks"
                 label="重命名书签"
                 :data-testid="`btn-rename-bookmark-${bm.bookmarkId}`"
                 @click="beginRename(bm)"
@@ -167,7 +168,7 @@ function commitRename(bookmarkId: string): void {
                 <RiEditLine class="w-[14px] h-[14px]" aria-hidden="true" />
               </IconButton>
               <IconButton
-                v-if="canWrite !== false"
+                v-if="canManageBookmarks"
                 label="删除书签"
                 :data-testid="`btn-delete-bookmark-${bm.bookmarkId}`"
                 @click="emit('remove', bm.bookmarkId)"

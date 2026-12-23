@@ -47,8 +47,51 @@ function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = '
             authMode: 'open',
             userSub: 'u-markup-test',
             userName: '张工',
-            userRole: role,
+            roleLabel: null,
+            capabilities:
+              role === 'viewer'
+                ? ['drawing:read']
+                : role === 'designer'
+                  ? ['drawing:read', 'annotation:create', 'annotation:reply']
+                  : [
+                      'drawing:read',
+                      'drawing:upload',
+                      'drawing:delete',
+                      'drawing:export',
+                      'bookmark:manage',
+                      'annotation:create',
+                      'annotation:reply',
+                      'annotation:manage',
+                    ],
             watermarkEnforced: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/drawings/stub-doc-1')) {
+        return new Response(
+          JSON.stringify({
+            docId: 'stub-doc-1',
+            title: 'stub-sheet.dxf',
+            revId: 'rev-stub-doc-1',
+            revNo: 1,
+            sourceSha256: 'sha-stub-doc-1',
+            sourceFormat: 'dxf',
+            status: 'ready',
+            createdAtMs: 1_700_000_000_000,
+            layouts: [
+              {
+                layoutId: 'lay-stub-doc-1-model',
+                layoutIndex: 0,
+                name: 'Model',
+                isPaper: false,
+                primCount: 16,
+                xcfRawLen: 64,
+                xcfStoredLen: 64,
+                etag: 'etag-stub-doc-1',
+                xcfUrl: '/api/v1/drawings/stub-doc-1/layouts/lay-stub-doc-1-model/xcf',
+              },
+            ],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -90,7 +133,7 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         itemCount: 3,
         canUndo: true,
         canRedo: false,
-        reviewerRole: 'reviewer',
+        canCreateAnnotation: true,
         stampPickerOpen: false,
         stampPreset: 'urgent',
         stampCustomTitle: '审图复核',
@@ -205,7 +248,7 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         itemCount: 2,
         canUndo: false,
         canRedo: false,
-        reviewerRole: 'reviewer',
+        canCreateAnnotation: true,
         stampPickerOpen: false,
         stampPreset: 'urgent',
         stampCustomTitle: '审图复核',
@@ -258,7 +301,7 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         itemCount: 1,
         canUndo: false,
         canRedo: false,
-        reviewerRole: 'reviewer',
+        canCreateAnnotation: true,
         stampPickerOpen: false,
         stampPreset: 'urgent',
         stampCustomTitle: '审图复核',
@@ -323,8 +366,8 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     );
     await wrapper.setProps({ textEditing: false });
 
-    // F7: viewer read-only disables 8 colors, 4 widths, and 11 drawing tools while keeping 隐藏/显示 & 批注台账 enabled
-    await wrapper.setProps({ reviewerRole: 'viewer' });
+    // F7: missing annotation:create disables 8 colors, 4 widths, and 11 drawing tools while keeping 隐藏/显示 & 批注台账 enabled
+    await wrapper.setProps({ canCreateAnnotation: false });
     expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('只读权限');
     for (const c of MARKUP_SEMANTIC_COLORS) {
       expect((wrapper.get(`[data-testid="markup-color-${c}"]`).element as HTMLButtonElement).disabled).toBe(true);
@@ -439,7 +482,8 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         open: true,
         items: [ownItem, otherItem],
         selectedId: null,
-        reviewerRole: 'designer',
+        canReplyAnnotation: true,
+        canManageAnnotation: false,
         reviewerSub: 'u-designer',
         client,
         snapshotCache: cache,
@@ -862,7 +906,17 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         authMode: 'open' as const,
         userSub: 'user-rev',
         userName: '审图员',
-        userRole: 'reviewer' as const,
+        roleLabel: null,
+        capabilities: [
+          'drawing:read',
+          'drawing:upload',
+          'drawing:delete',
+          'drawing:export',
+          'bookmark:manage',
+          'annotation:create',
+          'annotation:reply',
+          'annotation:manage',
+        ],
         watermarkEnforced: false,
       })),
       listDrawings: vi.fn(async () => []),
@@ -946,14 +1000,16 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
   });
 
   it('F11/P1-1: keeps photo-pin-lightbox unmounted until opened and disables drawing tools in viewer role inside App.vue (F7)', async () => {
+    window.history.replaceState({}, '', '/?docId=stub-doc-1');
     const client = createStubClient('viewer');
     const wrapper = mount(App, {
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
     try {
-      await flushPromises();
-      await openStubDrawingInApp(wrapper);
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
+      });
 
       // P1-1: photo-pin-lightbox MUST NOT remain mounted in DOM when closed (EI-13 contract)
       expect(wrapper.find('[data-testid="photo-pin-lightbox"]').exists()).toBe(false);
@@ -974,6 +1030,7 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
           .disabled,
       ).toBe(false);
     } finally {
+      window.history.replaceState({}, '', '/');
       wrapper.unmount();
       client.dispose();
     }

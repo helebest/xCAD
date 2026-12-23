@@ -18,7 +18,6 @@ import type {
   DriftState,
   MarkupSeverity,
   MarkupStatus,
-  ReviewerRole,
   XCadClient,
 } from '@xcad/sdk';
 import { computed, ref, watch } from 'vue';
@@ -69,7 +68,8 @@ const props = withDefaults(
     replyDrafts?: Record<string, string> | undefined;
     items: readonly AnnotationItem[];
     selectedId: string | null;
-    reviewerRole: ReviewerRole;
+    canReplyAnnotation?: boolean;
+    canManageAnnotation?: boolean;
     reviewerSub?: string;
     submittingReplyIds?: readonly string[];
     client: XCadClient;
@@ -79,6 +79,8 @@ const props = withDefaults(
   }>(),
   {
     embedded: false,
+    canReplyAnnotation: true,
+    canManageAnnotation: true,
     reviewerSub: '',
     submittingReplyIds: () => [],
   },
@@ -204,23 +206,17 @@ watch(statusFilter, (nextStatus) => {
   }
 });
 
-const canWrite = computed(() => props.reviewerRole !== 'viewer');
-const canClearAll = computed(() => props.reviewerRole !== 'viewer');
-const canCloseOrReopen = computed(
-  () => props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin',
-);
-const canResolve = computed(
-  () =>
-    props.reviewerRole === 'designer' ||
-    props.reviewerRole === 'reviewer' ||
-    props.reviewerRole === 'admin',
-);
+const canReply = computed(() => props.canReplyAnnotation || props.canManageAnnotation);
+const canClearAll = computed(() => props.canManageAnnotation);
+const canCloseOrReopen = computed(() => props.canManageAnnotation);
+const canResolve = computed(() => props.canReplyAnnotation || props.canManageAnnotation);
+const canReanchor = computed(() => props.canManageAnnotation);
 
 function canEditOrDeleteItem(item: AnnotationItem): boolean {
-  if (props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin') {
+  if (props.canManageAnnotation) {
     return true;
   }
-  if (props.reviewerRole === 'designer') {
+  if (props.canReplyAnnotation) {
     return Boolean(props.reviewerSub) && item.authorSub === props.reviewerSub;
   }
   return false;
@@ -235,7 +231,7 @@ const movedAnnotations = computed(() =>
 );
 
 const reanchorableMovedAnnotations = computed(() =>
-  movedAnnotations.value.filter((a) => canEditOrDeleteItem(a)),
+  canReanchor.value ? movedAnnotations.value : [],
 );
 
 const filteredItems = computed(() => {
@@ -395,7 +391,7 @@ function isReplyComposerDisabled(item: AnnotationItem): boolean {
 }
 
 function handleSubmitReply(item: AnnotationItem): void {
-  if (!canWrite.value || isReplyComposerDisabled(item)) return;
+  if (!canReply.value || isReplyComposerDisabled(item)) return;
   const text = getReplyDraft(item.annotationId).trim();
   if (!text) return;
   const annId = item.annotationId;
@@ -514,10 +510,11 @@ function handleSubmitReply(item: AnnotationItem): void {
         </IconButton>
 
         <Button
+          v-if="canClearAll"
           variant="subtle"
           size="sm"
           class="min-h-6 px-2 gap-1 text-meta text-text-secondary hover:text-status-danger"
-          :disabled="items.length === 0 || !canClearAll"
+          :disabled="items.length === 0"
           aria-label="清空全部批注"
           data-testid="btn-markup-clear-all"
           @click="emit('requestClearAll')"
@@ -717,7 +714,7 @@ function handleSubmitReply(item: AnnotationItem): void {
             </span>
 
             <Button
-              v-if="item.drift.state === 'moved' && canEditOrDeleteItem(item)"
+              v-if="item.drift.state === 'moved' && canReanchor"
               variant="outline"
               size="sm"
               class="shrink-0"
@@ -795,7 +792,7 @@ function handleSubmitReply(item: AnnotationItem): void {
               </div>
             </div>
 
-            <div v-if="canWrite" class="flex items-center gap-1 flex-wrap">
+            <div v-if="canReply" class="flex items-center gap-1 flex-wrap">
               <Button
                 v-if="canResolve && item.status !== 'resolved' && item.status !== 'closed'"
                 variant="outline"
@@ -844,7 +841,7 @@ function handleSubmitReply(item: AnnotationItem): void {
               </div>
             </div>
 
-            <div v-if="canWrite" class="flex items-center gap-1 pt-0.5">
+            <div v-if="canReply" class="flex items-center gap-1 pt-0.5">
               <Input
                 :model-value="getReplyDraft(item.annotationId)"
                 :disabled="isReplyComposerDisabled(item)"

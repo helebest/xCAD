@@ -191,10 +191,9 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
       await expect(pageReviewer.getByTestId('loading-indicator')).toHaveCount(0);
       await expect(pageReviewer.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
-      // Set Reviewer identity in Open mode
+      // Set Reviewer display name in Open mode
       await pageReviewer.getByTestId('btn-reviewer-identity').click();
       await pageReviewer.getByTestId('identity-name-input').fill('王校审');
-      await pageReviewer.getByTestId('identity-role-reviewer').click();
       await pageReviewer.getByTestId('btn-apply-identity').click();
       await expect(pageReviewer.getByTestId('reviewer-avatar-initial')).toHaveText('王');
       await expect(pageReviewer.getByTestId('btn-reviewer-identity')).toHaveAttribute(
@@ -209,7 +208,6 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
 
       await pageDesigner.getByTestId('btn-reviewer-identity').click();
       await pageDesigner.getByTestId('identity-name-input').fill('李设计');
-      await pageDesigner.getByTestId('identity-role-designer').click();
       await pageDesigner.getByTestId('btn-apply-identity').click();
       await expect(pageDesigner.getByTestId('reviewer-avatar-initial')).toHaveText('李');
       await expect(pageDesigner.getByTestId('btn-reviewer-identity')).toHaveAttribute(
@@ -322,9 +320,6 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
         expect(meta.complete).toBe(true);
         expect(meta.naturalWidth).toBeGreaterThan(0);
       }).toPass({ timeout: 5000 });
-
-      // Designer is role-gated: cannot see reviewer-only Close button
-      await expect(pageDesigner.getByTestId(`btn-status-closed-${createdAnn.annotationId}`)).toHaveCount(0);
 
       // Designer sends reply -> status transitions to replied
       await pageDesigner.getByTestId(`markup-reply-input-${createdAnn.annotationId}`).fill('已按结构图调整梁截面');

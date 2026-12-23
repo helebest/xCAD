@@ -14,7 +14,7 @@ use xcad_core::{
     parse_progressive_archive_directory, XcfMode, XcfScene, LAYOUT_FLAG_ACTIVE, SUBFRAME_KIND_LOD0,
     SUBFRAME_KIND_TILE,
 };
-use xcad_server::auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, UserRole};
+use xcad_server::auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, Capability};
 use xcad_server::converter::SandboxVectorizerConverter;
 use xcad_server::ssrf::SsrfPolicy;
 use xcad_server::{build_app_router_with_state, AppState, ServerConfig};
@@ -527,13 +527,14 @@ async fn bearer_mode_enforces_auth_issues_signed_artifact_urls_and_syncs_openapi
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Viewer role POST -> 403.
+    // 3. Token without drawing:upload POST -> 403.
     let viewer_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "u-viewer".to_string(),
             display_name: "Viewer".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -565,13 +566,14 @@ async fn bearer_mode_enforces_auth_issues_signed_artifact_urls_and_syncs_openapi
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-    // 4. Reviewer role POST -> 202 Accepted.
+    // 4. Token with drawing:upload POST -> 202 Accepted.
     let reviewer_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "u-rev".to_string(),
             display_name: "Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead, Capability::DrawingUpload],
             watermark_enforced: false,
             doc_scope: None,
         },

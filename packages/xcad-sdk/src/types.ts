@@ -64,6 +64,7 @@ export interface DrawingDetailDto {
   rasterBindings?: Record<string, string>;
   fileSizeBytes?: number | null;
   thumbnailUrl?: string | null;
+  rollbackToken?: string;
 }
 
 export interface RevisionSummaryDto {
@@ -159,7 +160,6 @@ export interface XCadClientOptions {
   authToken?: string;
   userSub?: string;
   userName?: string;
-  userRole?: 'admin' | 'reviewer' | 'designer' | 'viewer';
 }
 
 export interface ViewerLayerState extends XcfLayerMeta {

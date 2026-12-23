@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         eprintln!(
-            "WARNING: xcad-server starting with XCAD_AUTH_MODE=open on http://{addr} (local development only; admin role headers are disabled, API CORS is restricted to configured allowlists, and Host validation allows loopback + XCAD_ALLOWED_HOSTS)"
+            "WARNING: xcad-server starting with XCAD_AUTH_MODE=open on http://{addr} (local development only; system:admin is never granted in open mode, API CORS is restricted to configured allowlists, and Host validation allows loopback + XCAD_ALLOWED_HOSTS)"
         );
     }
     let max_concurrency = std::env::var("XCAD_MAX_CONCURRENCY")

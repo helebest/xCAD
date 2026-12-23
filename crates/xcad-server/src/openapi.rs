@@ -3,8 +3,8 @@ use crate::annotations::{
     ConflictResponseDto, LayoutFilterQuery,
 };
 use crate::auth::{
-    issue_bearer_token_v2, sanitize_display_name, AuthError, AuthMode, BearerV2Claims,
-    SessionIdentity, UserRole,
+    issue_bearer_token_v2, sanitize_display_name, sanitize_role_label, AuthError, AuthMode,
+    BearerV2Claims, Capability, CapabilitySet, SessionIdentity,
 };
 use crate::{now_epoch_ms, ApiError, AppState, DrawingSummaryDto};
 use axum::{
@@ -100,8 +100,10 @@ pub struct IssueSessionTokenRequest {
     pub sub: String,
     #[serde(default)]
     pub display_name: Option<String>,
-    #[serde(default = "default_token_role")]
-    pub role: UserRole,
+    #[serde(default)]
+    pub role_label: Option<String>,
+    #[serde(default = "default_token_capabilities")]
+    pub capabilities: Vec<Capability>,
     #[serde(default)]
     pub doc_scope: Option<String>,
     #[serde(default)]
@@ -110,8 +112,8 @@ pub struct IssueSessionTokenRequest {
     pub ttl_secs: Option<u64>,
 }
 
-const fn default_token_role() -> UserRole {
-    UserRole::Viewer
+fn default_token_capabilities() -> Vec<Capability> {
+    vec![Capability::DrawingRead]
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -123,7 +125,8 @@ pub struct IssuedSessionTokenDto {
     pub ttl_secs: u64,
     pub sub: String,
     pub display_name: String,
-    pub role: String,
+    pub role_label: Option<String>,
+    pub capabilities: Vec<Capability>,
     pub doc_scope: Option<String>,
     pub watermark_enforced: bool,
 }
@@ -189,6 +192,9 @@ async fn openapi_list_drawings_handler(
     Extension(identity): Extension<SessionIdentity>,
     Query(q): Query<CursorPageQuery>,
 ) -> Result<Json<PaginatedResponse<DrawingSummaryDto>>, ApiError> {
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let limit = parse_limit(q.limit)?;
     let cursor_opt = match q.cursor {
         Some(ref raw) if !raw.trim().is_empty() => {
@@ -239,6 +245,9 @@ async fn openapi_list_layouts_handler(
     Query(q): Query<OpenApiLayoutsQuery>,
 ) -> Result<Json<OpenApiLayoutsResponseDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
 
     let repo = Arc::clone(&state.repo);
     let pack = Arc::clone(&state.pack);
@@ -350,15 +359,12 @@ async fn openapi_transition_annotation_status_handler(
     AppJson(body): AppJson<TransitionStatusRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
-    }
     if body.base_rev < 1 {
         return Err(ApiError::bad_request("baseRev must be >= 1"));
     }
     validate_status(&body.status)?;
     if !identity.can_transition_status(&body.status) {
-        return Err(AuthError::ForbiddenRole.into());
+        return Err(AuthError::ForbiddenCapability.into());
     }
 
     let comment = body
@@ -375,11 +381,12 @@ async fn openapi_transition_annotation_status_handler(
     let base_rev = body.base_rev;
 
     if let Some(reply_body) = comment {
+        let author_role = identity.author_role_label();
         let input = NewAnnotationReplyInput {
             reply_id: Uuid::new_v4().to_string(),
             author_sub: identity.sub,
             author_name: identity.display_name,
-            author_role: identity.role.as_str().to_string(),
+            author_role,
             body: reply_body,
             status_transition: Some(target_status),
             base_rev: Some(base_rev),
@@ -521,9 +528,16 @@ async fn openapi_issue_session_token_handler(
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
-    // Strictly restricted to unscoped Admin callers so Reviewers cannot mint arbitrary `sub` tokens.
-    if identity.role != UserRole::Admin {
-        return Err(AuthError::ForbiddenRole.into());
+    let requested_caps = CapabilitySet::from_slice(&body.capabilities);
+    if requested_caps.is_empty() {
+        return Err(ApiError::bad_request(
+            "capabilities must contain at least one capability",
+        ));
+    }
+    // Strictly restricted to unscoped `system:admin` callers; child tokens can never escalate
+    // capabilities beyond what the caller holds and can never receive `system:admin`.
+    if !identity.can_mint_session_token(requested_caps) {
+        return Err(AuthError::ForbiddenCapability.into());
     }
 
     if body.sub.len() > 128 || body.sub.chars().any(char::is_control) {
@@ -542,6 +556,8 @@ async fn openapi_issue_session_token_handler(
         .map(sanitize_display_name)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| sanitize_display_name(&sub));
+    let role_label = body.role_label.as_deref().and_then(sanitize_role_label);
+    let canonical_caps = requested_caps.to_vec();
 
     let doc_scope = match body.doc_scope {
         None => None,
@@ -576,7 +592,8 @@ async fn openapi_issue_session_token_handler(
     let claims = BearerV2Claims {
         sub: sub.clone(),
         display_name: display_name.clone(),
-        role: body.role,
+        role_label: role_label.clone(),
+        capabilities: canonical_caps.clone(),
         watermark_enforced,
         doc_scope: doc_scope.clone(),
     };
@@ -591,7 +608,8 @@ async fn openapi_issue_session_token_handler(
             ttl_secs,
             sub,
             display_name,
-            role: body.role.as_str().to_string(),
+            role_label,
+            capabilities: canonical_caps,
             doc_scope,
             watermark_enforced,
         }),
@@ -803,7 +821,24 @@ pub fn build_openapi_3_1_spec() -> Value {
                     "properties": {
                         "sub": { "type": "string", "minLength": 1, "maxLength": 128 },
                         "displayName": { "type": ["string", "null"] },
-                        "role": { "type": "string", "enum": ["viewer", "designer", "reviewer", "admin"] },
+                        "roleLabel": { "type": ["string", "null"], "maxLength": 32 },
+                        "capabilities": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "drawing:read",
+                                    "drawing:upload",
+                                    "drawing:delete",
+                                    "drawing:export",
+                                    "bookmark:manage",
+                                    "annotation:create",
+                                    "annotation:reply",
+                                    "annotation:manage"
+                                ]
+                            }
+                        },
                         "docScope": { "type": ["string", "null"] },
                         "watermarkEnforced": { "type": "boolean" },
                         "ttlSecs": { "type": "integer", "minimum": 60, "maximum": 3600 }
@@ -811,7 +846,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                 },
                 "SessionTokenResponse": {
                     "type": "object",
-                    "required": ["token", "tokenType", "expiresAtUnixSecs", "ttlSecs", "sub", "role", "watermarkEnforced"],
+                    "required": ["token", "tokenType", "expiresAtUnixSecs", "ttlSecs", "sub", "capabilities", "watermarkEnforced"],
                     "properties": {
                         "token": { "type": "string" },
                         "tokenType": { "type": "string", "const": "Bearer" },
@@ -819,7 +854,23 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "ttlSecs": { "type": "integer" },
                         "sub": { "type": "string" },
                         "displayName": { "type": "string" },
-                        "role": { "type": "string", "enum": ["viewer", "designer", "reviewer", "admin"] },
+                        "roleLabel": { "type": ["string", "null"] },
+                        "capabilities": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "drawing:read",
+                                    "drawing:upload",
+                                    "drawing:delete",
+                                    "drawing:export",
+                                    "bookmark:manage",
+                                    "annotation:create",
+                                    "annotation:reply",
+                                    "annotation:manage"
+                                ]
+                            }
+                        },
                         "docScope": { "type": ["string", "null"] },
                         "watermarkEnforced": { "type": "boolean" }
                     }
@@ -1044,7 +1095,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                     }
                 },
                 "delete": {
-                    "summary": "Soft-delete an annotation with role, ownership, and document-scope checks",
+                    "summary": "Soft-delete an annotation with capability, ownership, and document-scope checks",
                     "parameters": [
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -1058,7 +1109,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                         },
                         "403": {
-                            "description": "Insufficient role, ownership, or document scope",
+                            "description": "Insufficient capability, ownership, or document scope",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                         },
                         "404": {
@@ -1074,7 +1125,7 @@ pub fn build_openapi_3_1_spec() -> Value {
             },
             "/openapi/v1/drawings/{docId}/annotations/{annotationId}/status": {
                 "post": {
-                    "summary": "Transition annotation review status with role guard",
+                    "summary": "Transition annotation review status with capability guard",
                     "parameters": [
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
@@ -1112,7 +1163,7 @@ pub fn build_openapi_3_1_spec() -> Value {
             },
             "/openapi/v1/sessions/token": {
                 "post": {
-                    "summary": "Issue a short-lived signed v2 Bearer token for host iframe embeds (Admin only)",
+                    "summary": "Issue a short-lived signed v2 Bearer token for host iframe embeds (system:admin only)",
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionTokenRequest" } } }
@@ -1123,7 +1174,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionTokenResponse" } } }
                         },
                         "403": {
-                            "description": "Admin role required",
+                            "description": "system:admin capability required or requested capability escalation denied",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
                         }
                     }

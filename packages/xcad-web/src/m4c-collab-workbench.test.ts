@@ -143,12 +143,12 @@ describe('SnapshotBlobLruCache (authenticated vol=3 thumbnail lifecycle)', () =>
 });
 
 describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
-  it('allows editing name and switching roles in Open mode and emits updateIdentity', async () => {
+  it('allows editing name in Open mode without legacy role radios and emits updateIdentity', async () => {
     const wrapper = mount(ReviewerIdentityCapsule, {
       props: {
         authMode: 'open',
         userName: '王校审',
-        userRole: 'reviewer',
+        roleLabel: null,
         userSub: 'local-reviewer',
         peerCount: 1,
         connectionState: 'connected',
@@ -161,22 +161,20 @@ describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
     await wrapper.get('[data-testid="btn-reviewer-identity"]').trigger('click');
     await flushPromises();
     expect(wrapper.get('[data-testid="reviewer-connection-badge"]').text()).toContain('2');
+    expect(wrapper.find('[data-testid="identity-role-designer"]').exists()).toBe(false);
     await wrapper.get('[data-testid="identity-name-input"]').setValue('李设计');
-    await wrapper.get('[data-testid="identity-role-designer"]').trigger('click');
     await wrapper.get('[data-testid="btn-apply-identity"]').trigger('click');
 
-    expect(wrapper.emitted('updateIdentity')?.[0]).toEqual([
-      { userName: '李设计', userRole: 'designer' },
-    ]);
+    expect(wrapper.emitted('updateIdentity')?.[0]).toEqual([{ userName: '李设计' }]);
     wrapper.unmount();
   });
 
-  it('displays locked read-only identity avatar & popover in Bearer mode with no editable controls', async () => {
+  it('displays locked read-only identity avatar & popover in Bearer mode with optional roleLabel', async () => {
     const wrapper = mount(ReviewerIdentityCapsule, {
       props: {
         authMode: 'bearer',
         userName: '张总工',
-        userRole: 'admin',
+        roleLabel: '结构总工',
         userSub: 'sso-user-99',
         peerCount: 0,
         connectionState: 'connected',
@@ -192,7 +190,7 @@ describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="identity-name-input"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="reviewer-identity-name"]').text()).toContain('张总工');
-    expect(wrapper.find('[data-testid="reviewer-identity-role"]').text()).toContain('管理员');
+    expect(wrapper.find('[data-testid="reviewer-identity-role"]').text()).toContain('结构总工');
     wrapper.unmount();
   });
 });
@@ -253,7 +251,8 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
         open: true,
         items: [movedAnn, reshapedAnn],
         selectedId: 'ann-moved',
-        reviewerRole: 'designer',
+        canReplyAnnotation: true,
+        canManageAnnotation: false,
         reviewerSub: 'rev-sub-1',
         client: stubClient,
         snapshotCache: cache,
@@ -267,24 +266,25 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
     const img = wrapper.get('[data-testid="markup-snapshot-img-ann-moved"]');
     expect(img.attributes('src')).toBe('blob:xcad-snap-preview');
 
-    // Designer sees "标记已改", does NOT see reviewer-only "复核关闭" / "驳回重开"
+    // Reply-only session sees "标记已改", does NOT see manage-only "复核关闭" / "驳回重开" / "一键跟随吸附" / "清空"
     expect(wrapper.find('[data-testid="btn-status-resolved-ann-moved"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="btn-status-closed-ann-moved"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-markup-clear-all"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-reanchor-ann-moved"]').exists()).toBe(false);
 
     // Filter by drift = moved
     await wrapper.get('[data-testid="markup-filter-drift"]').setValue('moved');
     expect(wrapper.find('[data-testid="markup-list-row-ann-moved"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="markup-list-row-ann-reshaped"]').exists()).toBe(false);
 
-    // Trigger single & batch reanchor
+    // Grant annotation:manage -> sees "复核关闭", "清空", and single/batch reanchor!
+    await wrapper.setProps({ canManageAnnotation: true });
+    expect(wrapper.find('[data-testid="btn-status-closed-ann-moved"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="btn-markup-clear-all"]').exists()).toBe(true);
     await wrapper.get('[data-testid="btn-reanchor-ann-moved"]').trigger('click');
     expect(wrapper.emitted('reanchorSingle')?.[0]).toEqual(['ann-moved']);
     await wrapper.get('[data-testid="btn-batch-reanchor-moved"]').trigger('click');
     expect(wrapper.emitted('reanchorBatchMoved')).toHaveLength(1);
-
-    // Switch role to reviewer -> sees "复核关闭"
-    await wrapper.setProps({ reviewerRole: 'reviewer' });
-    expect(wrapper.find('[data-testid="btn-status-closed-ann-moved"]').exists()).toBe(true);
 
     cache.dispose();
     wrapper.unmount();
@@ -321,7 +321,8 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
         open: true,
         items: [openAnn, closedAnn],
         selectedId: 'ann-open',
-        reviewerRole: 'designer',
+        canReplyAnnotation: true,
+        canManageAnnotation: false,
         reviewerSub: 'designer-sub-other',
         client: stubClient,
         snapshotCache: cache,
@@ -508,7 +509,17 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
         authMode: 'open',
         userSub: 'u-1',
         userName: '王校审',
-        userRole: 'reviewer',
+        roleLabel: null,
+        capabilities: [
+          'drawing:read',
+          'drawing:upload',
+          'drawing:delete',
+          'drawing:export',
+          'bookmark:manage',
+          'annotation:create',
+          'annotation:reply',
+          'annotation:manage',
+        ],
         watermarkEnforced: false,
       })),
       getDrawing: vi.fn(async () => docDetail),
@@ -662,7 +673,17 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
         authMode: 'open',
         userSub: 'u-1',
         userName: '王校审',
-        userRole: 'reviewer',
+        roleLabel: null,
+        capabilities: [
+          'drawing:read',
+          'drawing:upload',
+          'drawing:delete',
+          'drawing:export',
+          'bookmark:manage',
+          'annotation:create',
+          'annotation:reply',
+          'annotation:manage',
+        ],
         watermarkEnforced: false,
       })),
       getDrawing: vi.fn(async () => docDetail),
@@ -874,7 +895,17 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
         authMode: 'open',
         userSub: 'u-1',
         userName: '王校审',
-        userRole: 'reviewer',
+        roleLabel: null,
+        capabilities: [
+          'drawing:read',
+          'drawing:upload',
+          'drawing:delete',
+          'drawing:export',
+          'bookmark:manage',
+          'annotation:create',
+          'annotation:reply',
+          'annotation:manage',
+        ],
         watermarkEnforced: false,
       })),
       getDrawing: vi.fn(async () => docDetail),
@@ -997,7 +1028,17 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
           authMode: 'open',
           userSub: 'u-1',
           userName: '王校审',
-          userRole: 'reviewer',
+          roleLabel: null,
+        capabilities: [
+          'drawing:read',
+          'drawing:upload',
+          'drawing:delete',
+          'drawing:export',
+          'bookmark:manage',
+          'annotation:create',
+          'annotation:reply',
+          'annotation:manage',
+        ],
           watermarkEnforced: false,
         })),
         getDrawing: vi.fn(async () => docDetail),

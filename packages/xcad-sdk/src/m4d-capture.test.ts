@@ -522,7 +522,12 @@ describe('O-02 / O-04 transient capture FBO, monochrome print shaders, and compo
         return new Response(
           JSON.stringify({
             authMode: 'bearer',
-            user: { sub: 'u-1', displayName: 'Host', role: 'reviewer' },
+            user: {
+              sub: 'u-1',
+              displayName: 'Host',
+              roleLabel: '校审',
+              capabilities: ['drawing:read', 'drawing:export'],
+            },
             watermarkEnforced: true,
             docScope: 'doc-scoped-99',
             embedAllowedOrigins: ['https://host.example.com'],

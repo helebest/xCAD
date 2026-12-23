@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_server::{
-    auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, UserRole},
+    auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, Capability, CapabilitySet},
     build_app_router_with_config, ServerConfig,
 };
 use xcad_storage::{
@@ -193,7 +193,8 @@ async fn bearer_mode_enforces_401_and_403_and_allows_admin_on_metrics_endpoint()
         &BearerV2Claims {
             sub: "u-admin-expired".to_string(),
             display_name: "Expired Admin".to_string(),
-            role: UserRole::Admin,
+            role_label: None,
+            capabilities: CapabilitySet::ALL.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -214,14 +215,15 @@ async fn bearer_mode_enforces_401_and_403_and_allows_admin_on_metrics_endpoint()
         .unwrap();
     assert_eq!(expired_resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 3. Valid Viewer Bearer token -> 403 Forbidden
+    // 3. Valid non-admin Bearer token (even with all 8 workbench capabilities) -> 403 Forbidden
     let future_exp = 4_102_444_800u64;
     let viewer_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "u-viewer".to_string(),
             display_name: "Viewer".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -242,13 +244,14 @@ async fn bearer_mode_enforces_401_and_403_and_allows_admin_on_metrics_endpoint()
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
-    // 4. Valid Admin Bearer token -> 200 OK
+    // 4. Valid system:admin Bearer token -> 200 OK
     let admin_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "u-admin".to_string(),
             display_name: "Admin".to_string(),
-            role: UserRole::Admin,
+            role_label: None,
+            capabilities: vec![Capability::SystemAdmin],
             watermark_enforced: false,
             doc_scope: None,
         },

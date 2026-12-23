@@ -72,7 +72,18 @@ function signAdminBearerV2(secret: string): string {
   const claims = {
     sub: 'host-admin',
     display_name: 'Host Admin',
-    role: 'admin',
+    role_label: '系统管理员',
+    capabilities: [
+      'drawing:read',
+      'drawing:upload',
+      'drawing:delete',
+      'drawing:export',
+      'bookmark:manage',
+      'annotation:create',
+      'annotation:reply',
+      'annotation:manage',
+      'system:admin',
+    ],
     watermark_enforced: false,
     doc_scope: null,
   };
@@ -571,7 +582,16 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
         body: JSON.stringify({
           sub: 'portal-reviewer-1',
           displayName: '门户审图员',
-          role: 'reviewer',
+          roleLabel: '门户审图',
+          capabilities: [
+            'drawing:read',
+            'drawing:upload',
+            'drawing:export',
+            'bookmark:manage',
+            'annotation:create',
+            'annotation:reply',
+            'annotation:manage',
+          ],
           ttlSeconds: 600,
           watermarkEnforced: false, // Server XCAD_WATERMARK_FORCE=true MUST override to true!
         }),

@@ -15,18 +15,20 @@ import {
   deserializeAnnotationDto,
   deserializeAnnotationReplyDto,
 } from './markup/deserialize.js';
-import type {
-  AnnotationItem,
-  BookmarkItem,
-  CreateAnnotationPayload,
-  CreateBookmarkPayload,
-  CreateReplyPayload,
-  PatchAnnotationPayload,
-  ReanchorAnnotationPayload,
-  ReanchorPendingDto,
-  ReplyCreatedDto,
-  ReviewerRole,
-  SessionInfoDto,
+import {
+  ALL_WORKBENCH_CAPABILITIES,
+  isXCadCapability,
+  type AnnotationItem,
+  type BookmarkItem,
+  type CreateAnnotationPayload,
+  type CreateBookmarkPayload,
+  type CreateReplyPayload,
+  type PatchAnnotationPayload,
+  type ReanchorAnnotationPayload,
+  type ReanchorPendingDto,
+  type ReplyCreatedDto,
+  type SessionInfoDto,
+  type XCadCapability,
 } from './markup/types.js';
 
 /** Structured HTTP `409 Conflict` error returned on same-field concurrent annotation edits. */
@@ -294,7 +296,6 @@ export class XCadClient {
   private authToken: string | undefined;
   private userSub: string | undefined;
   private userName: string | undefined;
-  private userRole: ReviewerRole | undefined;
   private disposed = false;
 
   constructor(options: XCadClientOptions = {}) {
@@ -304,7 +305,6 @@ export class XCadClient {
     this.authToken = options.authToken;
     this.userSub = options.userSub;
     this.userName = options.userName;
-    this.userRole = options.userRole;
   }
 
   /** Updates the in-memory Bearer token (used by `XCadEmbedBridge` `xcad:init` handoff). */
@@ -314,12 +314,11 @@ export class XCadClient {
     this.authToken = trimmed && trimmed.length > 0 ? trimmed : undefined;
   }
 
-  /** Updates Open-mode reviewer identity headers (`X-XCad-User-*`, RFC 3986 encoded). */
-  setUserIdentity(identity: { userSub?: string; userName?: string; userRole?: ReviewerRole }): void {
+  /** Updates Open-mode reviewer identity headers (`X-XCad-User-Sub` / `X-XCad-User-Name`, RFC 3986 encoded). */
+  setUserIdentity(identity: { userSub?: string; userName?: string }): void {
     this.assertActive();
     if (identity.userSub !== undefined) this.userSub = identity.userSub;
     if (identity.userName !== undefined) this.userName = identity.userName;
-    if (identity.userRole !== undefined) this.userRole = identity.userRole;
   }
 
   /** Returns the configured API base URL (empty string means same-origin). */
@@ -333,11 +332,10 @@ export class XCadClient {
   }
 
   /** Returns the current Open-mode identity overrides. */
-  getUserIdentity(): { userSub?: string; userName?: string; userRole?: ReviewerRole } {
-    const out: { userSub?: string; userName?: string; userRole?: ReviewerRole } = {};
+  getUserIdentity(): { userSub?: string; userName?: string } {
+    const out: { userSub?: string; userName?: string } = {};
     if (this.userSub !== undefined) out.userSub = this.userSub;
     if (this.userName !== undefined) out.userName = this.userName;
-    if (this.userRole !== undefined) out.userRole = this.userRole;
     return out;
   }
 
@@ -358,9 +356,6 @@ export class XCadClient {
       }
       if (this.userName) {
         headers['X-XCad-User-Name'] = encodeURIComponent(this.userName);
-      }
-      if (this.userRole) {
-        headers['X-XCad-User-Role'] = this.userRole;
       }
     }
     return headers;
@@ -512,16 +507,25 @@ export class XCadClient {
    * `DELETE /api/v1/drawings/{doc_id}/revisions/{rev_id}`.
    * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`409`/`5xx`.
    */
-  async deleteRevision(docId: string, revId: string, signal?: AbortSignal): Promise<void> {
+  async deleteRevision(
+    docId: string,
+    revId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ): Promise<void> {
     this.assertActive();
     if (signal?.aborted) throw createAbortError();
+    const extraHeaders: Record<string, string> = { Accept: 'application/json' };
+    if (rollbackToken?.trim()) {
+      extraHeaders['X-XCad-Rollback-Token'] = rollbackToken.trim();
+    }
     const response = await this.fetchFn(
       this.resolveUrl(
         `/api/v1/drawings/${encodeURIComponent(docId)}/revisions/${encodeURIComponent(revId)}`,
       ),
       {
         method: 'DELETE',
-        headers: this.buildHeaders({ Accept: 'application/json' }),
+        headers: this.buildHeaders(extraHeaders),
         ...(signal ? { signal } : {}),
       },
     );
@@ -707,15 +711,26 @@ export class XCadClient {
    * `DELETE /api/v1/drawings/{doc_id}` rollback closure so unconfirmed staged drawings can still
    * be deleted under the original tenant's credentials even if `setAuthToken()` switches tenants.
    */
-  createDrawingRollbackDeleter(): (docId: string, signal?: AbortSignal) => Promise<void> {
+  createDrawingRollbackDeleter(): (
+    docId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ) => Promise<void> {
     this.assertActive();
     const fetchFn = this.fetchFn;
     const baseUrl = this.baseUrl;
-    const headers = this.buildHeaders({ Accept: 'application/json' });
-    return async (docId: string, signal?: AbortSignal): Promise<void> => {
+    const baseHeaders = this.buildHeaders({ Accept: 'application/json' });
+    return async (
+      docId: string,
+      signal?: AbortSignal,
+      rollbackToken?: string,
+    ): Promise<void> => {
       if (signal?.aborted) throw createAbortError();
       const path = `/api/v1/drawings/${encodeURIComponent(docId)}`;
       const url = `${baseUrl}${path}`;
+      const headers = rollbackToken?.trim()
+        ? { ...baseHeaders, 'X-XCad-Rollback-Token': rollbackToken.trim() }
+        : baseHeaders;
       const response = await fetchFn(url, {
         method: 'DELETE',
         headers,
@@ -737,14 +752,23 @@ export class XCadClient {
     docId: string,
     revId: string,
     signal?: AbortSignal,
+    rollbackToken?: string,
   ) => Promise<void> {
     this.assertActive();
     const fetchFn = this.fetchFn;
     const baseUrl = this.baseUrl;
-    const headers = this.buildHeaders({ Accept: 'application/json' });
-    return async (docId: string, revId: string, signal?: AbortSignal): Promise<void> => {
+    const baseHeaders = this.buildHeaders({ Accept: 'application/json' });
+    return async (
+      docId: string,
+      revId: string,
+      signal?: AbortSignal,
+      rollbackToken?: string,
+    ): Promise<void> => {
       if (signal?.aborted) throw createAbortError();
       const path = `/api/v1/drawings/${encodeURIComponent(docId)}/revisions/${encodeURIComponent(revId)}`;
+      const headers = rollbackToken?.trim()
+        ? { ...baseHeaders, 'X-XCad-Rollback-Token': rollbackToken.trim() }
+        : baseHeaders;
       const response = await fetchFn(`${baseUrl}${path}`, {
         method: 'DELETE',
         headers,
@@ -761,14 +785,22 @@ export class XCadClient {
    * Deletes a drawing via `DELETE /api/v1/drawings/{doc_id}`.
    * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`5xx`.
    */
-  async deleteDrawing(docId: string, signal?: AbortSignal): Promise<void> {
+  async deleteDrawing(
+    docId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ): Promise<void> {
     this.assertActive();
     if (signal?.aborted) throw createAbortError();
+    const extraHeaders: Record<string, string> = { Accept: 'application/json' };
+    if (rollbackToken?.trim()) {
+      extraHeaders['X-XCad-Rollback-Token'] = rollbackToken.trim();
+    }
     const response = await this.fetchFn(
       this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}`),
       {
         method: 'DELETE',
-        headers: this.buildHeaders({ Accept: 'application/json' }),
+        headers: this.buildHeaders(extraHeaders),
         ...(signal ? { signal } : {}),
       },
     );
@@ -1058,7 +1090,7 @@ export class XCadClient {
     };
   }
 
-  /** Queries `GET /api/v1/session` for active auth mode, reviewer role, and watermark policy. */
+  /** Queries `GET /api/v1/session` for active auth mode, atomic capabilities, and watermark policy. */
   async getSession(): Promise<SessionInfoDto> {
     this.assertActive();
     const response = await this.fetchFn(this.resolveUrl('/api/v1/session'), {
@@ -1070,19 +1102,43 @@ export class XCadClient {
     }
     const raw = (await response.json()) as {
       authMode?: string;
-      user?: { sub?: string; displayName?: string; role?: ReviewerRole };
+      user?: {
+        sub?: string;
+        displayName?: string;
+        roleLabel?: string | null;
+        capabilities?: unknown[];
+      };
       userSub?: string;
       userName?: string;
-      userRole?: ReviewerRole;
+      roleLabel?: string | null;
+      capabilities?: unknown[];
       watermarkEnforced?: boolean;
       docScope?: string | null;
       embedAllowedOrigins?: string[];
     };
+    const authMode = raw.authMode ?? 'open';
+    const rawCaps = Array.isArray(raw.user?.capabilities)
+      ? raw.user.capabilities
+      : Array.isArray(raw.capabilities)
+        ? raw.capabilities
+        : null;
+    const capabilities: XCadCapability[] = rawCaps
+      ? rawCaps.filter(isXCadCapability)
+      : authMode === 'open'
+        ? [...ALL_WORKBENCH_CAPABILITIES]
+        : [];
+    const rawRoleLabel =
+      typeof raw.user?.roleLabel === 'string'
+        ? raw.user.roleLabel.trim()
+        : typeof raw.roleLabel === 'string'
+          ? raw.roleLabel.trim()
+          : '';
     const out: SessionInfoDto = {
-      authMode: raw.authMode ?? 'open',
+      authMode,
       userSub: raw.user?.sub ?? raw.userSub ?? 'local-reviewer',
-      userName: raw.user?.displayName ?? raw.userName ?? '审图员',
-      userRole: raw.user?.role ?? raw.userRole ?? 'reviewer',
+      userName: raw.user?.displayName ?? raw.userName ?? '演示用户',
+      roleLabel: rawRoleLabel.length > 0 ? rawRoleLabel : null,
+      capabilities,
       watermarkEnforced: Boolean(raw.watermarkEnforced),
       docScope: typeof raw.docScope === 'string' && raw.docScope.trim().length > 0 ? raw.docScope.trim() : null,
     };

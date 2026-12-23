@@ -36,7 +36,22 @@ function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = '
       authMode: 'open',
       userSub: 'u-test',
       userName: '测试审图员',
-      userRole: role,
+      roleLabel: null,
+      capabilities:
+        role === 'viewer'
+          ? ['drawing:read']
+          : role === 'designer'
+            ? ['drawing:read', 'annotation:create', 'annotation:reply']
+            : [
+                'drawing:read',
+                'drawing:upload',
+                'drawing:delete',
+                'drawing:export',
+                'bookmark:manage',
+                'annotation:create',
+                'annotation:reply',
+                'annotation:manage',
+              ],
       watermarkEnforced: false,
     })),
     listAnnotations: vi.fn(async () => []),
@@ -69,7 +84,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
         itemCount: 0,
         canUndo: false,
         canRedo: false,
-        reviewerRole: 'reviewer',
+        canCreateAnnotation: true,
       },
     });
 
@@ -129,7 +144,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
         open: true,
         layoutName: 'Model',
         markupCount: 3,
-        reviewerRole: 'designer',
+        canManageAnnotation: false,
       },
       attachTo: document.body,
     });
@@ -153,7 +168,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
         open: true,
         layoutName: 'Model',
         markupCount: 3,
-        reviewerRole: 'reviewer',
+        canManageAnnotation: true,
       },
       attachTo: document.body,
     });
@@ -171,7 +186,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
       props: {
         open: true,
         activeLayoutName: 'Model',
-        canWrite: true,
+        canManageBookmarks: true,
         bookmarks: [
           {
             bookmarkId: 'bm-1',
@@ -531,7 +546,8 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
         open: true,
         items: [photoItem],
         selectedId: 'ann-photo-web-1',
-        reviewerRole: 'reviewer',
+        canReplyAnnotation: true,
+        canManageAnnotation: true,
         client,
         snapshotCache: cache,
         activeDocId: 'doc-1',
@@ -575,7 +591,8 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
         open: true,
         items: manyPhotoItems,
         selectedId: 'ann-many-0',
-        reviewerRole: 'reviewer',
+        canReplyAnnotation: true,
+        canManageAnnotation: true,
         client: boundedClient,
         snapshotCache: boundedCache,
         activeDocId: 'doc-1',

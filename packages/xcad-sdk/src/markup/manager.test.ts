@@ -475,4 +475,75 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
       mgr.dispose();
     }
   });
+
+  it('peekUndo and peekRedo report exact resulting server mutation and author without mutating stacks', () => {
+    const mgr = new MarkupSessionManager();
+    try {
+      mgr.setActiveSceneScope('doc-peek:Model');
+      expect(mgr.peekUndo()).toBeNull();
+      expect(mgr.peekRedo()).toBeNull();
+
+      const item = createLocalAnnotation({
+        annotationId: 'ann-peek-1',
+        docId: 'doc-peek',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 0, 10, 0],
+        authorSub: 'author-a',
+      });
+      // Creating an item means undo -> delete, redo -> create
+      mgr.upsert(item, true);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'delete', authorSub: 'author-a' });
+      expect(mgr.canUndo()).toBe(true);
+      mgr.undo();
+      expect(mgr.peekUndo()).toBeNull();
+      expect(mgr.peekRedo()).toEqual({ opKind: 'create', authorSub: 'author-a' });
+      const recreated = mgr.redo();
+      expect(recreated?.kind).toBe('create');
+      const liveId = recreated?.kind === 'create' ? recreated.item.annotationId : '';
+
+      // Updating an item means both undo and redo -> update
+      const liveItem = mgr.get(liveId)!;
+      mgr.upsert({ ...liveItem, contentText: 'edited' }, true);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'update', authorSub: 'author-a' });
+      mgr.undo();
+      expect(mgr.peekRedo()).toEqual({ opKind: 'update', authorSub: 'author-a' });
+
+      // Deleting an item means undo -> create, redo -> delete
+      mgr.remove(liveId, true);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'create', authorSub: 'author-a' });
+      mgr.undo();
+      expect(mgr.peekRedo()).toEqual({ opKind: 'delete', authorSub: 'author-a' });
+
+      // Remote deletion of a later updated target B must not block peeking/undoing earlier valid edit A
+      mgr.setActiveSceneScope('doc-peek-prune:Model');
+      const itemA = createLocalAnnotation({
+        annotationId: 'ann-a',
+        docId: 'doc-peek-prune',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 0, 10, 0],
+        authorSub: 'author-a',
+      });
+      const itemB = createLocalAnnotation({
+        annotationId: 'ann-b',
+        docId: 'doc-peek-prune',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 5, 10, 5],
+        authorSub: 'author-b',
+      });
+      mgr.upsert(itemA, false);
+      mgr.upsert(itemB, false);
+      mgr.upsert({ ...itemA, contentText: 'A-edited' }, true);
+      mgr.upsert({ ...itemB, contentText: 'B-edited' }, true);
+      // Collaborator deletes B remotely (recordHistory = false)
+      mgr.remove('ann-b', false);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'update', authorSub: 'author-a' });
+      const opA = mgr.undo();
+      expect(opA).toMatchObject({ kind: 'update', annotationId: 'ann-a', contentText: '' });
+    } finally {
+      mgr.dispose();
+    }
+  });
 });

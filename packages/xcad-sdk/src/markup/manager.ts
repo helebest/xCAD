@@ -27,7 +27,6 @@ import {
   type MarkupKind,
   type MarkupStyle,
   type MarkupTessellationResult,
-  type ReviewerRole,
 } from './types.js';
 
 export {
@@ -55,7 +54,7 @@ export interface CreateLocalAnnotationInput {
   attachments?: AnnotationAttachment[];
   authorSub?: string;
   authorName?: string;
-  authorRole?: ReviewerRole;
+  authorRole?: string;
   nowMs?: number;
 }
 
@@ -85,8 +84,8 @@ export function createLocalAnnotation(input: CreateLocalAnnotationInput): Annota
     severity: 'minor',
     assignee: '',
     authorSub: input.authorSub ?? 'local-reviewer',
-    authorName: input.authorName ?? '审图员',
-    authorRole: input.authorRole ?? 'reviewer',
+    authorName: input.authorName ?? '演示用户',
+    authorRole: input.authorRole ?? '',
     snapshotHashHex: null,
     itemRev: 1,
     createdAtMs: now,
@@ -710,6 +709,59 @@ export class MarkupSessionManager {
     return (this.historyByScope.get(this.activeScopeKey)?.redo.length ?? 0) > 0;
   }
 
+  /**
+   * Peeks the resulting server mutation (`create` | `delete` | `update`) and annotation author
+   * for the top live undo entry in the active scene scope without mutating stacks.
+   * Skips obsolete `update` entries whose target annotation was deleted remotely so deleted items
+   * never permanently block earlier valid history.
+   */
+  peekUndo(): { opKind: 'create' | 'delete' | 'update'; authorSub: string } | null {
+    const stack = this.historyByScope.get(this.activeScopeKey)?.undo;
+    if (!stack || stack.length === 0) return null;
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      const rec = stack[i]!;
+      if (rec.kind === 'update') {
+        const current = this.items.get(rec.annotationId);
+        if (!current) continue;
+        return { opKind: 'update', authorSub: current.authorSub };
+      }
+      if (rec.kind === 'create' && rec.afterItem) {
+        const target = this.items.get(rec.annotationId) ?? rec.afterItem;
+        return { opKind: 'delete', authorSub: target.authorSub };
+      }
+      if (rec.kind === 'delete' && rec.beforeItem) {
+        return { opKind: 'create', authorSub: rec.beforeItem.authorSub };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Peeks the resulting server mutation (`create` | `delete` | `update`) and annotation author
+   * for the top live redo entry in the active scene scope without mutating stacks.
+   * Skips obsolete `update` entries whose target annotation was deleted remotely.
+   */
+  peekRedo(): { opKind: 'create' | 'delete' | 'update'; authorSub: string } | null {
+    const stack = this.historyByScope.get(this.activeScopeKey)?.redo;
+    if (!stack || stack.length === 0) return null;
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      const rec = stack[i]!;
+      if (rec.kind === 'update') {
+        const current = this.items.get(rec.annotationId);
+        if (!current) continue;
+        return { opKind: 'update', authorSub: current.authorSub };
+      }
+      if (rec.kind === 'create' && rec.afterItem) {
+        return { opKind: 'create', authorSub: rec.afterItem.authorSub };
+      }
+      if (rec.kind === 'delete' && rec.beforeItem) {
+        const target = this.items.get(rec.annotationId) ?? rec.beforeItem;
+        return { opKind: 'delete', authorSub: target.authorSub };
+      }
+    }
+    return null;
+  }
+
   private mintRecreatedLocalId(): string {
     this.recreateLocalSeq += 1;
     return `local-ann-r-${Date.now()}-${this.recreateLocalSeq}`;
@@ -740,7 +792,13 @@ export class MarkupSessionManager {
    */
   undo(): UndoRedoOperation | null {
     const scope = this.getScopeHistory();
-    const rec = scope.undo.pop();
+    let rec: HistoryRecord | undefined;
+    while ((rec = scope.undo.pop()) !== undefined) {
+      if (rec.kind === 'update' && !this.items.has(rec.annotationId)) {
+        continue;
+      }
+      break;
+    }
     if (!rec) return null;
 
     if (rec.kind === 'update') {
@@ -805,7 +863,13 @@ export class MarkupSessionManager {
 
   redo(): UndoRedoOperation | null {
     const scope = this.getScopeHistory();
-    const rec = scope.redo.pop();
+    let rec: HistoryRecord | undefined;
+    while ((rec = scope.redo.pop()) !== undefined) {
+      if (rec.kind === 'update' && !this.items.has(rec.annotationId)) {
+        continue;
+      }
+      break;
+    }
     if (!rec) return null;
 
     if (rec.kind === 'update') {

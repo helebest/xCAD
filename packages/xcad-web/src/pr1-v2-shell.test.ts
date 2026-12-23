@@ -110,7 +110,7 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
     const baseIdentityProps = {
       authMode: 'open',
       userName: '张工',
-      userRole: 'reviewer' as const,
+      roleLabel: null,
       userSub: 'user-zhang',
       peerCount: 0,
       connectionState: 'connected' as const,

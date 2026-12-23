@@ -341,7 +341,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           itemCount: 0,
           canUndo: false,
           canRedo: false,
-          reviewerRole: 'reviewer',
+          canCreateAnnotation: true,
         },
       });
 
@@ -361,7 +361,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           open: true,
           items: [],
           selectedId: null,
-          reviewerRole: 'reviewer',
+          canCreateAnnotation: true,
           reviewerSub: 'u-1',
           client,
           snapshotCache: cache,
@@ -752,17 +752,17 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           itemCount: 2,
           canUndo: false,
           canRedo: false,
-          reviewerRole: 'viewer',
+          canCreateAnnotation: false,
         },
       });
 
       // Shielded 更多图形 drawer is omitted from Stitch 3x4 sub-panel
       expect(subWrapper.find('[data-testid="btn-markup-more-tools"]').exists()).toBe(false);
 
-      // F7: viewer role keeps StampPickerPopover closed even if stampPickerOpen is passed; reviewer mounts it cleanly
+      // F7: missing annotation:create keeps StampPickerPopover closed even if stampPickerOpen is passed; granting it mounts cleanly
       await subWrapper.setProps({ stampPickerOpen: true });
       expect(subWrapper.find('[data-testid="stamp-picker-popover"]').exists()).toBe(false);
-      await subWrapper.setProps({ reviewerRole: 'reviewer', stampPickerOpen: true });
+      await subWrapper.setProps({ canCreateAnnotation: true, stampPickerOpen: true });
       expect(subWrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
         'max-w-full',
       );
@@ -780,7 +780,8 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           open: true,
           items: [openItem, closedItem],
           selectedId: 'ann-open-1',
-          reviewerRole: 'viewer',
+          canReplyAnnotation: false,
+          canManageAnnotation: false,
           replyDrafts: { 'ann-open-1': '草稿已保留' },
           client,
           snapshotCache: cache,
@@ -789,10 +790,8 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         },
       });
 
-      // Clear-all disabled for viewer even when items.length > 0
-      expect(
-        (wrapper.get('[data-testid="btn-markup-clear-all"]').element as HTMLButtonElement).disabled,
-      ).toBe(true);
+      // Clear-all button hidden when lacking annotation:manage even when items.length > 0
+      expect(wrapper.find('[data-testid="btn-markup-clear-all"]').exists()).toBe(false);
 
       // Advanced filter drawer toggles open cleanly & syncs with 全部 / 待处理 / 已解决
       await wrapper.get('[data-testid="btn-markup-toggle-filters"]').trigger('click');
@@ -840,7 +839,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       );
 
       // Hoisted replyDrafts value is rendered and edits emit update:replyDraft
-      await wrapper.setProps({ reviewerRole: 'reviewer' });
+      await wrapper.setProps({ canReplyAnnotation: true, canManageAnnotation: true });
       const replyInput = wrapper.get('[data-testid="markup-reply-input-ann-open-1"]');
       expect((replyInput.element as HTMLInputElement).value).toBe('草稿已保留');
       await replyInput.setValue('更新后的草稿');
@@ -950,7 +949,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(document.documentElement.style.getPropertyValue('--xcad-left-rail-top')).toBe('');
 
       const bmWrap = mount(BookmarkPanel, {
-        props: { open: true, bookmarks: [], activeLayoutName: 'Model', canWrite: true },
+        props: { open: true, bookmarks: [], activeLayoutName: 'Model', canManageBookmarks: true },
       });
       const bmClasses = bmWrap.get('[data-testid="bookmark-panel"]').classes().join(' ');
       expect(bmClasses).toContain('left-[90px]');

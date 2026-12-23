@@ -30,7 +30,6 @@ import {
   type MarkupSemanticColor,
   type MarkupStrokeWidth,
   type MarkupTextBorderStyle,
-  type ReviewerRole,
   type StampPresetId,
 } from '@xcad/sdk';
 import { computed, watch, type Component } from 'vue';
@@ -104,7 +103,7 @@ const props = withDefaults(
     itemCount: number;
     canUndo: boolean;
     canRedo: boolean;
-    reviewerRole: ReviewerRole;
+    canCreateAnnotation?: boolean;
     stampPickerOpen: boolean;
     stampPreset: StampPresetId;
     stampCustomTitle: string;
@@ -120,6 +119,7 @@ const props = withDefaults(
   }>(),
   {
     activeLineWidth: 2,
+    canCreateAnnotation: true,
     reviewShape: 'rect-cloud',
     reviewBorderStyle: 'all-border',
     reviewStage: 1,
@@ -148,7 +148,7 @@ const emit = defineEmits<{
   'update:stampCustomDate': [value: string];
 }>();
 
-const canWrite = computed(() => props.reviewerRole !== 'viewer');
+const canWrite = computed(() => props.canCreateAnnotation !== false);
 
 const effectiveStepHint = computed<string>(() => {
   if (!canWrite.value) {
@@ -237,7 +237,7 @@ function handleSelectTool(kind: MarkupKind): void {
       <div class="inline-flex items-center gap-0.5 shrink-0">
         <IconButton
           label="撤销批注操作 (Ctrl+Z)"
-          :disabled="!canUndo || !canWrite"
+          :disabled="!canUndo"
           class="min-w-6 min-h-6"
           data-testid="btn-markup-undo"
           @click="emit('undo')"
@@ -246,7 +246,7 @@ function handleSelectTool(kind: MarkupKind): void {
         </IconButton>
         <IconButton
           label="重做批注操作 (Ctrl+Shift+Z)"
-          :disabled="!canRedo || !canWrite"
+          :disabled="!canRedo"
           class="min-w-6 min-h-6"
           data-testid="btn-markup-redo"
           @click="emit('redo')"

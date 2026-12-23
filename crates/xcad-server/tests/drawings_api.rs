@@ -502,7 +502,7 @@ async fn bearer_auth_cors_preflight_and_error_paths_cover_200_304_400_401_403_40
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
             .and_then(|v| v.to_str().ok()),
         Some(
-            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear"
+            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear, X-XCad-Rollback-Token"
         )
     );
     assert_eq!(

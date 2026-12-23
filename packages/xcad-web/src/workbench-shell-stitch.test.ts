@@ -46,7 +46,7 @@ function createStubClient(): XCadClient {
 const baseIdentityProps = {
   authMode: 'open' as const,
   userName: '张工',
-  userRole: 'reviewer' as const,
+  roleLabel: null,
   userSub: 'user-zhang-session-1234',
   peerCount: 0,
   connectionState: 'connected' as const,
@@ -274,7 +274,7 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
         props: {
           authMode: 'open',
           userName: '张工',
-          userRole: 'reviewer',
+          roleLabel: null,
           userSub: 'local-zhang-0001',
           peerCount: 2,
           connectionState: 'connected',
@@ -305,7 +305,7 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
         props: {
           authMode: 'bearer',
           userName: 'alice',
-          userRole: 'admin',
+          roleLabel: '系统管理员',
           userSub: 'sso-alice-99',
           peerCount: 1,
           connectionState: 'reconnecting',

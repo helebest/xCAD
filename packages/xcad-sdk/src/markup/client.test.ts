@@ -17,7 +17,6 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
       fetchImpl: mockFetch,
       userSub: 'u-01',
       userName: '张工（结构）',
-      userRole: 'reviewer',
     });
 
     const res = await client.clearAnnotations('doc-42', 'Model');
@@ -27,7 +26,7 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
     const headers = calls[0]!.init.headers as Record<string, string>;
     expect(headers['X-XCad-User-Sub']).toBe('u-01');
     expect(headers['X-XCad-User-Name']).toBe(encodeURIComponent('张工（结构）'));
-    expect(headers['X-XCad-User-Role']).toBe('reviewer');
+    expect(headers['X-XCad-User-Role']).toBeUndefined();
     expect(headers['X-XCad-Confirm-Clear']).toBe('true');
     expect(calls[0]!.url).toContain('/api/v1/drawings/doc-42/annotations?layoutName=Model');
   });
@@ -40,7 +39,12 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
         return new Response(
           JSON.stringify({
             authMode: 'open',
-            user: { sub: 'rev-1', displayName: '王审图', role: 'reviewer' },
+            user: {
+              sub: 'rev-1',
+              displayName: '王审图',
+              roleLabel: '结构校审',
+              capabilities: ['drawing:read', 'annotation:create', 'annotation:reply', 'annotation:manage'],
+            },
             watermarkEnforced: false,
             embedAllowedOrigins: [],
           }),
@@ -85,7 +89,13 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
     const session = await client.getSession();
     expect(session.userSub).toBe('rev-1');
     expect(session.userName).toBe('王审图');
-    expect(session.userRole).toBe('reviewer');
+    expect(session.roleLabel).toBe('结构校审');
+    expect(session.capabilities).toEqual([
+      'drawing:read',
+      'annotation:create',
+      'annotation:reply',
+      'annotation:manage',
+    ]);
 
     const created = await client.createAnnotation('doc-9', {
       revId: 'rev-1',

@@ -203,7 +203,43 @@ export interface MarkupGeometry {
 
 export type MarkupStatus = 'open' | 'replied' | 'resolved' | 'closed' | 'reopened';
 export type MarkupSeverity = 'info' | 'minor' | 'major' | 'critical';
-export type ReviewerRole = 'admin' | 'reviewer' | 'designer' | 'viewer';
+
+/** Orthogonal `8+1` atomic capabilities issued by enterprise IAM / `xcad-server`. */
+export type XCadCapability =
+  | 'drawing:read'
+  | 'drawing:upload'
+  | 'drawing:delete'
+  | 'drawing:export'
+  | 'bookmark:manage'
+  | 'annotation:create'
+  | 'annotation:reply'
+  | 'annotation:manage'
+  | 'system:admin';
+
+/** All 8 business workbench capabilities (granted by default in `open` mode; excludes `system:admin`). */
+export const ALL_WORKBENCH_CAPABILITIES: readonly XCadCapability[] = [
+  'drawing:read',
+  'drawing:upload',
+  'drawing:delete',
+  'drawing:export',
+  'bookmark:manage',
+  'annotation:create',
+  'annotation:reply',
+  'annotation:manage',
+] as const;
+
+/** All 9 capabilities including server-side `system:admin`. */
+export const ALL_XCAD_CAPABILITIES: readonly XCadCapability[] = [
+  ...ALL_WORKBENCH_CAPABILITIES,
+  'system:admin',
+] as const;
+
+const XCAD_CAPABILITY_SET = new Set<string>(ALL_XCAD_CAPABILITIES);
+
+export function isXCadCapability(value: unknown): value is XCadCapability {
+  return typeof value === 'string' && XCAD_CAPABILITY_SET.has(value);
+}
+
 export type DriftState = 'manual_wcs' | 'missing_entity' | 'intact' | 'moved' | 'reshaped';
 
 export interface AnnotationReplyItem {
@@ -211,7 +247,7 @@ export interface AnnotationReplyItem {
   annotationId: string;
   authorSub: string;
   authorName: string;
-  authorRole: ReviewerRole;
+  authorRole: string;
   body: string;
   statusTransition: MarkupStatus | null;
   createdAtMs: number;
@@ -248,7 +284,7 @@ export interface AnnotationItem {
   assignee: string;
   authorSub: string;
   authorName: string;
-  authorRole: ReviewerRole;
+  authorRole: string;
   snapshotHashHex: string | null;
   attachments?: AnnotationAttachment[];
   itemRev: number;
@@ -342,7 +378,8 @@ export interface SessionInfoDto {
   authMode: 'open' | 'bearer' | string;
   userSub: string;
   userName: string;
-  userRole: ReviewerRole;
+  roleLabel: string | null;
+  capabilities: XCadCapability[];
   watermarkEnforced: boolean;
   docScope?: string | null;
   embedAllowedOrigins?: string[];
