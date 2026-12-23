@@ -1007,3 +1007,59 @@ describe('Markup Selection Capsule UE (2B + 3B) — Cycle 4: Codex review edge c
     }
   });
 });
+
+describe('Markup Selection Capsule UE (2B + 3B) — Cycle 5: PR #78 CodeRabbit fixes (general _store hidden-grip precedence & showIncrement capsule refresh)', () => {
+  it('lets a foreground body hit outrank a background hidden center grip even when unselected, and refreshes selection capsule when showIncrement adds photos', async () => {
+    const buf = await buildModelCompactXcf();
+    const doc = new MiniDoc(() => createMockGl());
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+      allowAnnotationModify: true,
+    });
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvas = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+
+    try {
+      await sdk.render(buf);
+      const viewer = sdk.getViewer();
+
+      // 1. Background text [20, 20, 80, 50] (hidden center grip at 50,35) behind foreground line (20,35)-(80,35) (body passes through 50,35, NOT a grip!)
+      // Wait: line midpoint (50,35) is Move grip; use diagonal/shifted line (10,35)-(70,35) whose Move grip is at (40,35), so (50,35) is pure body hit on fg-line!
+      sdk.annotations.show([
+        { localId: 'bg-text-2', kind: 'text', content: { kind: 'text', params: [20, 20, 80, 50, 0], text: '底层文字' } },
+        { localId: 'fg-line', kind: 'line', content: { kind: 'line', params: [10, 35, 70, 35] } },
+      ]);
+      const pt = viewer.wcsToScreen(50, 35);
+      canvas.dispatch('click', { clientX: pt.x, clientY: pt.y });
+      expect(sdk.annotations.getSelectedId()).toBe('fg-line');
+
+      // 2. Selected empty photo-pin gains 查看照片 button when showIncrement adds attachments
+      sdk.annotations.show([
+        { localId: 'pin-inc', kind: 'photo-pin', content: { kind: 'photo-pin', params: [40, 40, 6] } },
+      ]);
+      expect(sdk.annotations.select('pin-inc')).toBe(true);
+      expect(stage.queryAll((el) => el.getAttribute('data-xcad-ann-action') === 'inspect')).toHaveLength(0);
+
+      sdk.annotations.showIncrement({
+        localId: 'pin-inc',
+        kind: 'photo-pin',
+        content: {
+          kind: 'photo-pin',
+          params: [40, 40, 6],
+          attachments: [{ imageUrl: 'data:image/png;base64,BBB=', caption: '后补照片' }],
+        },
+      });
+      const inspectBtn = stage.queryAll((el) => el.getAttribute('data-xcad-ann-action') === 'inspect')[0]!;
+      expect(inspectBtn).toBeTruthy();
+      expect(inspectBtn.textContent).toBe('查看照片');
+      inspectBtn.click();
+      const lbImg = stage.queryAll((el) => el.getAttribute('data-xcad-lightbox-img') === '1')[0]!;
+      expect(lbImg.src).toBe('data:image/png;base64,BBB=');
+    } finally {
+      sdk.destroy();
+    }
+  });
+});

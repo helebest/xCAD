@@ -964,6 +964,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (idx >= 0) this._store[idx] = normalized;
     else this._store.push(normalized);
     this._byId.set(normalized.localId, normalized);
+    if (normalized.localId === this._selectedId) {
+      if (this._isInActiveScene(normalized)) this._positionSelectionCapsule(normalized);
+      else this._clearSelection();
+    }
     this._redraw();
   }
 
@@ -1253,19 +1257,20 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         return null;
       }
     };
+    const isHiddenGrip = (env: XCadAnnotationEnvelope, gId: number): boolean => {
+      const k = resolveEnvelopeKind(env);
+      if (k !== 'text' && k !== 'stamp' && k !== 'rev-cloud-leader') return false;
+      const grips = this._tessellate(k, env.content.params)?._grips ?? [];
+      const g = grips.find((item) => item.id === gId);
+      return Boolean(g && isHiddenCenterGrip(k, env.content.params, g, grips));
+    };
     if (this._selectedId) {
       const selected = this._byId.get(this._selectedId);
       if (selected && this._isInActiveScene(selected)) {
         const res = runHitTest(selected);
         if (res && res.length >= 3 && res[0] === 1) {
           const gId = Math.round(res[1]!);
-          const selKind = resolveEnvelopeKind(selected);
-          const grips =
-            selKind === 'text' || selKind === 'stamp' || selKind === 'rev-cloud-leader'
-              ? (this._tessellate(selKind, selected.content.params)?._grips ?? [])
-              : null;
-          const g = grips?.find((item) => item.id === gId);
-          if (!g || !isHiddenCenterGrip(selKind, selected.content.params, g, grips!)) {
+          if (!isHiddenGrip(selected, gId)) {
             return [selected.localId, true, gId];
           }
         }
@@ -1279,12 +1284,17 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       if (res !== null) {
         if (res.length >= 3) {
           const isGrip = res[0] === 1;
-          const dist = res[2]!;
-          if (!best || (isGrip && !best[1]) || (isGrip === best[1] && dist < best[3])) {
-            best = [env.localId, isGrip, isGrip ? Math.round(res[1]!) : -1, dist];
+          const gId = isGrip ? Math.round(res[1]!) : -1;
+          if (!isGrip || !isHiddenGrip(env, gId)) {
+            const dist = res[2]!;
+            if (!best || (isGrip && !best[1]) || (isGrip === best[1] && dist < best[3])) {
+              best = [env.localId, isGrip, gId, dist];
+            }
+            continue;
           }
+        } else {
+          continue;
         }
-        continue;
       }
       const [x0, y0, x1, y1] = computeParamsBbox(env.content.params, resolveEnvelopeKind(env));
       if (!best && worldX >= x0 - tol && worldX <= x1 + tol && worldY >= y0 - tol && worldY <= y1 + tol) {
