@@ -1235,3 +1235,211 @@ describe('QA-1223 Cycle 6: Codex review P1/P2 regressions (superseded autoTips:f
     }
   });
 });
+
+describe('QA-1223 Cycle 7: PR #74 CodeRabbit review hardening (Content-Encoding, reader cancel on throw, monotonic 206, relative/paren URL redaction, mid-render host Tips takeover)', () => {
+  it('treats Content-Length as null when Content-Encoding is compressed (gzip) in fetchLayoutXcf & standalone-loader, keeping determinate totalBytes for identity/absent', async () => {
+    const compactBuf = await buildCompactXcf({ activeIndex: 0 });
+    const compactBytes = new Uint8Array(compactBuf);
+
+    // 1. XCadClient.fetchLayoutXcf with Content-Encoding: gzip -> totalBytes is null
+    const makeEncodedResp = (encoding?: string) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(compactBytes.slice(0, 64));
+          c.enqueue(compactBytes.slice(64));
+          c.close();
+        },
+      });
+      const headers: Record<string, string> = { 'Content-Length': '50' };
+      if (encoding !== undefined) headers['Content-Encoding'] = encoding;
+      return new Response(stream, { status: 200, headers });
+    };
+
+    const clientGzip = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: (async () => makeEncodedResp('gzip')) as unknown as typeof fetch,
+    });
+    const gzipTotals: Array<number | null> = [];
+    await clientGzip.fetchLayoutXcf('/api/v1/drawings/d1/layouts/l1/xcf', 5, undefined, (_l, t) => {
+      gzipTotals.push(t);
+    });
+    expect(gzipTotals.length).toBeGreaterThan(0);
+    expect(gzipTotals.every((t) => t === null)).toBe(true);
+
+    const clientId = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: (async () => makeEncodedResp('identity')) as unknown as typeof fetch,
+    });
+    const idTotals: Array<number | null> = [];
+    await clientId.fetchLayoutXcf('/api/v1/drawings/d1/layouts/l1/xcf', 5, undefined, (_l, t) => {
+      idTotals.push(t);
+    });
+    expect(idTotals.every((t) => t === 50)).toBe(true);
+
+    // 2. standalone-loader 200 stream with Content-Encoding: br -> mid-stream totalBytes is null
+    const loaderEvents: Array<{ loadedBytes: number; totalBytes: number | null; percent: number | null }> = [];
+    await resolveStandaloneXcfSource('https://cdn.example/compressed.xcf', {
+      fetchImpl: (async () => makeEncodedResp('br')) as unknown as typeof fetch,
+      onProgress: (p) => {
+        if (p.phase === 'download') loaderEvents.push(p);
+      },
+    });
+    expect(loaderEvents[0]?.totalBytes).toBeNull();
+    expect(loaderEvents[0]?.percent).toBeNull();
+  });
+
+  it('cancels stream reader when _onProgress throws and keeps 206 ProgressiveArchive LOD0 progress monotonic when probe overlaps lod0', async () => {
+    const { bytes: archiveBytes, lod0End } = await buildProgressiveArchiveXcf();
+
+    // 1. Reader cancel when onProgress throws in IncrementalArchiveStreamBuffer._pump()
+    let cancelled = false;
+    const fetchThrowStream = vi.fn(async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(archiveBytes.slice(0, 64));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Length': String(archiveBytes.byteLength) },
+      });
+    });
+    await expect(
+      resolveStandaloneXcfSource('https://cdn.example/throw-prog.xcf', {
+        fetchImpl: fetchThrowStream as unknown as typeof fetch,
+        onProgress: (p) => {
+          if (p.phase === 'download') throw new Error('progress listener threw');
+        },
+      }),
+    ).rejects.toThrow('progress listener threw');
+    expect(cancelled).toBe(true);
+
+    // 2. Monotonic 206 ProgressiveArchive LOD0 progress when initial probe overlaps lod0
+    const probeLen = Math.min(lod0End - 24, 240); // strictly > lod0.fileOffset (144) and < lod0End
+    const loadedSeq: number[] = [];
+    const fetchOverlap206 = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const rangeHeader = (init?.headers as Record<string, string> | undefined)?.Range ?? '';
+      const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+      const start = Number(m?.[1] ?? 0);
+      const requestedEnd = Number(m?.[2] ?? archiveBytes.byteLength - 1);
+      const end = start === 0 ? Math.min(probeLen - 1, requestedEnd) : Math.min(requestedEnd, archiveBytes.byteLength - 1);
+      const slice = archiveBytes.slice(start, end + 1);
+      if (start > 0) {
+        // Stream LOD0 in small chunks so lod0.fileOffset + firstChunk < probeLen
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(slice.slice(0, 16));
+            c.enqueue(slice.slice(16));
+            c.close();
+          },
+        });
+        return new Response(stream, {
+          status: 206,
+          headers: {
+            'Content-Range': `bytes ${start}-${end}/${archiveBytes.byteLength}`,
+            'Content-Length': String(slice.byteLength),
+          },
+        });
+      }
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${start}-${end}/${archiveBytes.byteLength}`,
+          'Content-Length': String(slice.byteLength),
+        },
+      });
+    });
+
+    const res206 = await resolveStandaloneXcfSource('https://cdn.example/overlap.xcf', {
+      fetchImpl: fetchOverlap206 as unknown as typeof fetch,
+      onProgress: (p) => {
+        if (p.phase === 'download') loadedSeq.push(p.loadedBytes);
+      },
+    });
+    if (res206.kind === 'progressiveArchive') res206.cancel();
+    expect(loadedSeq.length).toBeGreaterThanOrEqual(2);
+    for (let i = 1; i < loadedSeq.length; i += 1) {
+      expect(loadedSeq[i]!).toBeGreaterThanOrEqual(loadedSeq[i - 1]!);
+    }
+  });
+
+  it('redacts relative, protocol-relative, and paren-containing URL queries in error UI and preserves host Tips.showProgress() opened mid-render()', async () => {
+    const compactBuf = await buildCompactXcf({ activeIndex: 0 });
+    const compactBytes = new Uint8Array(compactBuf);
+
+    // 1. Relative URL, protocol-relative URL, and query containing ')' are all redacted in error UI while err is rethrown untouched
+    for (const badUrl of [
+      '/api/files/drawing.xcf?sig=secret_rel&exp=999',
+      '//cdn.example/files/drawing.xcf?sig=a)b_proto#frag',
+      'https://user:pw@cdn.example/files/drawing.xcf?sig=a)b_full',
+    ]) {
+      const doc = new MiniDoc(() => createMockGl());
+      const container = doc.createElement('div');
+      doc.body.appendChild(container);
+      const sdk = new XCadSDK({ container: container as unknown as HTMLElement, disableWorker: true });
+      const stage = sdk.getStageElement() as unknown as MiniEl;
+      try {
+        await expect(
+          sdk.render(badUrl, {
+            fetchImpl: (async () => new Response('Denied', { status: 403 })) as unknown as typeof fetch,
+          }),
+        ).rejects.toThrow(/sig=/);
+        const errorEl = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'error')[0]!;
+        expect(errorEl.classList.contains('is-open')).toBe(true);
+        expect(errorEl.textContent).not.toContain('sig=');
+        expect(errorEl.textContent).not.toContain('secret_rel');
+        expect(errorEl.textContent).not.toContain('b_proto');
+        expect(errorEl.textContent).not.toContain('b_full');
+        expect(errorEl.textContent).not.toContain('pw@');
+      } finally {
+        sdk.destroy();
+      }
+    }
+
+    // 2. Host calling sdk.Tips.showProgress() mid-render() takes over progress ownership cleanly
+    const doc2 = new MiniDoc(() => createMockGl());
+    const container2 = doc2.createElement('div');
+    doc2.body.appendChild(container2);
+    const sdk2 = new XCadSDK({ container: container2 as unknown as HTMLElement, disableWorker: true });
+    const stage2 = sdk2.getStageElement() as unknown as MiniEl;
+    const progressEl = stage2.queryAll((el) => el.getAttribute('data-xcad-tips') === 'progress')[0]!;
+    const msgEl = progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-msg'))[0]!;
+    try {
+      let resolveFetch!: (r: Response) => void;
+      const p = sdk2.render('https://cdn.example/mid-takeover.xcf', {
+        progressLabel: 'SDK自动加载',
+        fetchImpl: (() =>
+          new Promise<Response>((res) => {
+            resolveFetch = res;
+          })) as unknown as typeof fetch,
+      });
+      await new Promise((r) => setTimeout(r, 5));
+      expect(progressEl.classList.contains('is-open')).toBe(true);
+      expect(msgEl.textContent).toBe('SDK自动加载');
+
+      // Host takes over mid-render
+      sdk2.Tips.showProgress('宿主接管进度', 60);
+      resolveFetch(
+        new Response(compactBytes, {
+          status: 200,
+          headers: { 'Content-Length': String(compactBytes.byteLength) },
+        }),
+      );
+      await p;
+      // SDK must NOT have overwritten host label or closed host progress card
+      expect(progressEl.classList.contains('is-open')).toBe(true);
+      expect(msgEl.textContent).toBe('宿主接管进度');
+
+      // Even a subsequent render(..., { autoTips: false }) must preserve host's progress card
+      await sdk2.render(compactBuf.slice(0), { autoTips: false });
+      expect(progressEl.classList.contains('is-open')).toBe(true);
+      expect(msgEl.textContent).toBe('宿主接管进度');
+      sdk2.Tips.closeProgress();
+    } finally {
+      sdk2.destroy();
+    }
+  });
+});

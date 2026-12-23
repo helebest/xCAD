@@ -925,7 +925,8 @@ export class XCadClient {
       if (!onDownloadProgress) {
         return response.arrayBuffer();
       }
-      const rawLen = response.headers?.get?.('Content-Length') ?? null;
+      const enc = response.headers?.get?.('Content-Encoding')?.trim().toLowerCase() ?? '';
+      const rawLen = !enc || enc === 'identity' ? (response.headers?.get?.('Content-Length') ?? null) : null;
       const parsedLen = rawLen !== null && /^\s*\d+\s*$/.test(rawLen) ? Number(rawLen.trim()) : Number.NaN;
       const totalBytes = Number.isSafeInteger(parsedLen) && parsedLen > 0 ? parsedLen : null;
       if (response.body && typeof response.body.getReader === 'function') {

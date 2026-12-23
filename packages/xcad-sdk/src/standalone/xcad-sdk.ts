@@ -131,15 +131,30 @@ function sampleAnalyticArcWorld(
 }
 
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(Math.max(lo, hi), v));
-const sanitizeErrorDetail = (msg: string): string =>
-  msg.replace(/\bhttps?:\/\/[^\s)'"`<>]+/gi, (raw) => {
+const stripUrlSecrets = (raw: string): string => {
+  if (/^(?:https?:)?\/\//i.test(raw)) {
     try {
-      const u = new URL(raw);
-      return `${u.origin}${u.pathname}`;
+      const u = new URL(raw, 'https://xcad.invalid');
+      return raw.startsWith('//') ? `//${u.host}${u.pathname}` : `${u.origin}${u.pathname}`;
     } catch {
       return raw.replace(/\/\/[^/@\s]+@/, '//').replace(/[?#].*$/, '');
     }
+  }
+  return raw.replace(/[?#].*$/, '');
+};
+const sanitizeErrorDetail = (msg: string, ...urls: Array<string | undefined>): string => {
+  let out = msg;
+  for (const s of urls) {
+    if (s) {
+      const clean = stripUrlSecrets(s);
+      if (clean !== s) out = out.split(s).join(clean);
+    }
+  }
+  return out.replace(/(?:https?:)?\/\/[^\s'"`<>]+/gi, (m) => {
+    const trimmed = m.replace(/[):.,;]+$/, '');
+    return stripUrlSecrets(trimmed) + m.slice(trimmed.length);
   });
+};
 const stopAll = (ev: Event): void => {
   ev.stopImmediatePropagation?.();
   ev.stopPropagation?.();
@@ -248,7 +263,7 @@ export class XCadSDK {
   private readonly _strings: XCadSdkStrings;
   private _bookmarkSeq = 0;
   private _renderSeq = 0;
-  private _autoTipsSeq: number | null = null;
+  private _autoTipsEpoch: number | null = null;
   private _resizeObserver: ResizeObserver | null = null;
   private _disposed = false;
 
@@ -606,9 +621,10 @@ export class XCadSDK {
     const mySeq = ++this._renderSeq;
     this._tips._hideErrorCard();
     const wantAutoTips = options.autoTips ?? this._options.autoRenderTips ?? true;
-    const hostOwnsProgress = this._tips.isProgressOpen() && this._autoTipsSeq === null;
-    if (!wantAutoTips && this._autoTipsSeq !== null) {
-      this._autoTipsSeq = null;
+    const sdkOwnsProgress = this._tips._isManagedProgress(this._autoTipsEpoch);
+    const hostOwnsProgress = this._tips.isProgressOpen() && !sdkOwnsProgress;
+    if (!wantAutoTips && sdkOwnsProgress) {
+      this._autoTipsEpoch = null;
       this._tips.closeProgress();
     }
     const manageTips = wantAutoTips && !hostOwnsProgress;
@@ -640,9 +656,10 @@ export class XCadSDK {
         headers['Authorization'] = `Bearer ${this._accessToken}`;
       }
     }
+    let myTipsEpoch: number | null = null;
     if (manageTips) {
-      this._autoTipsSeq = mySeq;
-      this._tips.showProgress(progressLabel, 8);
+      myTipsEpoch = this._tips._showManagedProgress(progressLabel, 8);
+      this._autoTipsEpoch = myTipsEpoch;
     }
     try {
       const summary = await this._viewer.loadStandaloneXcf(resolvedSource, {
@@ -653,13 +670,21 @@ export class XCadSDK {
         ...(manageTips
           ? {
               onProgress: (p) => {
-                if (this._disposed || this._renderSeq !== mySeq) return;
+                if (
+                  this._disposed ||
+                  this._renderSeq !== mySeq ||
+                  !this._tips._isManagedProgress(myTipsEpoch)
+                ) {
+                  return;
+                }
                 if (p.phase === 'decode') {
-                  this._tips.showProgress(progressLabel, 92);
+                  myTipsEpoch = this._tips._showManagedProgress(progressLabel, 92);
+                  this._autoTipsEpoch = myTipsEpoch;
                 } else if (p.phase === 'download') {
                   const pct =
                     p.percent !== null ? Math.round(15 + (p.percent / 82) * 70) : undefined;
-                  this._tips.showProgress(progressLabel, pct);
+                  myTipsEpoch = this._tips._showManagedProgress(progressLabel, pct);
+                  this._autoTipsEpoch = myTipsEpoch;
                 }
               },
             }
@@ -673,18 +698,27 @@ export class XCadSDK {
       this._hud._setSceneData(this.layers, layouts);
       this._annEngine.onLayoutChanged();
       this._redrawOverlay();
-      if (manageTips) {
-        this._autoTipsSeq = null;
+      if (manageTips && this._tips._isManagedProgress(myTipsEpoch)) {
+        this._autoTipsEpoch = null;
         this._tips.closeProgress();
       }
     } catch (err) {
-      if (!this._disposed && manageTips && this._renderSeq === mySeq) {
-        this._autoTipsSeq = null;
+      if (
+        !this._disposed &&
+        manageTips &&
+        this._renderSeq === mySeq &&
+        this._tips._isManagedProgress(myTipsEpoch)
+      ) {
+        this._autoTipsEpoch = null;
         this._tips.closeProgress();
         const isAbort =
           (err instanceof Error && err.name === 'AbortError') || Boolean(options.signal?.aborted);
         if (!isAbort) {
-          const detail = sanitizeErrorDetail(err instanceof Error ? err.message : String(err));
+          const detail = sanitizeErrorDetail(
+            err instanceof Error ? err.message : String(err),
+            typeof resolvedSource === 'string' ? resolvedSource : undefined,
+            typeof source === 'string' ? source : undefined,
+          );
           if (this._activeLayout === null) {
             this._tips._showErrorCard(this._strings.loadFailed, detail, this._strings.close);
           } else {

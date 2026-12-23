@@ -51,7 +51,10 @@ function parseContentRangeTotalLength(header: string | null): number | null {
   return Number.isSafeInteger(total) && total >= 0 ? total : null;
 }
 
-function parsePositiveContentLength(header: string | null): number | null {
+function parseDecodedContentLength(headers: Headers | undefined): number | null {
+  const enc = headers?.get?.('Content-Encoding')?.trim().toLowerCase() ?? '';
+  if (enc && enc !== 'identity') return null;
+  const header = headers?.get?.('Content-Length') ?? null;
   if (!header) return null;
   const trimmed = header.trim();
   if (!/^\d+$/.test(trimmed)) return null;
@@ -170,6 +173,7 @@ export class IncrementalArchiveStreamBuffer {
       }
     } catch (err) {
       if (!this._cancelled) {
+        void this._reader.cancel().catch(() => {});
         this._markError(err instanceof Error ? err : new Error(String(err)));
       }
     }
@@ -548,7 +552,8 @@ export async function resolveStandaloneXcfSource(
         throw new Error('ProgressiveArchive is missing a Lod0 subframe entry');
       }
       const lod0End = lod0.fileOffset + lod0.byteLen;
-      emitDownload(Math.min(prefix.byteLength, lod0End), lod0End);
+      const initialReported = Math.min(prefix.byteLength, lod0End);
+      emitDownload(initialReported, lod0End);
       const lod0Buffer =
         prefix.byteLength >= lod0End
           ? prefix.slice(lod0.fileOffset, lod0End).buffer
@@ -559,7 +564,11 @@ export async function resolveStandaloneXcfSource(
               lod0.fileOffset,
               lod0.byteLen,
               signal,
-              (n) => emitDownload(Math.min(lod0End, lod0.fileOffset + n), lod0End),
+              (n) =>
+                emitDownload(
+                  Math.max(initialReported, Math.min(lod0End, lod0.fileOffset + n)),
+                  lod0End,
+                ),
             );
       emitDownload(lod0End, lod0End, 82);
       verifySubframeWireChecksum(lod0Buffer, lod0.etagXxh3Hex, 'Archive Lod0');
@@ -664,16 +673,14 @@ export async function resolveStandaloneXcfSource(
     if (!fullResp.ok) {
       throw new Error(`Failed to fetch standalone XCF (${source}): HTTP ${fullResp.status}`);
     }
-    const fullLen = parsePositiveContentLength(fullResp.headers?.get?.('Content-Length') ?? null);
+    const fullLen = parseDecodedContentLength(fullResp.headers);
     const fullBuf = await readResponseArrayBuffer(fullResp, signal, (n) => emitDownload(n, fullLen));
     emitDownload(fullBuf.byteLength, fullLen ?? fullBuf.byteLength, 82);
     return resolveFromMemoryBytes(new Uint8Array(fullBuf));
   }
 
   if (probeResp.status === 200) {
-    const contentLength = parsePositiveContentLength(
-      probeResp.headers?.get?.('Content-Length') ?? null,
-    );
+    const contentLength = parseDecodedContentLength(probeResp.headers);
     if (probeResp.body && typeof probeResp.body.getReader === 'function') {
       let targetBytes = contentLength;
       const streamBuf = new IncrementalArchiveStreamBuffer(

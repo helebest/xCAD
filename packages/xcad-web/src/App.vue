@@ -340,6 +340,7 @@ const loadingStageTitle = ref<string>(DEFAULT_LOADING_TITLE);
 const loadingProgressPct = ref<number | null>(null);
 const loadingStageCaption = ref<string>(DEFAULT_LOADING_STAGE_CAPTION);
 const loadingTelemetryText = ref<string>(DEFAULT_LOADING_TELEMETRY);
+let loadingOwnerReqId: number | null = null;
 
 function formatLoadingTransferMb(loadedBytes: number, totalBytes: number | null): string {
   const safeLoaded = Math.max(0, Number.isFinite(loadedBytes) ? loadedBytes : 0);
@@ -367,6 +368,26 @@ function resetLoadingProgress(): void {
   loadingProgressPct.value = null;
   loadingStageCaption.value = DEFAULT_LOADING_STAGE_CAPTION;
   loadingTelemetryText.value = DEFAULT_LOADING_TELEMETRY;
+}
+
+function startLoadingForRequest(
+  reqId: number,
+  title: string,
+  caption = DEFAULT_LOADING_STAGE_CAPTION,
+  telemetry = DEFAULT_LOADING_TELEMETRY,
+): void {
+  loadingOwnerReqId = reqId;
+  beginLoadingProgress(title, caption, telemetry);
+  isLoadingDrawing.value = true;
+}
+
+function clearLoadingProgress(expectedOwnerReqId?: number): void {
+  if (expectedOwnerReqId !== undefined && loadingOwnerReqId !== expectedOwnerReqId) {
+    return;
+  }
+  loadingOwnerReqId = null;
+  isLoadingDrawing.value = false;
+  resetLoadingProgress();
 }
 
 function isLayoutSceneCached(docId: string, layoutId: string): boolean {
@@ -7217,10 +7238,10 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
   const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
-  beginLoadingProgress(
+  startLoadingForRequest(
+    reqId,
     targetDoc.title ? `正在加载图纸：${targetDoc.title}` : DEFAULT_LOADING_TITLE,
   );
-  isLoadingDrawing.value = true;
   activeView.value = 'workbench';
   try {
     // Preserve current revision in revisionsByDocId before advancing active tab
@@ -7286,8 +7307,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
     }
   } finally {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
   }
 }
@@ -7318,8 +7338,9 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   if (!cached) {
-    beginLoadingProgress(loadingTitle);
-    isLoadingDrawing.value = true;
+    startLoadingForRequest(reqId, loadingTitle);
+  } else if (isLoadingDrawing.value) {
+    clearLoadingProgress();
   }
   try {
     cacheRevisionDetail(doc);
@@ -7344,8 +7365,7 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
     }
   } finally {
     if (reqId === loadRequestSeq) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
   }
 }
@@ -8006,10 +8026,10 @@ async function activateDrawingLayout(
   let acquiredLoading = false;
   if (reqId === loadRequestSeq) {
     if (!isLoadingDrawing.value) {
-      beginLoadingProgress(resolvedTitle);
-      isLoadingDrawing.value = true;
+      startLoadingForRequest(reqId, resolvedTitle);
       acquiredLoading = true;
     } else {
+      loadingOwnerReqId = reqId;
       loadingStageTitle.value = resolvedTitle;
     }
   }
@@ -8110,8 +8130,7 @@ async function activateDrawingLayout(
     return true;
   } finally {
     if (acquiredLoading && reqId === loadRequestSeq) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress(reqId);
     }
   }
 }
@@ -8157,8 +8176,7 @@ async function uploadFileBatch(
 
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
-  beginLoadingProgress(DEFAULT_LOADING_TITLE);
-  isLoadingDrawing.value = true;
+  startLoadingForRequest(reqId, DEFAULT_LOADING_TITLE);
 
   const errors: string[] = [];
   let lastDetail: DrawingDetailDto | null = null;
@@ -8262,8 +8280,7 @@ async function uploadFileBatch(
     }
   } finally {
     if (reqId === loadRequestSeq) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
   }
 }
@@ -8316,8 +8333,7 @@ async function selectDrawing(
     if (options?.requestSeq === undefined) {
       loadRequestSeq += 1;
     }
-    isLoadingDrawing.value = false;
-    resetLoadingProgress();
+    clearLoadingProgress();
     if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
       viewer.switchScene(activeSceneKey.value);
     }
@@ -8336,8 +8352,9 @@ async function selectDrawing(
   const reqId = options?.requestSeq ?? ++loadRequestSeq;
   errorMessage.value = null;
   if (!cached) {
-    beginLoadingProgress(loadingTitle);
-    isLoadingDrawing.value = true;
+    startLoadingForRequest(reqId, loadingTitle);
+  } else if (isLoadingDrawing.value) {
+    clearLoadingProgress();
   }
   if (!options?.preserveView) {
     activeView.value = 'workbench';
@@ -8350,8 +8367,7 @@ async function selectDrawing(
     }
   } finally {
     if (reqId === loadRequestSeq) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
   }
 }
@@ -8548,7 +8564,11 @@ async function closeDrawing(docId: string): Promise<void> {
 
   const nextDoc = drawings.value[idx] ?? drawings.value[idx - 1] ?? null;
   if (!nextDoc) {
+    const prevSeq = loadRequestSeq;
     loadRequestSeq += 1;
+    if (loadingOwnerReqId === prevSeq) {
+      clearLoadingProgress(prevSeq);
+    }
     activeDocId.value = null;
     activeLayoutId.value = null;
     sceneSummary.value = null;
@@ -8589,8 +8609,7 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
     if (inFlightLayoutSwitchReqId !== null && inFlightLayoutSwitchReqId === loadRequestSeq) {
       loadRequestSeq += 1;
       inFlightLayoutSwitchReqId = null;
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
     return;
   }
@@ -8601,8 +8620,9 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
   inFlightLayoutSwitchReqId = reqId;
   errorMessage.value = null;
   if (!cached) {
-    beginLoadingProgress(loadingTitle);
-    isLoadingDrawing.value = true;
+    startLoadingForRequest(reqId, loadingTitle);
+  } else if (isLoadingDrawing.value) {
+    clearLoadingProgress();
   }
   try {
     await activateDrawingLayout(doc, layout, reqId, false, loadingTitle);
@@ -8616,8 +8636,7 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
       inFlightLayoutSwitchReqId = null;
     }
     if (reqId === loadRequestSeq) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
   }
 }
@@ -9356,8 +9375,7 @@ function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): vo
               })
               .finally(() => {
                 if (reqId === loadRequestSeq && !componentUnmounted) {
-                  isLoadingDrawing.value = false;
-                  resetLoadingProgress();
+                  clearLoadingProgress(reqId);
                 }
               });
           } else {
@@ -9418,7 +9436,7 @@ function cancelPendingLibraryColdOpen(): void {
   if (libraryOpeningReqId !== null) {
     if (libraryOpeningReqId === loadRequestSeq) {
       loadRequestSeq += 1;
-      isLoadingDrawing.value = false;
+      clearLoadingProgress();
     }
     libraryOpeningReqId = null;
     libraryOpeningDocId.value = null;
@@ -9537,7 +9555,7 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
   if (existingSessionDoc) {
     if (existingSessionDoc.docId === activeDocId.value) {
       loadRequestSeq += 1;
-      isLoadingDrawing.value = false;
+      clearLoadingProgress();
       errorMessage.value = null;
       libraryOpeningReqId = null;
       libraryOpeningDocId.value = null;
@@ -9569,11 +9587,11 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
     upsertDrawing(detail);
     await selectDrawing(detail, { requestSeq: reqId });
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch && detail.layouts.length === 0) {
-      isLoadingDrawing.value = false;
+      clearLoadingProgress();
     }
   } catch (err) {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
-      isLoadingDrawing.value = false;
+      clearLoadingProgress();
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
   } finally {
@@ -10817,7 +10835,7 @@ async function handleSerializedEmbedInit(
           embedSessionEpoch += 1;
           embedSessionKey.value += 1;
           loadRequestSeq += 1;
-          isLoadingDrawing.value = false;
+          clearLoadingProgress();
           libraryFetchSeq += 1;
           serverDrawingSummaries.value = [];
           knownFileSizeByDocId.value = {};
@@ -11309,8 +11327,7 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
   const sessionEpoch = embedSessionEpoch;
   const startViewNavSeq = viewNavSeq;
   errorMessage.value = null;
-  beginLoadingProgress(DEFAULT_LOADING_TITLE);
-  isLoadingDrawing.value = true;
+  startLoadingForRequest(reqId, DEFAULT_LOADING_TITLE);
   try {
     const detail = await client.getDrawing(docId, revId);
     if (
@@ -11347,8 +11364,7 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
     if (rethrow) throw err;
   } finally {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
-      isLoadingDrawing.value = false;
-      resetLoadingProgress();
+      clearLoadingProgress();
     }
   }
 }

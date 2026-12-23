@@ -17,6 +17,7 @@ export class XCadSdkTips implements XCadTipsApi {
   private _errorDetailEl: HTMLDivElement | null = null;
   private _errorCloseEl: HTMLButtonElement | null = null;
   private _toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private _progressEpoch = 0;
   private _disposed = false;
 
   constructor(stageEl: HTMLElement, defaultLoadingText: string) {
@@ -61,8 +62,18 @@ export class XCadSdkTips implements XCadTipsApi {
     return !this._disposed && this._progressEl.classList.contains('is-open');
   }
 
+  _showManagedProgress(message?: string, percent?: number): number {
+    this.showProgress(message, percent);
+    return this._progressEpoch;
+  }
+
+  _isManagedProgress(epoch: number | null): boolean {
+    return epoch !== null && this.isProgressOpen() && this._progressEpoch === epoch;
+  }
+
   showProgress(message?: string, percent?: number): void {
     if (this._disposed) return;
+    this._progressEpoch += 1;
     const clampedPct =
       percent !== undefined && Number.isFinite(percent)
         ? Math.max(0, Math.min(100, Math.round(percent)))
@@ -92,6 +103,7 @@ export class XCadSdkTips implements XCadTipsApi {
   }
 
   closeProgress(): void {
+    this._progressEpoch += 1;
     this._progressEl.classList.remove('is-open');
   }
 

@@ -946,4 +946,158 @@ describe('QA 1223 — Review Workbench centered frosted-glass loading progress c
       window.history.replaceState({}, '', prevSearch ? `/${prevSearch}` : '/');
     }
   });
+
+  it('releases loading state when closing the last open drawing while a background revision refresh is in flight', async () => {
+    const prevSearch = window.location.search;
+    window.history.replaceState({}, '', '/?docId=doc-close-8');
+
+    const v1 = makeLargeDrawingDetail('doc-close-8');
+    const v2: DrawingDetailDto = {
+      ...makeLargeDrawingDetail('doc-close-8'),
+      revId: 'rev-doc-close-8-v2',
+      revNo: 2,
+      layouts: [
+        {
+          layoutId: 'lay-doc-close-8-v2-model',
+          layoutIndex: 0,
+          name: 'Model',
+          isPaper: false,
+          primCount: 640000,
+          xcfRawLen: 31_457_280,
+          xcfStoredLen: 31_457_280,
+          etag: 'etag-close-v2-model',
+          xcfUrl: '/api/v1/drawings/doc-close-8/layouts/lay-doc-close-8-v2-model/xcf',
+        },
+      ],
+    };
+    const v2XcfDeferred = createDeferred<ArrayBuffer>();
+    let v2XcfRequested = false;
+
+    const client = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings')) {
+          return new Response(
+            JSON.stringify([
+              {
+                docId: v1.docId,
+                title: v1.title,
+                latestRevId: v1.revId,
+                createdAtMs: v1.createdAtMs,
+                updatedAtMs: v1.createdAtMs,
+                fileSizeBytes: 30_198_989,
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings/doc-close-8/revisions') && method === 'POST') {
+          return new Response(JSON.stringify(v2), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/v1/drawings/doc-close-8')) {
+          return new Response(JSON.stringify(v1), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/revisions') || url.includes('/annotations') || url.includes('/bookmarks')) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+
+    vi.spyOn(client, 'fetchLayoutXcf').mockImplementation(async (xcfUrl: string) => {
+      if (xcfUrl.includes('lay-doc-close-8-v2-model')) {
+        v2XcfRequested = true;
+        return v2XcfDeferred.promise;
+      }
+      return new Uint8Array(64).buffer;
+    });
+
+    try {
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="btn-layout-switcher"]').exists()).toBe(true);
+        expect(wrapper.findAll('[data-testid="loading-indicator"]')).toHaveLength(0);
+      });
+
+      // Switch to 图纸库 and trigger version update (leaving v2 XCF fetch in flight)
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-more-doc-close-8"]').exists()).toBe(true);
+      });
+
+      await wrapper.get('[data-testid="library-more-doc-close-8"]').trigger('click');
+      await flushPromises();
+      (
+        document.body.querySelector(
+          '[data-testid="library-update-version-doc-close-8"]',
+        ) as HTMLButtonElement
+      ).click();
+      await flushPromises();
+
+      const inputEl = wrapper.get('[data-testid="upload-dialog-file-input"]')
+        .element as HTMLInputElement;
+      Object.defineProperty(inputEl, 'files', {
+        value: [new File(['0\nSECTION\n0\nEOF\n'], 'xcad-hvac-floorplan-sheet-01-v2.dxf')],
+        configurable: true,
+      });
+      await wrapper.get('[data-testid="upload-dialog-file-input"]').trigger('change');
+      await vi.waitFor(() => {
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
+      });
+
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(v2XcfRequested).toBe(true);
+      });
+
+      // While v2 background refresh is STILL IN FLIGHT, close/clear the last open drawing
+      await wrapper.get('[data-testid="library-more-doc-close-8"]').trigger('click');
+      await flushPromises();
+      (
+        document.body.querySelector(
+          '[data-testid="library-clear-cache-doc-close-8"]',
+        ) as HTMLButtonElement
+      ).click();
+      await flushPromises();
+
+      // Returning to 审阅台 must show clean empty-prompt with zero stuck loading card
+      await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+      await flushPromises();
+
+      expect(wrapper.find('[data-testid="workbench-loading-card"]').exists()).toBe(false);
+      expect(wrapper.findAll('[data-testid="loading-indicator"]')).toHaveLength(0);
+      expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+
+      // Resolving the stale in-flight XCF later must NOT resurrect the closed drawing or loading UI
+      v2XcfDeferred.resolve(new Uint8Array(64).buffer);
+      await flushPromises();
+      expect(wrapper.find('[data-testid="workbench-loading-card"]').exists()).toBe(false);
+      expect(wrapper.findAll('[data-testid="loading-indicator"]')).toHaveLength(0);
+      expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+
+      wrapper.unmount();
+    } finally {
+      client.dispose();
+      window.history.replaceState({}, '', prevSearch ? `/${prevSearch}` : '/');
+    }
+  });
 });
