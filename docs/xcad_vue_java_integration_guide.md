@@ -849,6 +849,7 @@ const statusText = ref<string>('初始化中…');
 let sdk: XCadSdkInstance | null = null;
 let renderAbort: AbortController | null = null;
 let openSeq = 0;
+let syncSeq = 0;
 
 function bizHeaders(): Record<string, string> {
   return props.bizAuthToken ? { Authorization: `Bearer ${props.bizAuthToken}` } : {};
@@ -868,15 +869,25 @@ function xcfFetchHeaders(xcfUrl: string): Record<string, string> {
 /** 能力 3：按当前 fileId + 布局从 Java 业务库拉取批注并静默回显 */
 async function syncAnnotationsFromJava(): Promise<void> {
   if (!sdk || sdk.isDisposed() || !props.fileId) return;
-  const lay = sdk.layoutInfo;
-  const qs = new URLSearchParams({ fileId: props.fileId });
-  if (lay?.globalName) qs.set('layoutGlobalName', lay.globalName);
+  const mySyncSeq = ++syncSeq;
+  const targetFileId = props.fileId;
+  const targetGlobalName = sdk.layoutInfo?.globalName ?? '';
+  const qs = new URLSearchParams({ fileId: targetFileId });
+  if (targetGlobalName) qs.set('layoutGlobalName', targetGlobalName);
+
+  const isCurrentScene = () =>
+    mySyncSeq === syncSeq &&
+    sdk !== null &&
+    !sdk.isDisposed() &&
+    props.fileId === targetFileId &&
+    (sdk.layoutInfo?.globalName ?? '') === targetGlobalName;
 
   const resp = await fetch(`/api/cad/annotations?${qs.toString()}`, {
     headers: bizHeaders(),
   });
-  if (!resp.ok) return;
+  if (!isCurrentScene() || !resp.ok) return;
   const json = (await resp.json()) as { items?: XCadAnnotationEnvelope[] };
+  if (!isCurrentScene()) return;
   annotations.value = Array.isArray(json.items) ? json.items : [];
   // show() 内部采用 Proxy-safe 深拷贝且为静默操作（发射 0 个 annotationChange 事件）
   sdk.annotations.show(annotations.value);
@@ -885,25 +896,39 @@ async function syncAnnotationsFromJava(): Promise<void> {
 /** 能力 1：加载图纸或指定布局（SDK 自动展示流式进度条与加载失败提示） */
 async function renderLayout(layout: BizLayoutItem, label?: string): Promise<void> {
   if (!sdk || sdk.isDisposed()) return;
+  syncSeq += 1;
   renderAbort?.abort();
-  renderAbort = new AbortController();
+  const controller = new AbortController();
+  renderAbort = controller;
 
   statusText.value = label ?? `正在加载：${layout.layoutNickName}`;
-  await sdk.render(layout.xcfUrl, {
-    fileId: props.fileId,
-    headers: xcfFetchHeaders(layout.xcfUrl),
-    signal: renderAbort.signal,
-    // autoTips 默认为 true：内置居中毛玻璃进度条，失败时自动展示持久错误提示
-    progressLabel: label ?? `正在加载 ${layout.layoutNickName}`,
-  });
+  try {
+    await sdk.render(layout.xcfUrl, {
+      fileId: props.fileId,
+      headers: xcfFetchHeaders(layout.xcfUrl),
+      signal: controller.signal,
+      // autoTips 默认为 true：内置居中毛玻璃进度条，失败时自动展示持久错误提示
+      progressLabel: label ?? `正在加载 ${layout.layoutNickName}`,
+    });
+  } catch (err) {
+    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return;
+    }
+    // autoRenderTips 已在画布内展示失败提示，这里仅更新状态栏并避免未捕获 Promise 拒绝
+    statusText.value = '加载失败';
+    return;
+  }
+  if (controller.signal.aborted || !sdk || sdk.isDisposed()) return;
   activeLayoutName.value = sdk.layoutInfo?.nickName ?? layout.layoutNickName;
   await syncAnnotationsFromJava();
+  if (controller.signal.aborted || !sdk || sdk.isDisposed()) return;
   statusText.value = `已加载：${activeLayoutName.value}`;
 }
 
 async function openDrawing(fileId: string): Promise<void> {
   if (!fileId || !sdk || sdk.isDisposed()) return;
   const myOpenSeq = ++openSeq;
+  syncSeq += 1;
   const resp = await fetch(`/api/cad/drawings/${encodeURIComponent(fileId)}`, {
     headers: bizHeaders(),
   });
@@ -1066,6 +1091,7 @@ watch(
 
 onBeforeUnmount(() => {
   openSeq += 1;
+  syncSeq += 1;
   renderAbort?.abort();
   renderAbort = null;
   if (sdk && !sdk.isDisposed()) {
