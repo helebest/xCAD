@@ -233,15 +233,13 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
   });
 
   describe('SnapSettingsPanel.vue', () => {
-    it('renders 7 real WASM snap modes + disabled 待实现 切点 & polar tracking, aperture slider, and snap tooltip switch', async () => {
+    it('renders distilled 3-control layout with 7 real WASM snap modes, zero 待实现 controls, and aperture slider', async () => {
       const wrapper = mount(SnapSettingsPanel, {
         props: {
           open: true,
           enabled: true,
           mask: SNAP_MASK_ALL,
           aperturePx: 12,
-          showTooltip: true,
-          hasBasePoint: true,
         },
       });
 
@@ -252,7 +250,20 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
         'max-[640px]:max-w-[calc(100vw-90px)]',
       );
-      expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
+      expect(wrapper.find('[data-testid="osnap-active-count"]').exists()).toBe(false);
+      for (const id of [
+        'endpoint',
+        'midpoint',
+        'intersection',
+        'perpendicular',
+        'center',
+        'quadrant',
+        'nearest',
+      ]) {
+        expect((wrapper.get(`[data-testid="osnap-mode-${id}"]`).element as HTMLInputElement).checked).toBe(
+          true,
+        );
+      }
 
       // Toggle real endpoint & nearest modes
       await wrapper.get('[data-testid="osnap-mode-endpoint"]').setValue(false);
@@ -261,15 +272,12 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await wrapper.get('[data-testid="osnap-mode-nearest"]').setValue(false);
       expect(wrapper.emitted('update:mask')?.[1]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_NEAREST);
 
-      // Upcoming/unbuilt 待实现 disclosure is completely removed
+      // Upcoming/unbuilt 待实现 disclosure and retired tooltip toggle are completely removed
       expect(wrapper.find('[data-testid="osnap-upcoming-disclosure"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="snap-tooltip-switch"]').exists()).toBe(false);
       expect(wrapper.text()).not.toContain('待实现');
-
-      // Snap tooltip switch emits update:showTooltip
-      await wrapper.get('[data-testid="snap-tooltip-switch"]').setValue(false);
-      expect(wrapper.emitted('update:showTooltip')?.[0]).toEqual([false]);
 
       wrapper.unmount();
     });
