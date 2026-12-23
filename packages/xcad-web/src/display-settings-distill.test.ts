@@ -34,8 +34,8 @@ describe('DisplaySettingsPanel distillation & F3-F15 closure', () => {
     const panelClass = panel.attributes('class') ?? '';
     expect(panelClass).toContain('z-[35]');
     expect(panelClass).not.toContain('336px');
-    // Keeps safe mobile minimap clearance when showMinimap is enabled
-    expect(panelClass).toMatch(/max-\[640px\]:max-h-\[calc\(100vh-var\(--xcad-topbar-offset/);
+    // Keeps safe mobile minimap clearance with a >=200px usable landscape floor when showMinimap is enabled
+    expect(panelClass).toContain('max-[640px]:max-h-[min(calc(100vh-var(--xcad-topbar-offset,148px)-56px),max(200px,calc(100vh-var(--xcad-topbar-offset,148px)-164px)))]');
 
     // Header icon uses amber text-focus-accent (not text-text-secondary)
     const headerIcon = panel.find('svg');

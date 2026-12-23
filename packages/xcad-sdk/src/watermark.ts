@@ -236,17 +236,18 @@ export function renderWatermarkGrid(
         : estimateWatermarkTextWidth(text, effective.fontSizePx);
     const minGapPx = Math.max(84, Math.round(effective.fontSizePx * 6));
     const stepX = Math.max(effective.spacingX, Math.ceil(measuredWidth + minGapPx));
-    const halfDiag = Math.ceil(Math.hypot(width, height) * 0.5) + stepX;
+    const halfSpan = Math.ceil(Math.hypot(width, height) * 0.5);
+    const maxRow = Math.ceil((halfSpan + effective.fontSizePx) / effective.spacingY);
+    const maxCol = Math.ceil((halfSpan + measuredWidth * 0.5 + stepX * 0.5) / stepX);
 
     let tileCount = 0;
-    let rowIdx = 0;
-    for (let y = -halfDiag; y <= halfDiag; y += effective.spacingY) {
-      const xOffset = (rowIdx & 1) === 1 ? stepX * 0.5 : 0;
-      for (let x = -halfDiag + xOffset; x <= halfDiag; x += stepX) {
-        ctx2d.fillText(text, x, y);
+    for (let row = -maxRow; row <= maxRow; row += 1) {
+      const y = row * effective.spacingY;
+      const xOffset = (row & 1) !== 0 ? stepX * 0.5 : 0;
+      for (let col = -maxCol; col <= maxCol; col += 1) {
+        ctx2d.fillText(text, col * stepX + xOffset, y);
         tileCount += 1;
       }
-      rowIdx += 1;
     }
 
     return {

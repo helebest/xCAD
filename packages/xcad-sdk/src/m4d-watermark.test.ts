@@ -209,7 +209,7 @@ describe('B-17 dynamic diagonal watermark (watermark.ts)', () => {
     expect(row0.length).toBeGreaterThanOrEqual(2);
     expect(row0[1]! - row0[0]!).toBe(expectedStepX);
     expect(row0[1]! - row0[0]! - measuredWidth).toBeGreaterThanOrEqual(84);
-    expect(row1[0]! - row0[0]!).toBeCloseTo(expectedStepX * 0.5, 5);
+    expect(Math.abs(row1[0]! - row0[0]!)).toBeCloseTo(expectedStepX * 0.5, 5);
 
     // Deterministic fallback when headless/mock measureText returns 0
     const zeroCalls: Array<{ x: number; y: number }> = [];
@@ -242,5 +242,41 @@ describe('B-17 dynamic diagonal watermark (watermark.ts)', () => {
     expect(zeroRow0Xs.length).toBeGreaterThanOrEqual(2);
     // Fallback estimated width for this CJK+ASCII string is > 400px -> stepX must exceed 320px!
     expect(zeroRow0Xs[1]! - zeroRow0Xs[0]!).toBeGreaterThan(480);
+  });
+
+  it('anchors the watermark grid at canvas center (0, 0) so small 100x80 enforced captures always draw across center', () => {
+    const coords: Array<[number, number]> = [];
+    const smallCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      measureText: vi.fn(() => ({ width: 300 }) as TextMetrics),
+      fillText: vi.fn((_text: string, x: number, y: number) => {
+        coords.push([x, y]);
+      }),
+      fillStyle: '',
+      font: '',
+      textAlign: '' as CanvasTextAlign,
+      textBaseline: '' as CanvasTextBaseline,
+    };
+
+    const res = renderWatermarkGrid(
+      smallCtx as unknown as CanvasRenderingContext2D,
+      100,
+      80,
+      {
+        enabled: false,
+        enforced: true,
+        user: '审图员A',
+        docTitle: '02_tangent_garage_proxy.dxf',
+        rev: 'V1',
+        date: '2026-12-24',
+      },
+      true,
+    );
+    expect(res.rendered).toBe(true);
+    expect(res.enforced).toBe(true);
+    expect(coords.some(([x, y]) => x === 0 && y === 0)).toBe(true);
   });
 });
