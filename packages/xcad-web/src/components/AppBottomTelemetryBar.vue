@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { SnapKindName, WorldCoords } from '@xcad/sdk';
+import type { SnapKindName } from '@xcad/sdk';
 import { computed, ref, watch } from 'vue';
 import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import MiddleEllipsisText from './MiddleEllipsisText.vue';
@@ -24,15 +24,12 @@ const props = withDefaults(
     snapEnabled: boolean;
     snapMask: number;
     snapAperturePx: number;
-    snapShowTooltip?: boolean;
     hasSnapBasePoint?: boolean;
-    snapBasePoint?: WorldCoords | null;
     snapBasePointText?: string | null;
     hasActiveDrawing?: boolean;
     minimapVisible?: boolean;
     snapPickingActive?: boolean;
     hasRightPanelOpen?: boolean;
-    snapPreSoloMask?: number | null | undefined;
     snapSettingsOpen?: boolean | null;
   }>(),
   {
@@ -48,15 +45,12 @@ const props = withDefaults(
     tileMounted: 0,
     tileTotal: 0,
     isLoading: false,
-    snapShowTooltip: true,
     hasSnapBasePoint: false,
-    snapBasePoint: null,
     snapBasePointText: null,
     hasActiveDrawing: true,
     minimapVisible: false,
     snapPickingActive: true,
     hasRightPanelOpen: false,
-    snapPreSoloMask: undefined,
     snapSettingsOpen: null,
   },
 );
@@ -68,8 +62,6 @@ const emit = defineEmits<{
   'snap-escape-close': [];
   'update:snapMask': [mask: number];
   'update:snapAperturePx': [aperturePx: number];
-  'update:snapShowTooltip': [showTooltip: boolean];
-  'update:snapPreSoloMask': [mask: number | null];
   'clear-snap-base-point': [];
 }>();
 
@@ -276,22 +268,17 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :enabled="props.snapEnabled"
       :mask="props.snapMask"
       :aperture-px="props.snapAperturePx"
-      :show-tooltip="Boolean(props.snapShowTooltip)"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
-      :base-point="props.snapBasePoint ?? null"
       :base-point-text="props.snapBasePointText ?? null"
       :has-active-drawing="Boolean(props.hasActiveDrawing)"
       :picking-active="Boolean(props.snapPickingActive)"
       :has-right-panel-open="Boolean(props.hasRightPanelOpen)"
-      :pre-solo-mask="props.snapPreSoloMask"
       :open="props.snapSettingsOpen"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
       @escape-close="emit('snap-escape-close')"
       @update:mask="emit('update:snapMask', $event)"
       @update:aperture-px="emit('update:snapAperturePx', $event)"
-      @update:show-tooltip="emit('update:snapShowTooltip', $event)"
-      @update:pre-solo-mask="emit('update:snapPreSoloMask', $event)"
       @clear-base-point="emit('clear-snap-base-point')"
     />
     <span

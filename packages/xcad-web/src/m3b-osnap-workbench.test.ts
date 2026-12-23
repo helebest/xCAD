@@ -217,8 +217,9 @@ describe('M3b SnapControlCapsule component', () => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
     });
 
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
-    expect(wrapper.get('[data-testid="osnap-aperture-readout"]').text()).toBe('12 px');
+    expect(wrapper.find('[data-testid="osnap-active-count"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('已开启 7 项');
+    expect(wrapper.get('[data-testid="osnap-aperture-readout"]').text().trim()).toBe('12 px');
 
     const modeIds = [
       'endpoint',
@@ -245,7 +246,12 @@ describe('M3b SnapControlCapsule component', () => {
     expect(wrapper.emitted('update:mask')?.[1]).toEqual([0]);
 
     await wrapper.setProps({ mask: 0 });
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('0/7');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('未选模式');
+    for (const id of modeIds) {
+      expect((wrapper.get(`[data-testid="osnap-mode-${id}"]`).element as HTMLInputElement).checked).toBe(
+        false,
+      );
+    }
 
     await wrapper.get('[data-testid="btn-osnap-select-all"]').trigger('click');
     expect(wrapper.emitted('update:mask')?.[2]).toEqual([SNAP_MASK_ALL]);
@@ -365,16 +371,20 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
 
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain(
+      '已就绪 5 项',
+    );
     const nearestSwitch = wrapper.get('[data-testid="osnap-mode-nearest"]');
     (nearestSwitch.element as HTMLInputElement).checked = true;
     await nearestSwitch.trigger('change');
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 6/7');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain(
+      '已就绪 6 项',
+    );
 
     const slider = wrapper.get('[data-testid="osnap-aperture-slider"]');
     (slider.element as HTMLInputElement).value = '20';
     await slider.trigger('input');
-    expect(wrapper.get('[data-testid="osnap-aperture-readout"]').text()).toBe('20 px');
+    expect(wrapper.get('[data-testid="osnap-aperture-readout"]').text().trim()).toBe('20 px');
 
     wrapper.unmount();
     client.dispose();

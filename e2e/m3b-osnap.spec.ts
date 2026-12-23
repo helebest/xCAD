@@ -250,9 +250,14 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     // Enable all 7 modes (default is 5/7 precision keypoints: quadrant & nearest off) to test quadrant + nearest
     await page.getByTestId('btn-osnap-settings').click();
-    await expect(page.getByTestId('osnap-active-count')).toHaveText('5/7');
+    await expect(page.getByTestId('osnap-active-count')).toHaveCount(0);
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveAttribute('aria-label', /已开启 5 项/);
+    await expect(page.getByTestId('osnap-mode-quadrant')).not.toBeChecked();
+    await expect(page.getByTestId('osnap-mode-nearest')).not.toBeChecked();
     await page.getByTestId('btn-osnap-select-all').click();
-    await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveAttribute('aria-label', /已开启 7 项/);
+    await expect(page.getByTestId('osnap-mode-quadrant')).toBeChecked();
+    await expect(page.getByTestId('osnap-mode-nearest')).toBeChecked();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
 
@@ -363,13 +368,20 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     expect(capsuleBox).not.toBeNull();
     expect(popoverBox).not.toBeNull();
     expect(popoverBox!.y + popoverBox!.height).toBeLessThanOrEqual(capsuleBox!.y + 2);
-    await expect(page.getByTestId('osnap-active-count')).toHaveText('5/7');
+    await expect(page.getByTestId('osnap-active-count')).toHaveCount(0);
+    await expect(page.getByTestId('snap-tooltip-switch')).toHaveCount(0);
+    await expect(page.getByTestId('osnap-aperture-preview')).toHaveCount(0);
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveAttribute('aria-label', /已开启 5 项/);
+    await expect(page.getByTestId('osnap-mode-endpoint')).toBeChecked();
+    await expect(page.getByTestId('osnap-mode-nearest')).not.toBeChecked();
     await page.getByTestId('btn-osnap-select-all').click();
-    await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveAttribute('aria-label', /已开启 7 项/);
+    await expect(page.getByTestId('osnap-mode-nearest')).toBeChecked();
 
     // Disable endpoint -> hovering (0,0) falls back to nearest
     await page.getByTestId('osnap-mode-endpoint').uncheck();
-    await expect(page.getByTestId('osnap-active-count')).toHaveText('6/7');
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveAttribute('aria-label', /已开启 6 项/);
+    await expect(page.getByTestId('osnap-mode-endpoint')).not.toBeChecked();
     await page.mouse.move(originPt.sx, originPt.sy);
     await expect(snapCanvas).toHaveAttribute('data-snap-kind', 'nearest');
 
@@ -379,7 +391,8 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     // Restore all modes & close via Escape -> restores focus to trigger while LayerPanel remains open
     await page.getByTestId('btn-osnap-select-all').click();
-    await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveAttribute('aria-label', /已开启 7 项/);
+    await expect(page.getByTestId('osnap-mode-endpoint')).toBeChecked();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
     await expect(page.getByTestId('btn-osnap-settings')).toBeFocused();

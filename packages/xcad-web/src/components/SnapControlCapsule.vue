@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { RiArrowUpSLine, RiCloseLine, RiCrosshair2Line } from '@remixicon/vue';
-import type { WorldCoords } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import SnapSettingsPanel from './SnapSettingsPanel.vue';
@@ -13,25 +12,19 @@ const props = withDefaults(
     enabled: boolean;
     mask: number;
     aperturePx: number;
-    showTooltip?: boolean;
     hasBasePoint?: boolean;
-    basePoint?: WorldCoords | null;
     basePointText?: string | null;
     hasActiveDrawing?: boolean;
     pickingActive?: boolean;
     hasRightPanelOpen?: boolean;
-    preSoloMask?: number | null | undefined;
     open?: boolean | null;
   }>(),
   {
-    showTooltip: true,
     hasBasePoint: false,
-    basePoint: null,
     basePointText: null,
     hasActiveDrawing: true,
     pickingActive: true,
     hasRightPanelOpen: false,
-    preSoloMask: undefined,
     open: null,
   },
 );
@@ -40,8 +33,6 @@ const emit = defineEmits<{
   'update:enabled': [value: boolean];
   'update:mask': [value: number];
   'update:aperturePx': [value: number];
-  'update:showTooltip': [value: boolean];
-  'update:preSoloMask': [value: number | null];
   'update:open': [value: boolean];
   'escape-close': [];
   'clear-base-point': [];
@@ -50,32 +41,23 @@ const emit = defineEmits<{
 const capsuleHostRef = ref<HTMLElement | null>(null);
 const popoverRootRef = ref<HTMLElement | null>(null);
 const internalOpen = ref(false);
-const internalPreSoloMask = ref<number | null>(null);
-const preClearMask = ref<number | null>(null);
-const preClearSoloMask = ref<number | null>(null);
 const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
+const topbarOffsetPx = ref<number>(60);
 
-const effectivePreSoloMask = computed<number | null>({
-  get: () => (props.preSoloMask !== undefined ? props.preSoloMask : internalPreSoloMask.value),
-  set: (val: number | null) => {
-    internalPreSoloMask.value = val;
-    emit('update:preSoloMask', val);
-  },
-});
-
-watch(
-  () => props.mask,
-  (nextMask) => {
-    // Clear persisted solo state if mask changes externally to 0 or multi-bit mask
-    if (effectivePreSoloMask.value !== null && (nextMask === 0 || (nextMask & (nextMask - 1)) !== 0)) {
-      effectivePreSoloMask.value = null;
-    }
-  },
-);
+function readTopbarOffsetPx(): number {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return 60;
+  const raw = window
+    .getComputedStyle(document.documentElement)
+    .getPropertyValue('--xcad-topbar-offset')
+    .trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 60;
+}
 
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
     viewportWidth.value = window.innerWidth;
+    topbarOffsetPx.value = readTopbarOffsetPx();
   }
 }
 
@@ -110,47 +92,36 @@ const showAmberActive = computed(
   () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value && props.pickingActive,
 );
 
-const soloModeLabel = computed<string | null>(() => {
-  if (effectivePreSoloMask.value === null || activeModeCount.value !== 1) return null;
-  return SNAP_MODE_DESCRIPTORS.find((m) => (props.mask & m.bit) !== 0)?.label ?? null;
-});
-
 const fullStatusText = computed(() => {
   if (!props.enabled) return '已关闭';
   if (!hasSelectedModes.value) return '未选模式';
-  if (isStandby.value) return soloModeLabel.value ? `待机 · 仅·${soloModeLabel.value}` : '待机';
-  if (isArmedCalm.value) {
-    return soloModeLabel.value
-      ? `就绪 · 仅·${soloModeLabel.value}`
-      : `已就绪 ${activeModeCount.value} 项`;
-  }
-  if (soloModeLabel.value) return `仅·${soloModeLabel.value}`;
+  if (isStandby.value) return '待机';
+  if (isArmedCalm.value) return `已就绪 ${activeModeCount.value} 项`;
   return `已开启 ${activeModeCount.value} 项`;
 });
 
 const popoverCollisionPadding = computed(() => {
+  const top = Math.max(68, topbarOffsetPx.value + 8);
   if (isStandby.value && viewportWidth.value >= 1200) {
     if (props.hasRightPanelOpen) {
-      // Dock left of centered onboarding card so it clears both empty-prompt and open right inspector
       return {
-        top: 68,
+        top,
         bottom: 12,
         left: 88,
         right: Math.ceil(viewportWidth.value / 2 + 215),
       };
     }
-    // Dock right of centered onboarding card (max-w ~440px) while remaining horizontally anchored over the trigger
     return {
-      top: 68,
+      top,
       bottom: 12,
       left: Math.ceil(viewportWidth.value / 2 + 215),
       right: 12,
     };
   }
   if (props.hasRightPanelOpen && viewportWidth.value >= 776) {
-    return { top: 68, bottom: 12, left: 76, right: 368 };
+    return { top, bottom: 12, left: 76, right: 368 };
   }
-  return { top: 68, bottom: 12, left: 76, right: 12 };
+  return { top, bottom: 12, left: 76, right: 12 };
 });
 
 const desktopIgnoreOutsideSelector = computed<string | undefined>(() =>
@@ -177,6 +148,12 @@ function handleCloseFromPanel(): void {
   popoverOpen.value = false;
   focusSettingsTrigger();
 }
+
+watch(popoverOpen, (isOpen) => {
+  if (isOpen) {
+    topbarOffsetPx.value = readTopbarOffsetPx();
+  }
+});
 
 watch(
   [popoverOpen, popoverRootRef],
@@ -222,7 +199,7 @@ watch(
         <RiCrosshair2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
         <span
           v-if="isEmptyMask"
-          class="w-1.5 h-1.5 rounded-sm bg-status-warning shrink-0"
+          class="w-[7px] h-[7px] rounded-[2px] border-[1.5px] border-status-warning bg-transparent shrink-0"
           aria-hidden="true"
           data-testid="osnap-empty-warning-dot"
         />
@@ -240,10 +217,12 @@ watch(
         <Button
           variant="subtle"
           size="sm"
-          class="min-h-7 px-1.5 py-0.5 gap-1 font-mono text-meta max-[640px]:px-1 max-[640px]:gap-0.5"
+          class="min-h-7 px-1.5 py-0.5 gap-1 font-sans text-meta tabular-nums max-[640px]:px-1 max-[640px]:gap-0.5"
           :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
           aria-label="清除垂足参考基准点"
-          title="点击清除已设定的垂足参考基准点"
+          :title="
+            basePointText ? `清除垂足参考基准点 ${basePointText}` : '点击清除已设定的垂足参考基准点'
+          "
           data-testid="btn-osnap-clear-base-pill"
           @click="emit('clear-base-point')"
         >
@@ -269,7 +248,7 @@ watch(
         aria-labelledby="snap-settings-title"
         :prevent-open-auto-focus="true"
         :ignore-outside-selector="desktopIgnoreOutsideSelector"
-        content-class="w-[300px] max-w-[calc(100vw-88px)] p-0 rounded-md overflow-hidden"
+        content-class="w-[300px] max-w-[calc(100vw-88px)] p-0 rounded-lg overflow-hidden"
         @escape-close="handleEscapeClose"
       >
         <template #trigger>
@@ -299,22 +278,10 @@ watch(
             :enabled="enabled"
             :mask="mask"
             :aperture-px="aperturePx"
-            :show-tooltip="Boolean(showTooltip)"
-            :has-base-point="Boolean(hasBasePoint)"
-            :base-point="basePoint ?? null"
-            :base-point-text="basePointText ?? null"
-            :pre-solo-mask="effectivePreSoloMask"
-            :pre-clear-mask="preClearMask"
-            :pre-clear-solo-mask="preClearSoloMask"
             @close="handleCloseFromPanel"
             @update:enabled="emit('update:enabled', $event)"
             @update:mask="emit('update:mask', $event)"
             @update:aperture-px="emit('update:aperturePx', $event)"
-            @update:show-tooltip="emit('update:showTooltip', $event)"
-            @update:pre-solo-mask="effectivePreSoloMask = $event"
-            @update:pre-clear-mask="preClearMask = $event"
-            @update:pre-clear-solo-mask="preClearSoloMask = $event"
-            @clear-base-point="emit('clear-base-point')"
           />
         </div>
       </Popover>

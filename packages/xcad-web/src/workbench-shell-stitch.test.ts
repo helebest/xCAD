@@ -654,8 +654,9 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(panelWrap.find('[data-testid="osnap-upcoming-disclosure"]').exists()).toBe(false);
       expect(panelWrap.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(false);
       expect(panelWrap.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(false);
+      expect(panelWrap.find('[data-testid="osnap-active-count"]').exists()).toBe(false);
       expect(panelWrap.text()).not.toContain('待实现');
-      expect(panelWrap.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
+      expect(panelWrap.findAll('input[data-testid^="osnap-mode-"]')).toHaveLength(7);
       panelWrap.unmount();
     });
   });
