@@ -18,7 +18,6 @@ const baseIdentityProps = {
   authMode: 'open' as const,
   userName: '张工',
   roleLabel: null,
-  userSub: 'user-zhang',
   peerCount: 0,
   connectionState: 'connected' as const,
 };
@@ -365,50 +364,60 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       wrapper.unmount();
     });
 
-    it('flattens ReviewerIdentityCapsule, exposes honest connection status across open/bearer/reconnecting/offline modes, and simplifies popover copy without legacy role radios', async () => {
-      // 1. Open mode disconnected
+    it('flattens ReviewerIdentityCapsule, gates collab online status on inCollabRoom across open/bearer modes, and renders pure read-only body-portaled card', async () => {
+      // 1. Open mode outside collab room (e.g. Drawing Library) -> hides dot & offline badge
       const openWrap = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'open',
-          userName: '王校审',
+          userName: '演示用户 1',
+          avatarText: '1',
           roleLabel: null,
-          userSub: 'local-session-abcdef123456',
           peerCount: 0,
           connectionState: 'disconnected',
+          inCollabRoom: false,
         },
         attachTo: document.body,
       });
+      try {
+        const trigger = openWrap.get('[data-testid="btn-reviewer-identity"]');
+        expect(trigger.classes()).toContain('w-7');
+        expect(trigger.classes()).toContain('h-7');
+        expect(trigger.classes()).toContain('rounded-full');
+        expect(trigger.classes()).not.toContain('min-h-[38px]');
+        expect(trigger.classes()).not.toContain('shadow-capsule');
+        expect(trigger.attributes('aria-label')).not.toContain('未连接');
+        expect(trigger.attributes('title')).toBeUndefined();
+        expect(trigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('1');
+        expect(trigger.find('[data-testid="reviewer-connection-dot"]').exists()).toBe(false);
 
-      const trigger = openWrap.get('[data-testid="btn-reviewer-identity"]');
-      expect(trigger.classes()).toContain('w-7');
-      expect(trigger.classes()).toContain('h-7');
-      expect(trigger.classes()).toContain('rounded-full');
-      expect(trigger.classes()).not.toContain('min-h-[38px]');
-      expect(trigger.classes()).not.toContain('shadow-capsule');
-      expect(trigger.attributes('aria-label')).toContain('未连接');
-      expect(trigger.attributes('title')).toBeUndefined();
-      expect(trigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('王');
+        await trigger.trigger('click');
+        await flushPromises();
 
-      // Open popover: simplified title, honest offline badge, zero legacy role radios
-      await trigger.trigger('click');
-      await flushPromises();
+        const popover = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+        expect(popover).not.toBeNull();
+        expect(popover?.textContent).toContain('审图身份');
+        expect(popover?.textContent).not.toContain('开放模式');
+        expect(popover?.textContent).not.toContain('演示模式');
+        expect(popover?.querySelector('[data-testid="reviewer-connection-badge"]')).toBeNull();
+        expect(popover?.querySelectorAll('[role="radio"]')).toHaveLength(0);
 
-      const popover = openWrap.get('[data-testid="reviewer-identity-popover"]');
-      expect(popover.text()).toContain('审图身份');
-      expect(popover.text()).not.toContain('开放模式');
-      expect(popover.get('[data-testid="reviewer-connection-badge"]').text()).toBe('未连接');
-      expect(popover.findAll('[role="radio"]')).toHaveLength(0);
+        // Inside collab room: reconnecting & connected popover badge honesty
+        await openWrap.setProps({ inCollabRoom: true, connectionState: 'reconnecting' });
+        await flushPromises();
+        expect(
+          document.body.querySelector('[data-testid="reviewer-connection-badge"]')?.textContent?.trim(),
+        ).toBe('重连中…');
+        expect(trigger.attributes('aria-label')).toContain('协同重连中');
 
-      // Reconnecting & connected popover badge honesty
-      await openWrap.setProps({ connectionState: 'reconnecting' });
-      expect(popover.get('[data-testid="reviewer-connection-badge"]').text()).toBe('重连中…');
-      expect(trigger.attributes('aria-label')).toContain('重连中…');
-
-      await openWrap.setProps({ connectionState: 'connected', peerCount: 2 });
-      expect(popover.get('[data-testid="reviewer-connection-badge"]').text()).toBe('3 在线');
-      expect(trigger.attributes('aria-label')).toContain('已连接');
-
-      openWrap.unmount();
+        await openWrap.setProps({ connectionState: 'connected', peerCount: 2 });
+        await flushPromises();
+        expect(
+          document.body.querySelector('[data-testid="reviewer-connection-badge"]')?.textContent?.trim(),
+        ).toBe('3 在线');
+        expect(trigger.attributes('aria-label')).toContain('3 人在线');
+      } finally {
+        openWrap.unmount();
+      }
 
       // 2. Bearer mode: 28x28 circular avatar trigger + read-only locked popover with optional roleLabel
       const bearerWrap = mount(ReviewerIdentityCapsule, {
@@ -416,36 +425,35 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           authMode: 'bearer',
           userName: '张总工',
           roleLabel: '结构总工',
-          userSub: 'sso-user-99',
           peerCount: 1,
           connectionState: 'reconnecting',
+          inCollabRoom: true,
         },
         attachTo: document.body,
       });
+      try {
+        const locked = bearerWrap.get('[data-testid="reviewer-identity-locked"]');
+        expect(locked.classes()).toContain('w-7');
+        expect(locked.classes()).toContain('h-7');
+        expect(locked.classes()).toContain('rounded-full');
+        expect(locked.classes()).not.toContain('min-h-[38px]');
+        expect(locked.classes()).not.toContain('shadow-capsule');
+        expect(locked.find('[data-testid="reviewer-connection-dot"]').exists()).toBe(true);
+        expect(locked.attributes('title')).toBeUndefined();
+        expect(locked.attributes('aria-label')).toContain('协同重连中');
+        expect(locked.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
 
-      const locked = bearerWrap.get('[data-testid="reviewer-identity-locked"]');
-      expect(locked.classes()).toContain('w-7');
-      expect(locked.classes()).toContain('h-7');
-      expect(locked.classes()).toContain('rounded-full');
-      expect(locked.classes()).not.toContain('min-h-[38px]');
-      expect(locked.classes()).not.toContain('shadow-capsule');
-      expect(locked.find('[data-testid="reviewer-connection-dot"]').exists()).toBe(true);
-      expect(locked.attributes('title')).toBeUndefined();
-      expect(locked.attributes('aria-label')).toContain('重连中…');
-      expect(locked.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
-
-      await locked.trigger('click');
-      await flushPromises();
-      const lockedPop = bearerWrap.get('[data-testid="reviewer-identity-popover"]');
-      expect(lockedPop.get('[data-testid="collab-peer-count"]').attributes('title')).toBeUndefined();
-      expect(lockedPop.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
-        'text-control',
-      );
-      expect(lockedPop.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
-        'leading-none',
-      );
-
-      bearerWrap.unmount();
+        await locked.trigger('click');
+        await flushPromises();
+        const lockedPop = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+        expect(lockedPop).not.toBeNull();
+        expect(
+          lockedPop?.querySelector('[data-testid="reviewer-identity-role"]')?.textContent?.trim(),
+        ).toBe('结构总工');
+        expect(lockedPop?.querySelector('[data-testid="reviewer-session-id"]')).toBeNull();
+      } finally {
+        bearerWrap.unmount();
+      }
     });
   });
 

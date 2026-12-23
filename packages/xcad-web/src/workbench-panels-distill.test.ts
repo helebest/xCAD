@@ -271,80 +271,85 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
   });
 
   describe('Slice 4: ReviewerIdentityCapsule.vue', () => {
-    it('distills Open mode popover without legacy role radios, removes session ID with justify-end footer, renames CTA to 应用, and uses font-sans tabular-nums badge', async () => {
+    it('distills Open mode popover into zero-input read-only card with font-sans tabular-nums online pill and zero session ID', async () => {
       const wrapper = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'open',
-          userName: '王校审',
+          userName: '演示用户 1',
+          avatarText: '1',
           roleLabel: null,
-          userSub: 'open-reviewer',
           peerCount: 0,
           connectionState: 'connected',
+          inCollabRoom: true,
         },
         attachTo: document.body,
       });
+      try {
+        await wrapper.get('[data-testid="btn-reviewer-identity"]').trigger('click');
+        await flushPromises();
 
-      await wrapper.get('[data-testid="btn-reviewer-identity"]').trigger('click');
-      await flushPromises();
+        const popover = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+        expect(popover).not.toBeNull();
 
-      const popover = wrapper.get('[data-testid="reviewer-identity-popover"]');
+        // Badge uses font-sans tabular-nums (never font-mono)
+        const badge = popover?.querySelector('[data-testid="reviewer-connection-badge"]');
+        expect(badge?.textContent?.trim()).toBe('1 在线');
+        expect(badge?.className).toContain('font-sans');
+        expect(badge?.className).toContain('tabular-nums');
+        expect(badge?.className).not.toContain('font-mono');
 
-      // Badge uses font-sans tabular-nums (never font-mono)
-      const badge = popover.get('[data-testid="reviewer-connection-badge"]');
-      expect(badge.text().trim()).toBe('1 在线');
-      expect(badge.classes()).toContain('font-sans');
-      expect(badge.classes()).toContain('tabular-nums');
-      expect(badge.classes()).not.toContain('font-mono');
-
-      // Legacy 4-role radios completely removed
-      expect(popover.findAll('[role="radio"]')).toHaveLength(0);
-
-      // Session ID removed in Open mode; footer right-aligned with justify-end; CTA renamed to 应用
-      expect(popover.find('[data-testid="reviewer-session-id"]').exists()).toBe(false);
-      expect(popover.text()).not.toContain('open-reviewer');
-      const applyBtn = popover.get('[data-testid="btn-apply-identity"]');
-      expect(applyBtn.text().trim()).toBe('应用');
-      expect(applyBtn.element.parentElement?.className).toContain('justify-end');
-
-      await popover.get('[data-testid="identity-name-input"]').setValue('赵设计');
-      await applyBtn.trigger('click');
-      expect(wrapper.emitted('updateIdentity')?.[0]).toEqual([{ userName: '赵设计' }]);
-
-      wrapper.unmount();
+        // Zero inputs, zero role radios, zero apply CTA, zero session ID, zero 演示模式 badge
+        expect(popover?.querySelectorAll('[role="radio"]')).toHaveLength(0);
+        expect(popover?.querySelector('input')).toBeNull();
+        expect(popover?.querySelector('[data-testid="btn-apply-identity"]')).toBeNull();
+        expect(popover?.querySelector('[data-testid="reviewer-session-id"]')).toBeNull();
+        expect(popover?.textContent).not.toContain('演示模式');
+        expect(popover?.querySelector('[data-testid="reviewer-identity-name"]')?.textContent?.trim()).toBe(
+          '演示用户 1',
+        );
+      } finally {
+        wrapper.unmount();
+      }
     });
 
-    it('uses font-sans tabular-nums on Bearer mode connection badge while retaining locked card metadata', async () => {
+    it('uses font-sans tabular-nums on Bearer mode connection badge with optional enterprise roleLabel and zero session ID', async () => {
       const wrapper = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'bearer',
           userName: '张总工',
           roleLabel: '系统管理员',
-          userSub: 'sso-user-99',
           peerCount: 2,
           connectionState: 'connected',
+          inCollabRoom: true,
         },
         attachTo: document.body,
       });
+      try {
+        await wrapper.get('[data-testid="reviewer-identity-locked"]').trigger('click');
+        await flushPromises();
 
-      await wrapper.get('[data-testid="reviewer-identity-locked"]').trigger('click');
-      await flushPromises();
+        const popover = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+        const badge = popover?.querySelector('[data-testid="reviewer-connection-badge"]');
+        expect(badge?.textContent?.trim()).toBe('3 在线');
+        expect(badge?.className).toContain('font-sans');
+        expect(badge?.className).toContain('tabular-nums');
+        expect(badge?.className).not.toContain('font-mono');
 
-      const popover = wrapper.get('[data-testid="reviewer-identity-popover"]');
-      const badge = popover.get('[data-testid="reviewer-connection-badge"]');
-      expect(badge.text().trim()).toBe('3 在线');
-      expect(badge.classes()).toContain('font-sans');
-      expect(badge.classes()).toContain('tabular-nums');
-      expect(badge.classes()).not.toContain('font-mono');
+        expect(popover?.querySelector('[data-testid="reviewer-session-id"]')).toBeNull();
+        expect(popover?.querySelector('[data-testid="reviewer-identity-role"]')?.textContent?.trim()).toBe(
+          '系统管理员',
+        );
 
-      expect(popover.get('[data-testid="reviewer-session-id"]').text().trim()).toBe('sso-user-99');
-      expect(popover.text()).toContain('已签名锁定');
+        await wrapper.setProps({ connectionState: 'reconnecting' });
+        await flushPromises();
+        expect(badge?.textContent?.trim()).toBe('重连中…');
 
-      await wrapper.setProps({ connectionState: 'reconnecting' });
-      expect(badge.text().trim()).toBe('重连中…');
-      await wrapper.setProps({ connectionState: 'disconnected' });
-      expect(badge.text().trim()).toBe('未连接');
-
-      wrapper.unmount();
+        await wrapper.setProps({ inCollabRoom: false, connectionState: 'disconnected' });
+        await flushPromises();
+        expect(popover?.querySelector('[data-testid="reviewer-connection-badge"]')).toBeNull();
+      } finally {
+        wrapper.unmount();
+      }
     });
   });
 });

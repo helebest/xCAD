@@ -46,6 +46,7 @@ web
   - **3D 图纸**：覆盖 `.dgn`、`.rvt`、`.rfa`、`.ifc`、`.stp`/`.step`、`.igs`/`.iges`、`.stl`、`.sat`/`.sab`、`.x_t`/`.x_b`、`.obj`、`.3dm`、`.gltf`、`.jt`、`.3dxml`、`.cgr`、`.model`、`.CATPart`/`.CATProduct`、`.ipt`/`.iam`、`.prt`/`.asm`、`.sldprt`/`.sldasm`、`.par`/`.psm`、`.vda` 的浏览、剖切、爆炸、结构树与多视图查看。
   - **字体保障**：支持 `.shx`/`.ttf`/`.ttc`/`.fon`/`.sht`/`.shp`，内置大字符集开源字库、支持用户上传与缺字自动替代，确保无乱码。
   - **完整浏览（B-01~B-17）、测量（M-01~M-08）、输出打印（O-01~O-04）、系统集成（S-01~S-04）与批注协作（A-01~A-16）闭环**。
+  - **身份与原子能力权限（`8+1` Atomic Capabilities）**：摒弃硬编码固定 4 角色，在 `bearer` 正式企业模式下由企业 IAM / 宿主系统签发正交原子能力集（`drawing:read`、`drawing:upload`、`drawing:delete`、`drawing:export`、`bookmark:manage`、`annotation:create`、`annotation:reply`、`annotation:manage` 及后端运维 `system:admin`）与可选自定义展示岗位 `roleLabel`，前端按能力精准裁剪按钮并支持防提权子会话签发；在本地 `open` 演示模式下默认授予全部 8 项业务能力（永不授予 `system:admin`），并通过多标签 `1～9` 零配置自动编号（`demo-user-N` / `演示用户 N`）开箱支持多人协同体验。
 - **硬性技术与合规约束**：
   - `@xcad/sdk` 必须保持零前端框架依赖；WASM 核心产物体积严格受控；
   - 100% 原创实现与宽松开源许可，严禁引入专有商业字体/图样或闭源协议命名（见 `.agents/rules/clean_room_guides.md`）；

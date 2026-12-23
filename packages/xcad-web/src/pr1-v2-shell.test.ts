@@ -111,7 +111,6 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       authMode: 'open',
       userName: '张工',
       roleLabel: null,
-      userSub: 'user-zhang',
       peerCount: 0,
       connectionState: 'connected' as const,
     };

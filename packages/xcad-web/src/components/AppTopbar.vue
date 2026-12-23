@@ -33,10 +33,12 @@ const props = withDefaults(
     enableLegacyRevisionMenu?: boolean;
     authMode: 'open' | 'bearer' | string;
     userName: string;
+    avatarText?: string | null;
     roleLabel?: string | null;
-    userSub: string;
     peerCount: number;
     connectionState: CollabConnectionState;
+    inCollabRoom?: boolean;
+    identityOpen?: boolean | undefined;
     canUploadDrawing?: boolean;
     canExportDrawing?: boolean;
   }>(),
@@ -52,7 +54,10 @@ const props = withDefaults(
     showWorkbenchTools: true,
     enableLegacyCompare: false,
     enableLegacyRevisionMenu: false,
+    avatarText: null,
     roleLabel: null,
+    inCollabRoom: false,
+    identityOpen: undefined,
     canUploadDrawing: true,
     canExportDrawing: true,
   },
@@ -60,13 +65,13 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   'update:activeView': [view: ActiveAppView];
+  'update:identityOpen': [open: boolean];
   toggleLayouts: [];
   toggleLayers: [];
   toggleCompare: [];
   openPrint: [];
   openSettings: [];
   addDrawing: [];
-  updateIdentity: [payload: { userName: string }];
 }>();
 
 const topbarRef = ref<HTMLElement | null>(null);
@@ -253,7 +258,10 @@ onUnmounted(() => {
     </div>
 
     <!-- Right Zone: 2-Char Pure-Neutral Actions + Circular Reviewer Avatar -->
-    <div class="flex items-center gap-2 shrink-0 max-[640px]:gap-1.5">
+    <div
+      class="ml-auto flex items-center gap-2 shrink-0 max-[640px]:gap-1.5"
+      data-testid="app-topbar-right"
+    >
       <template v-if="activeView === 'workbench'">
         <FloatingToolbar :capsule="false" label="审阅台顶栏工具" class="gap-1.5">
           <template v-if="showWorkbenchTools">
@@ -366,13 +374,15 @@ onUnmounted(() => {
       </template>
 
       <ReviewerIdentityCapsule
+        :open="identityOpen"
         :auth-mode="authMode"
         :user-name="userName"
+        :avatar-text="avatarText ?? null"
         :role-label="roleLabel ?? null"
-        :user-sub="userSub"
         :peer-count="peerCount"
         :connection-state="connectionState"
-        @update-identity="emit('updateIdentity', $event)"
+        :in-collab-room="Boolean(inCollabRoom)"
+        @update:open="emit('update:identityOpen', $event)"
       />
     </div>
   </header>

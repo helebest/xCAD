@@ -25,6 +25,10 @@ const props = defineProps({
     type: Number,
     default: 6,
   },
+  alignOffset: {
+    type: Number,
+    default: 0,
+  },
   collisionPadding: {
     type: [Number, Object] as PropType<
       number | Partial<Record<'top' | 'right' | 'bottom' | 'left', number>>
@@ -151,6 +155,7 @@ onUnmounted(() => {
         :side="props.side"
         :align="props.align"
         :side-offset="props.sideOffset"
+        :align-offset="props.alignOffset"
         :collision-padding="props.collisionPadding"
         :sticky="props.sticky"
         :class="
