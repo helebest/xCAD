@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils';
 import { CadCamera, type EvaluatedMeasurement, type MeasurementRecord } from '@xcad/sdk';
 import { describe, expect, it, vi } from 'vitest';
-import DisplaySettingsDialog from './components/DisplaySettingsDialog.vue';
+import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
 import { drawMeasurementOverlay } from './measure-overlay.js';
 
@@ -35,7 +35,7 @@ function createRecordingCanvasContext() {
   return { ctx, ops };
 }
 
-describe('UcsIconOverlay & DisplaySettingsDialog UCS controls', () => {
+describe('UcsIconOverlay & DisplaySettingsPanel UCS controls', () => {
   it('renders Model X/Y axes and Paper double set-square via semantic tokens and responds to rotation and visibility', async () => {
     const rec = createRecordingCanvasContext();
     const origGetContext = HTMLCanvasElement.prototype.getContext;
@@ -89,24 +89,17 @@ describe('UcsIconOverlay & DisplaySettingsDialog UCS controls', () => {
     }
   });
 
-  it('exposes toggle-show-ucs-icon and view-rotation controls in DisplaySettingsDialog', async () => {
-    const wrapper = mount(DisplaySettingsDialog, {
+  it('exposes toggle-show-ucs-icon and view-rotation controls in DisplaySettingsPanel', async () => {
+    const wrapper = mount(DisplaySettingsPanel, {
       props: {
         open: true,
         themePreference: 'dark',
         resolvedTheme: 'dark',
         showLineweight: true,
-        lineweightScale: 1.0,
         showText: true,
         showMinimap: true,
         showUcsIcon: true,
         viewRotationDeg: 0,
-        wasmHandshake: 'XCF1:v1',
-        wasmError: null,
-        serverHealth: { status: 'ok', engine: 'xcad', xcfVersion: 1 },
-        serverError: null,
-        webglError: null,
-        sdkVersion: '0.1.0',
       },
     });
 

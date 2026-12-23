@@ -683,7 +683,7 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test('11. Eye-care gray theme (#252a32 + color-scheme: dark), lineweight scale slider, and text toggle hiding both SHX and TTF (B-07/B-10)', async ({
+  test('11. Eye-care gray theme (#252a32 + color-scheme: dark), showLineweight toggle, and text toggle hiding both SHX and TTF with topbar override dot (B-07/B-10)', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -721,25 +721,15 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
 
     const grayRef = { r: 37, g: 42, b: 50 };
 
-    // Measure baseline thick red line pixels at 0.5x vs 3.0x lineweight scale.
+    // Measure thick red line pixels with showLineweight OFF (1px hairline) vs ON (1.0x CAD lineweight).
     await page.getByTestId('btn-display-settings').click();
-    const slider = page.getByTestId('lineweight-scale-slider');
-    await slider.evaluate((el: HTMLInputElement) => {
-      el.value = '0.5';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('0.5x');
+    await expect(page.getByTestId('lineweight-scale-slider')).toHaveCount(0);
+    await page.getByTestId('toggle-lineweight').uncheck();
     await page.keyboard.press('Escape');
     const thinLine = await sampleCanvasRegion(page, { x: 0.25, y: 0.68, w: 0.5, h: 0.28 }, grayRef);
 
     await page.getByTestId('btn-display-settings').click();
-    await slider.evaluate((el: HTMLInputElement) => {
-      el.value = '3.0';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('3.0x');
+    await page.getByTestId('toggle-lineweight').check();
     await page.keyboard.press('Escape');
     const thickLine = await sampleCanvasRegion(page, { x: 0.25, y: 0.68, w: 0.5, h: 0.28 }, grayRef);
     expect(thickLine.redCount).toBeGreaterThan(thinLine.redCount);
@@ -749,20 +739,23 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     const ttfBefore = await sampleCanvasRegion(page, { x: 0.2, y: 0.04, w: 0.6, h: 0.28 }, grayRef);
     expect(shxBefore.greenCount).toBeGreaterThan(30);
     expect(ttfBefore.nonBgCount).toBeGreaterThan(40);
+    await expect(page.getByTestId('display-settings-override-dot')).toHaveCount(0);
 
-    // Toggle showText OFF -> BOTH SHX strokes AND TTF glyphs disappear simultaneously!
+    // Toggle showText OFF -> BOTH SHX strokes AND TTF glyphs disappear simultaneously and topbar override dot appears!
     await page.getByTestId('btn-display-settings').click();
     await page.getByTestId('toggle-show-text').uncheck();
     await page.keyboard.press('Escape');
+    await expect(page.getByTestId('display-settings-override-dot')).toBeVisible();
 
     const shxHidden = await sampleCanvasRegion(page, { x: 0.2, y: 0.35, w: 0.6, h: 0.26 }, grayRef);
     const ttfHidden = await sampleCanvasRegion(page, { x: 0.2, y: 0.04, w: 0.6, h: 0.28 }, grayRef);
     expect(shxHidden.greenCount).toBe(0);
     expect(ttfHidden.nonBgCount).toBe(0);
 
-    // Toggle showText back ON -> BOTH reappear!
+    // Toggle showText back ON -> BOTH reappear and override dot clears!
     await page.getByTestId('btn-display-settings').click();
     await page.getByTestId('toggle-show-text').check();
+    await expect(page.getByTestId('display-settings-override-dot')).toHaveCount(0);
     await page.keyboard.press('Escape');
 
     const shxRestored = await sampleCanvasRegion(page, { x: 0.2, y: 0.35, w: 0.6, h: 0.26 }, grayRef);

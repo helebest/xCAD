@@ -3123,8 +3123,8 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       '0', 'SECTION', '2', 'TABLES',
       '0', 'TABLE', '2', 'LAYER', '70', '4',
       '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
-      '0', 'LAYER', '2', 'HEAVY_LINE', '70', '0', '62', '1', '6', 'Continuous', '370', '50',
-      '0', 'LAYER', '2', 'SHX_TEXT', '70', '0', '62', '3', '6', 'Continuous', '370', '50',
+      '0', 'LAYER', '2', 'HEAVY_LINE', '70', '0', '62', '1', '6', 'Continuous', '370', '158',
+      '0', 'LAYER', '2', 'SHX_TEXT', '70', '0', '62', '3', '6', 'Continuous', '370', '158',
       '0', 'LAYER', '2', 'ADJ_SYM', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
       '0', 'ENDTAB',
       '0', 'TABLE', '2', 'STYLE', '70', '1',
@@ -3156,16 +3156,11 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await waitForDrawingSettled(page, 'r17_gb_narrow_and_hairline.dxf');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
 
-    // Enable 3.0x lineweight scale via Display Settings panel.
+    // Verify Display Settings keeps showLineweight enabled at fixed 1.0x (lineweight-scale-slider removed).
     await page.getByTestId('btn-display-settings').click();
     await expect(page.getByTestId('display-settings-panel')).toBeVisible();
-    const slider = page.getByTestId('lineweight-scale-slider');
-    await slider.evaluate((el: HTMLInputElement) => {
-      el.value = '3.0';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    });
-    await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('3.0x');
+    await expect(page.getByTestId('toggle-lineweight')).toBeChecked();
+    await expect(page.getByTestId('lineweight-scale-slider')).toHaveCount(0);
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('display-settings-panel')).toBeHidden();
 

@@ -37,6 +37,38 @@ export interface WatermarkRenderResult {
 export const DEFAULT_WATERMARK_TEMPLATE = '{user} · {role} · {docTitle} · {rev} · {date}';
 export const ENFORCED_WATERMARK_MIN_OPACITY = 0.08;
 export const ENFORCED_WATERMARK_FALLBACK_TEXT = 'xCAD Protected';
+const WATERMARK_DOC_TITLE_MAX_CODEPOINTS = 24;
+const WATERMARK_DOC_TITLE_HEAD_CODEPOINTS = 13;
+const WATERMARK_DOC_TITLE_TAIL_CODEPOINTS = 10;
+
+function middleEllipsizeDocTitle(rawTitle: string): string {
+  const trimmed = rawTitle.trim();
+  const chars = Array.from(trimmed);
+  if (chars.length <= WATERMARK_DOC_TITLE_MAX_CODEPOINTS) {
+    return trimmed;
+  }
+  const head = chars.slice(0, WATERMARK_DOC_TITLE_HEAD_CODEPOINTS).join('');
+  const tail = chars.slice(-WATERMARK_DOC_TITLE_TAIL_CODEPOINTS).join('');
+  return `${head}…${tail}`;
+}
+
+function estimateWatermarkTextWidth(text: string, fontSizePx: number): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const isWide =
+      (cp >= 0x1100 && cp <= 0x11ff) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7af) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6) ||
+      (cp >= 0x20000 && cp <= 0x2fffd);
+    width += isWide ? fontSizePx * 1.0 : fontSizePx * 0.62;
+  }
+  return width;
+}
 
 export const DEFAULT_WATERMARK_CONFIG: Readonly<WatermarkConfig> = Object.freeze({
   enabled: false,
@@ -76,7 +108,7 @@ export function formatWatermarkText(config: Partial<WatermarkConfig>): string {
   const vars: Record<string, string> = {
     user: (config.user ?? '').trim(),
     role: (config.role ?? '').trim(),
-    docTitle: (config.docTitle ?? '').trim(),
+    docTitle: middleEllipsizeDocTitle(config.docTitle ?? ''),
     rev: (config.rev ?? '').trim(),
     date: (config.date ?? '').trim(),
   };
@@ -186,7 +218,6 @@ export function renderWatermarkGrid(
   }
 
   const angleRad = (effective.angleDeg * Math.PI) / 180;
-  const halfDiag = Math.ceil(Math.hypot(width, height) * 0.5) + effective.spacingX;
 
   ctx2d.save();
   try {
@@ -197,11 +228,21 @@ export function renderWatermarkGrid(
     ctx2d.textAlign = 'center';
     ctx2d.textBaseline = 'middle';
 
+    const rawMeasured =
+      typeof ctx2d.measureText === 'function' ? ctx2d.measureText(text)?.width : 0;
+    const measuredWidth =
+      typeof rawMeasured === 'number' && Number.isFinite(rawMeasured) && rawMeasured > 0
+        ? rawMeasured
+        : estimateWatermarkTextWidth(text, effective.fontSizePx);
+    const minGapPx = Math.max(84, Math.round(effective.fontSizePx * 6));
+    const stepX = Math.max(effective.spacingX, Math.ceil(measuredWidth + minGapPx));
+    const halfDiag = Math.ceil(Math.hypot(width, height) * 0.5) + stepX;
+
     let tileCount = 0;
     let rowIdx = 0;
     for (let y = -halfDiag; y <= halfDiag; y += effective.spacingY) {
-      const xOffset = (rowIdx & 1) === 1 ? effective.spacingX * 0.5 : 0;
-      for (let x = -halfDiag + xOffset; x <= halfDiag; x += effective.spacingX) {
+      const xOffset = (rowIdx & 1) === 1 ? stepX * 0.5 : 0;
+      for (let x = -halfDiag + xOffset; x <= halfDiag; x += stepX) {
         ctx2d.fillText(text, x, y);
         tileCount += 1;
       }

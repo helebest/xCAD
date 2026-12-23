@@ -28,6 +28,7 @@ const props = withDefaults(
     comparePanelOpen?: boolean;
     printActive?: boolean;
     settingsOpen?: boolean;
+    hasDisplayOverride?: boolean;
     showWorkbenchTools?: boolean;
     enableLegacyCompare?: boolean;
     enableLegacyRevisionMenu?: boolean;
@@ -51,6 +52,7 @@ const props = withDefaults(
     comparePanelOpen: false,
     printActive: false,
     settingsOpen: false,
+    hasDisplayOverride: false,
     showWorkbenchTools: true,
     enableLegacyCompare: false,
     enableLegacyRevisionMenu: false,
@@ -91,6 +93,13 @@ const workbenchNavAriaLabel = computed(() =>
 
 const hasWorkbenchCenter = computed(
   () => props.activeView === 'workbench' && Boolean(props.activeDrawingTitle),
+);
+
+const showDisplayOverrideDot = computed(
+  () =>
+    props.activeView === 'workbench' &&
+    props.showWorkbenchTools &&
+    Boolean(props.hasDisplayOverride),
 );
 
 function syncTopbarOffset(): void {
@@ -332,7 +341,7 @@ onUnmounted(() => {
             active-tone="neutral"
             size="md"
             :pressed="settingsOpen"
-            aria-label="设置"
+            :aria-label="showDisplayOverrideDot ? '设置（当前有非默认显示项）' : '设置'"
             :aria-expanded="settingsOpen"
             class="h-8 min-h-8 px-2.5 py-0 leading-none"
             data-testid="btn-display-settings"
@@ -340,6 +349,12 @@ onUnmounted(() => {
           >
             <RiEqualizerLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
             <span class="max-[1200px]:hidden leading-none">设置</span>
+            <span
+              v-if="showDisplayOverrideDot"
+              class="w-1.5 h-1.5 rounded-sm bg-focus-accent shrink-0"
+              aria-hidden="true"
+              data-testid="display-settings-override-dot"
+            ></span>
           </Button>
         </FloatingToolbar>
       </template>

@@ -60,7 +60,7 @@ function handleChange(ev: Event): void {
         cn(
           'relative inline-flex items-center w-[34px] h-5 p-0.5 rounded-sm border pointer-events-none',
           'transition-colors duration-100 ease-out motion-reduce:transition-none',
-          'peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent',
+          'peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus-accent-border',
           modelValue
             ? subordinated
               ? 'bg-surface-container border-outline forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'

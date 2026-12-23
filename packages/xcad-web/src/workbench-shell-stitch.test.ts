@@ -416,21 +416,12 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
         themePreference: 'dark' as const,
         resolvedTheme: 'dark' as const,
         showLineweight: true,
-        lineweightScale: 1.0,
         showText: true,
         showMinimap: true,
         showUcsIcon: true,
         viewRotationDeg: 0,
         watermarkEnabled: false,
         watermarkEnforced: false,
-        watermarkOpacity: 0.16,
-        watermarkAngleDeg: -28,
-        wasmHandshake: 'ok',
-        wasmError: null,
-        serverHealth: { status: 'ok', engine: 'xcad', xcfVersion: 1 },
-        serverError: null,
-        webglError: null,
-        sdkVersion: '0.1.0',
       };
 
       const fullWrap = mount(DisplaySettingsPanel, {
