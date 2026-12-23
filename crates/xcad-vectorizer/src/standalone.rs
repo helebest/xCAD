@@ -4,9 +4,11 @@
 //! `PackStore` bundles and self-contained single-file `.xcf` artifacts (`Compact` for layouts
 //! `<= progressive_threshold_prims`, and `ProgressiveArchive` for larger layouts up to 10M+ prims).
 
+#[cfg(test)]
+use crate::vectorize_single_layout_bundle;
 use crate::{
-    layout_ucsicon_off, normalize_raster_basename, vectorize_single_layout_bundle, VectorizeError,
-    VectorizeOptions, VectorizedLayoutBundle,
+    layout_ucsicon_off, normalize_raster_basename, vectorize_single_layout_bundle_with_search,
+    VectorizeError, VectorizeOptions, VectorizedLayoutBundle,
 };
 use std::collections::{BTreeMap, HashSet};
 use xcad_core::{
@@ -196,7 +198,12 @@ pub fn vectorize_standalone_layout_xcf(
         &mut resolved_opts.vectorize.raster_hashes,
         &mut resolved_opts.inline_rasters,
     );
-    let bundle = vectorize_single_layout_bundle(doc, layout_idx, &resolved_opts.vectorize)?;
+    let bundle = vectorize_single_layout_bundle_with_search(
+        doc,
+        layout_idx,
+        &resolved_opts.vectorize,
+        resolved_opts.include_search,
+    )?;
     mux_bundle_to_standalone_xcf(doc, layout_idx, &bundle, &resolved_opts)
 }
 
@@ -208,6 +215,19 @@ pub fn mux_bundle_to_standalone_xcf(
     layout_idx: usize,
     bundle: &VectorizedLayoutBundle,
     opts: &StandaloneXcfOptions,
+) -> Result<StandaloneXcfArtifact, VectorizeError> {
+    mux_bundle_to_standalone_xcf_with_threads(doc, layout_idx, bundle, opts, None)
+}
+
+/// Same as [`mux_bundle_to_standalone_xcf`], with an optional explicit worker thread count for
+/// parallel `ProgressiveArchive` sub-frame Deflate compression (`None` uses the shared bounded
+/// vectorizer pool; `Some(1)` forces sequential execution).
+pub fn mux_bundle_to_standalone_xcf_with_threads(
+    doc: &CadDocument,
+    layout_idx: usize,
+    bundle: &VectorizedLayoutBundle,
+    opts: &StandaloneXcfOptions,
+    explicit_threads: Option<usize>,
 ) -> Result<StandaloneXcfArtifact, VectorizeError> {
     let (_, _, primary_analytic) = XcfScene::decode_with_analytic(&bundle.primary_xcf_raw_bytes)
         .map_err(|e| {
@@ -290,45 +310,70 @@ pub fn mux_bundle_to_standalone_xcf(
                 layout_meta: full_layout_meta,
                 inline_rasters,
             };
-            let lod0_deflate = primary
-                .encode_with_extras(
-                    &primary_analytic,
-                    &extras,
-                    XcfMode::ProgressiveLod0,
-                    XcfCompression::Deflate,
-                )
-                .map_err(|e| {
-                    VectorizeError::Encode(format!(
-                        "encode standalone Lod0 sub-frame for '{}': {e}",
-                        active_nick
-                    ))
-                })?;
-
-            let mut tile_deflates: Vec<Vec<u8>> = Vec::with_capacity(bundle.tiles.len());
-            for tile in &bundle.tiles {
-                let tile_def = compress_raw_frame_to_deflate(&tile.xcf_raw_bytes).map_err(|e| {
-                    VectorizeError::Encode(format!(
-                        "compress tile {} sub-frame for '{}': {e}",
-                        tile.tile_id, active_nick
-                    ))
-                })?;
-                tile_deflates.push(tile_def);
-            }
-
-            let search_deflate = if opts.include_search
-                && !bundle.search_scene.search_runs.is_empty()
-            {
-                Some(
-                    compress_raw_frame_to_deflate(&bundle.search_xcf_raw_bytes).map_err(|e| {
-                        VectorizeError::Encode(format!(
-                            "compress search sub-frame for '{}': {e}",
-                            active_nick
-                        ))
-                    })?,
-                )
-            } else {
-                None
-            };
+            let active_nick_ref = active_nick.as_str();
+            let (lod0_res, (tiles_res, search_res)) = crate::parallel::with_vectorizer_pool(
+                explicit_threads,
+                |threads| {
+                    crate::parallel::par_join(
+                        threads,
+                        || {
+                            primary
+                                .encode_with_extras(
+                                    &primary_analytic,
+                                    &extras,
+                                    XcfMode::ProgressiveLod0,
+                                    XcfCompression::Deflate,
+                                )
+                                .map_err(|e| {
+                                    VectorizeError::Encode(format!(
+                                        "encode standalone Lod0 sub-frame for '{active_nick_ref}': {e}"
+                                    ))
+                                })
+                        },
+                        || {
+                            crate::parallel::par_join(
+                                threads,
+                                || {
+                                    let tile_refs: Vec<_> = bundle.tiles.iter().collect();
+                                    crate::parallel::par_try_map_indexed(
+                                        threads,
+                                        tile_refs,
+                                        |_, tile| {
+                                            compress_raw_frame_to_deflate(&tile.xcf_raw_bytes)
+                                                .map_err(|e| {
+                                                    VectorizeError::Encode(format!(
+                                                        "compress tile {} sub-frame for '{active_nick_ref}': {e}",
+                                                        tile.tile_id
+                                                    ))
+                                                })
+                                        },
+                                    )
+                                },
+                                || -> Result<Option<Vec<u8>>, VectorizeError> {
+                                    if opts.include_search
+                                        && !bundle.search_scene.search_runs.is_empty()
+                                    {
+                                        let bytes = compress_raw_frame_to_deflate(
+                                            &bundle.search_xcf_raw_bytes,
+                                        )
+                                        .map_err(|e| {
+                                            VectorizeError::Encode(format!(
+                                                "compress search sub-frame for '{active_nick_ref}': {e}"
+                                            ))
+                                        })?;
+                                        Ok(Some(bytes))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                },
+                            )
+                        },
+                    )
+                },
+            );
+            let lod0_deflate = lod0_res?;
+            let tile_deflates = tiles_res?;
+            let search_deflate = search_res?;
 
             let scene_bbox_rte = scene_bbox_rte_from_head(&primary.head);
             let mut subframes =
@@ -798,5 +843,224 @@ mod tests {
             decompress_frame_to_raw(srh_slice).unwrap(),
             bundle.search_xcf_raw_bytes
         );
+    }
+
+    fn build_doc_with_text_and_mtext(line_count: usize) -> CadDocument {
+        let mut doc = build_multi_layout_doc(line_count);
+        doc.layouts[0].entities.push(CadEntity {
+            common: CadEntityCommon {
+                handle: 5002,
+                layer: "0".to_string(),
+                ..CadEntityCommon::default()
+            },
+            kind: CadEntityKind::MText {
+                ins_pt: [20.0, 20.0, 0.0],
+                x_axis_dir: [1.0, 0.0, 0.0],
+                height: 3.5,
+                rect_width: 40.0,
+                attachment: 1,
+                style: "Standard".to_string(),
+                raw_text: r"NOTE-B2\P建筑平面".to_string(),
+            },
+        });
+        doc
+    }
+
+    fn frame_has_search_chunks(xcf_frame_bytes: &[u8]) -> bool {
+        let (hdr, raw_chunks) = decode_header_and_raw_chunks(xcf_frame_bytes).unwrap();
+        let chunks = parse_chunks(&raw_chunks, hdr.chunk_count).unwrap();
+        chunks
+            .iter()
+            .any(|ch| ch.tag == xcad_core::TAG_SRH0 || ch.tag == xcad_core::TAG_CHR0)
+    }
+
+    #[test]
+    fn include_search_false_skips_search_runs_and_preserves_geometry_parity_in_compact_and_progressive(
+    ) {
+        // 1. Compact mode
+        let compact_doc = build_doc_with_text_and_mtext(5);
+        let mut compact_opts_with = StandaloneXcfOptions {
+            include_search: true,
+            ..StandaloneXcfOptions::default()
+        };
+        collect_embedded_inline_rasters(
+            &compact_doc,
+            &mut compact_opts_with.vectorize.raster_hashes,
+            &mut compact_opts_with.inline_rasters,
+        );
+        let mut compact_opts_without = compact_opts_with.clone();
+        compact_opts_without.include_search = false;
+
+        let compact_bundle_no_search = crate::vectorize_single_layout_bundle_with_search(
+            &compact_doc,
+            0,
+            &compact_opts_without.vectorize,
+            false,
+        )
+        .expect("compact bundle without search");
+        assert_eq!(compact_bundle_no_search.primary_mode, XcfMode::Compact);
+        assert!(compact_bundle_no_search.search_scene.search_runs.is_empty());
+        assert!(compact_bundle_no_search.search_scene.char_boxes.is_empty());
+        assert!(compact_bundle_no_search.search_xcf_raw_bytes.is_empty());
+
+        let compact_art_with = vectorize_standalone_layout_xcf(&compact_doc, 0, &compact_opts_with)
+            .expect("compact standalone with search");
+        let compact_art_without =
+            vectorize_standalone_layout_xcf(&compact_doc, 0, &compact_opts_without)
+                .expect("compact standalone without search");
+        assert_eq!(compact_art_with.xcf_mode, XcfMode::Compact);
+        assert_eq!(compact_art_without.xcf_mode, XcfMode::Compact);
+        assert!(compact_art_with.search_run_count >= 2);
+        assert_eq!(compact_art_without.search_run_count, 0);
+        assert!(frame_has_search_chunks(&compact_art_with.xcf_bytes));
+        assert!(!frame_has_search_chunks(&compact_art_without.xcf_bytes));
+        assert_eq!(
+            geometry_chunk_hashes(&compact_art_without.xcf_bytes).unwrap(),
+            geometry_chunk_hashes(&compact_art_with.xcf_bytes).unwrap()
+        );
+
+        // 2. ProgressiveArchive mode
+        let prog_doc = build_doc_with_text_and_mtext(40);
+        let mut prog_opts_with = StandaloneXcfOptions {
+            vectorize: VectorizeOptions {
+                progressive_threshold_prims: 10,
+                raster_hashes: std::collections::HashMap::new(),
+            },
+            include_search: true,
+            encoder_version: STANDALONE_DEFAULT_ENCODER_VERSION,
+            inline_rasters: Vec::new(),
+        };
+        collect_embedded_inline_rasters(
+            &prog_doc,
+            &mut prog_opts_with.vectorize.raster_hashes,
+            &mut prog_opts_with.inline_rasters,
+        );
+        let mut prog_opts_without = prog_opts_with.clone();
+        prog_opts_without.include_search = false;
+
+        let prog_bundle_no_search = crate::vectorize_single_layout_bundle_with_search(
+            &prog_doc,
+            0,
+            &prog_opts_without.vectorize,
+            false,
+        )
+        .expect("progressive bundle without search");
+        assert_eq!(prog_bundle_no_search.primary_mode, XcfMode::ProgressiveLod0);
+        assert!(!prog_bundle_no_search.tiles.is_empty());
+        assert!(prog_bundle_no_search.search_scene.search_runs.is_empty());
+        assert!(prog_bundle_no_search.search_scene.char_boxes.is_empty());
+        assert!(prog_bundle_no_search.search_xcf_raw_bytes.is_empty());
+
+        let prog_art_with = vectorize_standalone_layout_xcf(&prog_doc, 0, &prog_opts_with)
+            .expect("progressive standalone with search");
+        let prog_art_without = vectorize_standalone_layout_xcf(&prog_doc, 0, &prog_opts_without)
+            .expect("progressive standalone without search");
+        assert_eq!(prog_art_with.xcf_mode, XcfMode::ProgressiveArchive);
+        assert_eq!(prog_art_without.xcf_mode, XcfMode::ProgressiveArchive);
+        assert!(prog_art_with.search_run_count >= 2);
+        assert_eq!(prog_art_without.search_run_count, 0);
+        assert_eq!(prog_art_without.tile_count, prog_art_with.tile_count);
+
+        let (_, entries_with) =
+            parse_progressive_archive_directory(&prog_art_with.xcf_bytes).unwrap();
+        let (_, entries_without) =
+            parse_progressive_archive_directory(&prog_art_without.xcf_bytes).unwrap();
+        assert!(entries_with
+            .iter()
+            .any(|e| e.subframe_kind == SUBFRAME_KIND_SEARCH_INDEX));
+        assert!(!entries_without
+            .iter()
+            .any(|e| e.subframe_kind == SUBFRAME_KIND_SEARCH_INDEX));
+        assert_eq!(entries_without.len(), 1 + prog_art_without.tile_count);
+
+        // LOD0 parity & zero search chunks
+        let lod0_with = &prog_art_with.xcf_bytes[entries_with[0].file_offset as usize
+            ..(entries_with[0].file_offset as usize + entries_with[0].byte_len as usize)];
+        let lod0_without = &prog_art_without.xcf_bytes[entries_without[0].file_offset as usize
+            ..(entries_without[0].file_offset as usize + entries_without[0].byte_len as usize)];
+        assert!(!frame_has_search_chunks(lod0_without));
+        assert_eq!(
+            geometry_chunk_hashes(lod0_without).unwrap(),
+            geometry_chunk_hashes(lod0_with).unwrap()
+        );
+
+        // Every Hilbert tile parity & zero search chunks
+        for k in 0..prog_art_without.tile_count {
+            let ew = &entries_with[1 + k];
+            let ewo = &entries_without[1 + k];
+            assert_eq!(ew.subframe_kind, SUBFRAME_KIND_TILE);
+            assert_eq!(ewo.subframe_kind, SUBFRAME_KIND_TILE);
+            assert_eq!(ewo.tile_id, ew.tile_id);
+            let slice_with = &prog_art_with.xcf_bytes
+                [ew.file_offset as usize..(ew.file_offset as usize + ew.byte_len as usize)];
+            let slice_without = &prog_art_without.xcf_bytes
+                [ewo.file_offset as usize..(ewo.file_offset as usize + ewo.byte_len as usize)];
+            assert!(!frame_has_search_chunks(slice_without));
+            assert_eq!(
+                geometry_chunk_hashes(slice_without).unwrap(),
+                geometry_chunk_hashes(slice_with).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_mux_progressive_archive_matches_single_thread_byte_for_byte() {
+        let mut doc = build_doc_with_text_and_mtext(120);
+        // Spread extra lines across both X and Y quadrants so Hilbert partitioning yields multiple tiles.
+        for j in 0..40usize {
+            let y = ((j as f64) + 1.0) * 30.0;
+            let x = ((j % 8) as f64) * 150.0;
+            doc.layouts[0].entities.push(CadEntity {
+                common: CadEntityCommon {
+                    handle: 6000 + j as u64,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [x, y, 0.0],
+                    end: [x + 40.0, y + 18.0, 0.0],
+                },
+            });
+        }
+        let mut opts = StandaloneXcfOptions {
+            vectorize: VectorizeOptions {
+                progressive_threshold_prims: 10,
+                raster_hashes: std::collections::HashMap::new(),
+            },
+            include_search: true,
+            encoder_version: STANDALONE_DEFAULT_ENCODER_VERSION,
+            inline_rasters: Vec::new(),
+        };
+        collect_embedded_inline_rasters(
+            &doc,
+            &mut opts.vectorize.raster_hashes,
+            &mut opts.inline_rasters,
+        );
+        let bundle = vectorize_single_layout_bundle(&doc, 0, &opts.vectorize)
+            .expect("progressive bundle with search");
+        assert_eq!(bundle.primary_mode, XcfMode::ProgressiveLod0);
+        assert!(
+            bundle.tiles.len() >= 2,
+            "expected multi-tile bundle, got {} tiles",
+            bundle.tiles.len()
+        );
+        assert!(!bundle.search_scene.search_runs.is_empty());
+
+        let artifact_1 =
+            mux_bundle_to_standalone_xcf_with_threads(&doc, 0, &bundle, &opts, Some(1))
+                .expect("single-thread progressive mux");
+        let artifact_4 =
+            mux_bundle_to_standalone_xcf_with_threads(&doc, 0, &bundle, &opts, Some(4))
+                .expect("4-thread progressive mux");
+
+        assert_eq!(artifact_1.xcf_mode, XcfMode::ProgressiveArchive);
+        assert_eq!(artifact_4.xcf_mode, XcfMode::ProgressiveArchive);
+        assert_eq!(artifact_1.tile_count, bundle.tiles.len());
+        assert_eq!(artifact_4.tile_count, bundle.tiles.len());
+        assert_eq!(artifact_1.search_run_count, artifact_4.search_run_count);
+        assert!(artifact_1.search_run_count >= 2);
+        assert_eq!(artifact_1.xcf_bytes.len(), artifact_4.xcf_bytes.len());
+        assert_eq!(artifact_1.etag_xxh3, artifact_4.etag_xxh3);
+        assert_eq!(artifact_1.xcf_bytes, artifact_4.xcf_bytes);
     }
 }

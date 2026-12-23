@@ -1138,6 +1138,42 @@ pub fn route_single_line_text_for_style_with_ttf(
     horiz_align: u16,
     vert_align: u16,
 ) -> RoutedTextOutput {
+    route_single_line_text_for_style_with_ttf_search(
+        fonts,
+        raw_text,
+        style_font,
+        prefer_ttf_ascii,
+        codepage_enc,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+        true,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_single_line_text_for_style_with_ttf_search(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_font: &str,
+    prefer_ttf_ascii: bool,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+    collect_search: bool,
+) -> RoutedTextOutput {
     let block = decode_single_line_text_for_font(raw_text, style_font, codepage_enc);
     route_single_line_block_aligned(
         fonts,
@@ -1151,6 +1187,7 @@ pub fn route_single_line_text_for_style_with_ttf(
         horiz_align,
         vert_align,
         prefer_ttf_ascii,
+        collect_search,
     )
 }
 
@@ -1183,6 +1220,7 @@ pub fn route_single_line_text_aligned(
         horiz_align,
         vert_align,
         false,
+        true,
     )
 }
 
@@ -1205,6 +1243,42 @@ pub fn route_single_line_text_with_profile(
     horiz_align: u16,
     vert_align: u16,
 ) -> RoutedTextOutput {
+    route_single_line_text_with_profile_search(
+        fonts,
+        raw_text,
+        style_font,
+        style_input,
+        codepage_enc,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+        true,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_single_line_text_with_profile_search(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_font: &str,
+    style_input: &TextStyleInput<'_>,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+    collect_search: bool,
+) -> RoutedTextOutput {
     let block = decode_single_line_text_for_font(raw_text, style_font, codepage_enc);
     route_single_line_block_aligned_with_profile(
         fonts,
@@ -1218,6 +1292,7 @@ pub fn route_single_line_text_with_profile(
         horiz_align,
         vert_align,
         style_input,
+        collect_search,
     )
 }
 
@@ -1238,6 +1313,38 @@ pub fn route_literal_single_line_text_with_profile(
     oblique_rad: f64,
     horiz_align: u16,
     vert_align: u16,
+) -> RoutedTextOutput {
+    route_literal_single_line_text_with_profile_search(
+        fonts,
+        literal_text,
+        style_input,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+        true,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_literal_single_line_text_with_profile_search(
+    fonts: &TextFontResources,
+    literal_text: &str,
+    style_input: &TextStyleInput<'_>,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+    collect_search: bool,
 ) -> RoutedTextOutput {
     let block = DecodedTextBlock {
         paragraphs: vec![vec![DecodedTextSpan {
@@ -1260,6 +1367,7 @@ pub fn route_literal_single_line_text_with_profile(
         horiz_align,
         vert_align,
         style_input,
+        collect_search,
     )
 }
 
@@ -1276,6 +1384,7 @@ fn route_single_line_block_aligned(
     horiz_align: u16,
     vert_align: u16,
     prefer_ttf_ascii: bool,
+    collect_search: bool,
 ) -> RoutedTextOutput {
     let style_input = legacy_style_input(prefer_ttf_ascii);
     route_single_line_block_aligned_with_profile(
@@ -1290,6 +1399,7 @@ fn route_single_line_block_aligned(
         horiz_align,
         vert_align,
         &style_input,
+        collect_search,
     )
 }
 
@@ -1306,6 +1416,7 @@ fn route_single_line_block_aligned_with_profile(
     horiz_align: u16,
     vert_align: u16,
     style_input: &TextStyleInput<'_>,
+    collect_search: bool,
 ) -> RoutedTextOutput {
     let h0 = if height.is_finite() && height > 1.0e-6 {
         height
@@ -1384,6 +1495,7 @@ fn route_single_line_block_aligned_with_profile(
         oblique_rad,
         h_align,
         style_input,
+        collect_search,
     )
 }
 
@@ -1490,6 +1602,38 @@ pub fn route_mtext_with_profile(
     width_factor: f64,
     oblique_rad: f64,
     attachment: u16,
+) -> RoutedTextOutput {
+    route_mtext_with_profile_search(
+        fonts,
+        raw_text,
+        style_input,
+        line_spacing,
+        anchor,
+        height,
+        rect_width,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        attachment,
+        true,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn route_mtext_with_profile_search(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_input: &TextStyleInput<'_>,
+    line_spacing: CadMTextLineSpacing,
+    anchor: [f64; 2],
+    height: f64,
+    rect_width: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    attachment: u16,
+    collect_search: bool,
 ) -> RoutedTextOutput {
     let h0 = if height.is_finite() && height > 1.0e-6 {
         height
@@ -1653,6 +1797,7 @@ pub fn route_mtext_with_profile(
         oblique_rad,
         h_align,
         style_input,
+        collect_search,
     )
 }
 
@@ -1669,6 +1814,7 @@ fn route_decoded_block_grouped_with_profile(
     base_oblique_rad: f64,
     h_align: HorizAlign,
     style_input: &TextStyleInput<'_>,
+    collect_search: bool,
 ) -> RoutedTextOutput {
     let mut out = RoutedTextOutput::default();
     let h0 = if base_height.is_finite() && base_height > 1.0e-6 {
@@ -1698,7 +1844,7 @@ fn route_decoded_block_grouped_with_profile(
         let group_id = line_para_groups
             .and_then(|g| g.get(line_idx).copied())
             .unwrap_or(line_idx);
-        if active_group != Some(group_id) {
+        if collect_search && active_group != Some(group_id) {
             if !grouped_search_text.is_empty() {
                 debug_assert_eq!(
                     grouped_search_text.chars().count(),
@@ -1837,12 +1983,14 @@ fn route_decoded_block_grouped_with_profile(
                                 });
                             }
                             let step = glyph.advance * inner_h * eff_wf * resolved.latin_x_scale;
-                            para_search_text.push(ch);
-                            para_char_boxes.push(RoutedCharBox {
-                                origin: char_origin,
-                                adv_u: [dir_u[0] * step, dir_u[1] * step],
-                                height_v,
-                            });
+                            if collect_search {
+                                para_search_text.push(ch);
+                                para_char_boxes.push(RoutedCharBox {
+                                    origin: char_origin,
+                                    adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                    height_v,
+                                });
+                            }
                             inner_x += step;
                         }
                     } else {
@@ -1869,12 +2017,14 @@ fn route_decoded_block_grouped_with_profile(
                             color_aci_override: span.style.color_aci,
                         });
                         let step = adv_norm * ttf_h * eff_wf * x_scale;
-                        para_search_text.push(ch);
-                        para_char_boxes.push(RoutedCharBox {
-                            origin: char_origin,
-                            adv_u: [dir_u[0] * step, dir_u[1] * step],
-                            height_v: bv,
-                        });
+                        if collect_search {
+                            para_search_text.push(ch);
+                            para_char_boxes.push(RoutedCharBox {
+                                origin: char_origin,
+                                adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                height_v: bv,
+                            });
+                        }
                         inner_x += step;
                     }
                 }
@@ -1955,30 +2105,28 @@ fn route_decoded_block_grouped_with_profile(
                         } else {
                             0.5 * eff_h * eff_wf
                         };
-                        let char_origin = [
-                            anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
-                            anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
-                        ];
-                        para_search_text.push(' ');
-                        para_char_boxes.push(RoutedCharBox {
-                            origin: char_origin,
-                            adv_u: [dir_u[0] * step, dir_u[1] * step],
-                            height_v: if resolved.is_truetype {
-                                ttf_height_v
-                            } else {
-                                shx_height_v
-                            },
-                        });
+                        if collect_search {
+                            let char_origin = [
+                                anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
+                                anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
+                            ];
+                            para_search_text.push(' ');
+                            para_char_boxes.push(RoutedCharBox {
+                                origin: char_origin,
+                                adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                height_v: if resolved.is_truetype {
+                                    ttf_height_v
+                                } else {
+                                    shx_height_v
+                                },
+                            });
+                        }
                         cursor_x += step;
                         continue;
                     }
                     if ch.is_control() {
                         continue;
                     }
-                    let char_origin = [
-                        anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
-                        anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
-                    ];
                     if resolved.routes_to_shx(ch) {
                         flush_ttf(
                             &mut ttf_acc,
@@ -1991,12 +2139,18 @@ fn route_decoded_block_grouped_with_profile(
                             shx_state = ShxEvalState::default();
                             active_shx_ptr = None;
                             let step = BIGFONT_SPACE_ADVANCE_NORM * eff_h * eff_wf;
-                            para_search_text.push(ch);
-                            para_char_boxes.push(RoutedCharBox {
-                                origin: char_origin,
-                                adv_u: [dir_u[0] * step, dir_u[1] * step],
-                                height_v: shx_height_v,
-                            });
+                            if collect_search {
+                                let char_origin = [
+                                    anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
+                                    anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
+                                ];
+                                para_search_text.push(ch);
+                                para_char_boxes.push(RoutedCharBox {
+                                    origin: char_origin,
+                                    adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                    height_v: shx_height_v,
+                                });
+                            }
                             cursor_x += step;
                             continue;
                         }
@@ -2040,12 +2194,18 @@ fn route_decoded_block_grouped_with_profile(
                                 glyph.advance
                             };
                             let step = adv * eff_h * eff_wf * x_scale;
-                            para_search_text.push(ch);
-                            para_char_boxes.push(RoutedCharBox {
-                                origin: char_origin,
-                                adv_u: [dir_u[0] * step, dir_u[1] * step],
-                                height_v: shx_height_v,
-                            });
+                            if collect_search {
+                                let char_origin = [
+                                    anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
+                                    anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
+                                ];
+                                para_search_text.push(ch);
+                                para_char_boxes.push(RoutedCharBox {
+                                    origin: char_origin,
+                                    adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                    height_v: shx_height_v,
+                                });
+                            }
                             cursor_x += step;
                         }
                     } else {
@@ -2071,12 +2231,18 @@ fn route_decoded_block_grouped_with_profile(
                             fonts.ttf_char_advance_for_family(&resolved.canonical_family, ch);
                         ttf_adv_units += adv_norm;
                         let step = adv_norm * ttf_h * eff_wf * ch_x_scale;
-                        para_search_text.push(ch);
-                        para_char_boxes.push(RoutedCharBox {
-                            origin: char_origin,
-                            adv_u: [dir_u[0] * step, dir_u[1] * step],
-                            height_v: ttf_height_v,
-                        });
+                        if collect_search {
+                            let char_origin = [
+                                anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
+                                anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
+                            ];
+                            para_search_text.push(ch);
+                            para_char_boxes.push(RoutedCharBox {
+                                origin: char_origin,
+                                adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                height_v: ttf_height_v,
+                            });
+                        }
                         cursor_x += step;
                     }
                 }
@@ -2119,14 +2285,14 @@ fn route_decoded_block_grouped_with_profile(
             }
         }
 
-        if !para_search_text.is_empty() {
+        if collect_search && !para_search_text.is_empty() {
             debug_assert_eq!(para_search_text.chars().count(), para_char_boxes.len());
             grouped_search_text.push_str(&para_search_text);
             grouped_char_boxes.extend(para_char_boxes);
         }
     }
 
-    if !grouped_search_text.is_empty() {
+    if collect_search && !grouped_search_text.is_empty() {
         debug_assert_eq!(
             grouped_search_text.chars().count(),
             grouped_char_boxes.len()

@@ -48,6 +48,10 @@ webpki-roots = "=0.26.6"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zstd = "0.13"
 
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
