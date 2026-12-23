@@ -507,16 +507,25 @@ export class XCadClient {
    * `DELETE /api/v1/drawings/{doc_id}/revisions/{rev_id}`.
    * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`409`/`5xx`.
    */
-  async deleteRevision(docId: string, revId: string, signal?: AbortSignal): Promise<void> {
+  async deleteRevision(
+    docId: string,
+    revId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ): Promise<void> {
     this.assertActive();
     if (signal?.aborted) throw createAbortError();
+    const extraHeaders: Record<string, string> = { Accept: 'application/json' };
+    if (rollbackToken?.trim()) {
+      extraHeaders['X-XCad-Rollback-Token'] = rollbackToken.trim();
+    }
     const response = await this.fetchFn(
       this.resolveUrl(
         `/api/v1/drawings/${encodeURIComponent(docId)}/revisions/${encodeURIComponent(revId)}`,
       ),
       {
         method: 'DELETE',
-        headers: this.buildHeaders({ Accept: 'application/json' }),
+        headers: this.buildHeaders(extraHeaders),
         ...(signal ? { signal } : {}),
       },
     );
@@ -702,15 +711,26 @@ export class XCadClient {
    * `DELETE /api/v1/drawings/{doc_id}` rollback closure so unconfirmed staged drawings can still
    * be deleted under the original tenant's credentials even if `setAuthToken()` switches tenants.
    */
-  createDrawingRollbackDeleter(): (docId: string, signal?: AbortSignal) => Promise<void> {
+  createDrawingRollbackDeleter(): (
+    docId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ) => Promise<void> {
     this.assertActive();
     const fetchFn = this.fetchFn;
     const baseUrl = this.baseUrl;
-    const headers = this.buildHeaders({ Accept: 'application/json' });
-    return async (docId: string, signal?: AbortSignal): Promise<void> => {
+    const baseHeaders = this.buildHeaders({ Accept: 'application/json' });
+    return async (
+      docId: string,
+      signal?: AbortSignal,
+      rollbackToken?: string,
+    ): Promise<void> => {
       if (signal?.aborted) throw createAbortError();
       const path = `/api/v1/drawings/${encodeURIComponent(docId)}`;
       const url = `${baseUrl}${path}`;
+      const headers = rollbackToken?.trim()
+        ? { ...baseHeaders, 'X-XCad-Rollback-Token': rollbackToken.trim() }
+        : baseHeaders;
       const response = await fetchFn(url, {
         method: 'DELETE',
         headers,
@@ -732,14 +752,23 @@ export class XCadClient {
     docId: string,
     revId: string,
     signal?: AbortSignal,
+    rollbackToken?: string,
   ) => Promise<void> {
     this.assertActive();
     const fetchFn = this.fetchFn;
     const baseUrl = this.baseUrl;
-    const headers = this.buildHeaders({ Accept: 'application/json' });
-    return async (docId: string, revId: string, signal?: AbortSignal): Promise<void> => {
+    const baseHeaders = this.buildHeaders({ Accept: 'application/json' });
+    return async (
+      docId: string,
+      revId: string,
+      signal?: AbortSignal,
+      rollbackToken?: string,
+    ): Promise<void> => {
       if (signal?.aborted) throw createAbortError();
       const path = `/api/v1/drawings/${encodeURIComponent(docId)}/revisions/${encodeURIComponent(revId)}`;
+      const headers = rollbackToken?.trim()
+        ? { ...baseHeaders, 'X-XCad-Rollback-Token': rollbackToken.trim() }
+        : baseHeaders;
       const response = await fetchFn(`${baseUrl}${path}`, {
         method: 'DELETE',
         headers,
@@ -756,14 +785,22 @@ export class XCadClient {
    * Deletes a drawing via `DELETE /api/v1/drawings/{doc_id}`.
    * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`5xx`.
    */
-  async deleteDrawing(docId: string, signal?: AbortSignal): Promise<void> {
+  async deleteDrawing(
+    docId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ): Promise<void> {
     this.assertActive();
     if (signal?.aborted) throw createAbortError();
+    const extraHeaders: Record<string, string> = { Accept: 'application/json' };
+    if (rollbackToken?.trim()) {
+      extraHeaders['X-XCad-Rollback-Token'] = rollbackToken.trim();
+    }
     const response = await this.fetchFn(
       this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}`),
       {
         method: 'DELETE',
-        headers: this.buildHeaders({ Accept: 'application/json' }),
+        headers: this.buildHeaders(extraHeaders),
         ...(signal ? { signal } : {}),
       },
     );

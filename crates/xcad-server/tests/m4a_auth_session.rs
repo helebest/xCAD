@@ -61,7 +61,7 @@ async fn open_mode_session_rfc3986_headers_and_cors_allow_headers() {
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
             .and_then(|v| v.to_str().ok()),
         Some(
-            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear"
+            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear, X-XCad-Rollback-Token"
         )
     );
 
@@ -679,4 +679,399 @@ async fn orthogonal_8_plus_1_capabilities_authorization_matrix() {
         .await
         .unwrap();
     assert_eq!(metrics_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn staged_upload_rollback_token_works_without_drawing_delete_and_blocks_post_revision_doc_rollback(
+) {
+    let tmp = TempDir::new().unwrap();
+    let secret = b"xcad-rollback-e2e-test-secret-32bytes";
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.to_vec(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    let exp = now_unix_secs() + 3600;
+    let mint = |sub: &str, caps: Vec<Capability>| -> String {
+        issue_bearer_token_v2(
+            secret,
+            &BearerV2Claims {
+                sub: sub.to_string(),
+                display_name: sub.to_string(),
+                role_label: None,
+                capabilities: caps,
+                watermark_enforced: false,
+                doc_scope: None,
+            },
+            exp,
+        )
+        .unwrap()
+    };
+
+    let uploader_a = mint(
+        "uploader-a",
+        vec![Capability::DrawingRead, Capability::DrawingUpload],
+    );
+    let uploader_b = mint(
+        "uploader-b",
+        vec![Capability::DrawingRead, Capability::DrawingUpload],
+    );
+
+    let boundary = "XCadRollbackBoundary";
+    let make_body = |filename: &str| {
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/dxf\r\n\r\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n10.0\n21\n0.0\n0\nENDSEC\n0\nEOF\n\r\n--{boundary}--\r\n"
+        )
+    };
+
+    // 1. Uploader A stages doc1 -> receives rollbackToken.
+    let up1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(make_body("stage1.dxf")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::CREATED);
+    let up1_json: Value =
+        serde_json::from_slice(&to_bytes(up1.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    let doc1 = up1_json["docId"].as_str().unwrap().to_string();
+    let doc1_rb = up1_json["rollbackToken"].as_str().unwrap().to_string();
+
+    // Without rollback token -> 403.
+    let no_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc1}"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_tok.status(), StatusCode::FORBIDDEN);
+
+    // Different user trying to use uploader A's rollback token -> 403.
+    let wrong_user = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc1}"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_b}"))
+                .header("x-xcad-rollback-token", &doc1_rb)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_user.status(), StatusCode::FORBIDDEN);
+
+    // Uploader A rolls back doc1 with valid rollbackToken -> 204.
+    let rb_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc1}"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .header("x-xcad-rollback-token", &doc1_rb)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb_ok.status(), StatusCode::NO_CONTENT);
+
+    // 2. Uploader A stages doc2, then stages a V2 revision on doc2.
+    let up2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(make_body("stage2.dxf")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::CREATED);
+    let up2_json: Value =
+        serde_json::from_slice(&to_bytes(up2.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    let doc2 = up2_json["docId"].as_str().unwrap().to_string();
+    let doc2_rb = up2_json["rollbackToken"].as_str().unwrap().to_string();
+
+    let up_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc2}/revisions"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(make_body("stage2_v2.dxf")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_rev.status(), StatusCode::CREATED);
+    let up_rev_json: Value =
+        serde_json::from_slice(&to_bytes(up_rev.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    let rev2_id = up_rev_json["revId"].as_str().unwrap().to_string();
+    let rev2_rb = up_rev_json["rollbackToken"].as_str().unwrap().to_string();
+
+    // Rolling back the entire doc2 after V2 exists is blocked with 409 Conflict!
+    let doc_rb_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc2}"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .header("x-xcad-rollback-token", &doc2_rb)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc_rb_blocked.status(), StatusCode::CONFLICT);
+
+    // Deleting V2 without rollback token -> 403.
+    let rev_no_tok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc2}/revisions/{rev2_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_no_tok.status(), StatusCode::FORBIDDEN);
+
+    // Deleting V2 with its own revision rollbackToken -> 204!
+    let rev_rb_ok = app
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc2}/revisions/{rev2_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {uploader_a}"))
+                .header("x-xcad-rollback-token", &rev2_rb)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_rb_ok.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn annotation_create_only_cannot_clear_or_overwrite_archived_snapshot() {
+    let tmp = TempDir::new().unwrap();
+    let secret = b"xcad-snapshot-patch-secret-32bytes!!!";
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.to_vec(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    let exp = now_unix_secs() + 3600;
+    let mint = |sub: &str, caps: Vec<Capability>| -> String {
+        issue_bearer_token_v2(
+            secret,
+            &BearerV2Claims {
+                sub: sub.to_string(),
+                display_name: sub.to_string(),
+                role_label: None,
+                capabilities: caps,
+                watermark_enforced: false,
+                doc_scope: None,
+            },
+            exp,
+        )
+        .unwrap()
+    };
+
+    let upload_tok = mint("uploader", vec![Capability::DrawingUpload]);
+    let create_only_tok = mint(
+        "creator",
+        vec![Capability::DrawingRead, Capability::AnnotationCreate],
+    );
+
+    let boundary = "XCadSnapBoundary";
+    let dxf_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"snap.dxf\"\r\nContent-Type: application/dxf\r\n\r\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n10.0\n21\n0.0\n0\nENDSEC\n0\nEOF\n\r\n--{boundary}--\r\n"
+    );
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {upload_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(dxf_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let up_json: Value =
+        serde_json::from_slice(&to_bytes(up.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    let doc_id = up_json["docId"].as_str().unwrap().to_string();
+    let rev_id = up_json["revId"].as_str().unwrap().to_string();
+
+    // Create two tiny PNG snapshots under doc_id.
+    let make_png = |pixel: u8| -> Vec<u8> {
+        let mut img = image::RgbaImage::new(2, 2);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([pixel, 128, 64, 255]);
+        }
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    };
+
+    let mut snap_hashes = Vec::new();
+    for px in [10u8, 220u8] {
+        let snap_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/v1/drawings/{doc_id}/snapshots"))
+                    .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(make_png(px)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_res.status(), StatusCode::CREATED);
+        let sj: Value =
+            serde_json::from_slice(&to_bytes(snap_res.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        snap_hashes.push(sj["snapshotHashHex"].as_str().unwrap().to_string());
+    }
+
+    // Create annotation without snapshotHashHex.
+    let ann_body = serde_json::json!({
+        "revId": rev_id,
+        "layoutName": "Model",
+        "kind": "text",
+        "anchorWcs": [5.0, 5.0],
+        "geometry": { "params": [0.0, 0.0, 10.0, 10.0, 0.0] },
+        "style": {},
+        "contentText": "initial"
+    })
+    .to_string();
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ann_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let ann_json: Value =
+        serde_json::from_slice(&to_bytes(create_res.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    let ann_id = ann_json["annotationId"].as_str().unwrap().to_string();
+
+    // 1) Initial snapshot attachment on own annotation (existing.snapshot_hash64 == None) -> 200 OK.
+    let attach_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "baseRev": 1,
+                        "patch": { "snapshotHashHex": snap_hashes[0] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(attach_ok.status(), StatusCode::OK);
+
+    // 2) Trying to overwrite already-archived snapshot with another snapshot -> 403 Forbidden.
+    let overwrite_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "baseRev": 2,
+                        "patch": { "snapshotHashHex": snap_hashes[1] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overwrite_denied.status(), StatusCode::FORBIDDEN);
+
+    // 3) Trying to clear already-archived snapshot (null / "") -> 403 Forbidden.
+    let clear_denied = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "baseRev": 2,
+                        "patch": { "snapshotHashHex": null }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_denied.status(), StatusCode::FORBIDDEN);
 }

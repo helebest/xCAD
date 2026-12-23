@@ -504,20 +504,31 @@ describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
     delClient.dispose();
 
     // createRevisionRollbackDeleter snapshots tenant auth headers across setAuthToken() + dispose()
-    const capturedAuthHeaders: string[] = [];
+    // and forwards X-XCad-Rollback-Token when provided.
+    const capturedHeaders: Array<{ auth: string; rollback: string | null }> = [];
     const tenantClient = new XCadClient({
       baseUrl: 'https://cad.example.com',
       authToken: 'tenant-a-token',
       fetchImpl: async (_input, init) => {
         const hdrs = new Headers(init?.headers);
-        capturedAuthHeaders.push(hdrs.get('Authorization') ?? '');
+        capturedHeaders.push({
+          auth: hdrs.get('Authorization') ?? '',
+          rollback: hdrs.get('X-XCad-Rollback-Token'),
+        });
         return new Response(null, { status: 204 });
       },
     });
+    const rollbackDoc = tenantClient.createDrawingRollbackDeleter();
     const rollbackRev = tenantClient.createRevisionRollbackDeleter();
     tenantClient.setAuthToken('tenant-b-token');
     tenantClient.dispose();
-    await expect(rollbackRev('doc-rev', 'rev-staged')).resolves.toBeUndefined();
-    expect(capturedAuthHeaders).toEqual(['Bearer tenant-a-token']);
+    await expect(rollbackDoc('doc-staged', undefined, 'rb1.doc-tok')).resolves.toBeUndefined();
+    await expect(
+      rollbackRev('doc-rev', 'rev-staged', undefined, 'rb1.rev-tok'),
+    ).resolves.toBeUndefined();
+    expect(capturedHeaders).toEqual([
+      { auth: 'Bearer tenant-a-token', rollback: 'rb1.doc-tok' },
+      { auth: 'Bearer tenant-a-token', rollback: 'rb1.rev-tok' },
+    ]);
   });
 });

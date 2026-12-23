@@ -475,4 +475,47 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
       mgr.dispose();
     }
   });
+
+  it('peekUndo and peekRedo report exact resulting server mutation and author without mutating stacks', () => {
+    const mgr = new MarkupSessionManager();
+    try {
+      mgr.setActiveSceneScope('doc-peek:Model');
+      expect(mgr.peekUndo()).toBeNull();
+      expect(mgr.peekRedo()).toBeNull();
+
+      const item = createLocalAnnotation({
+        annotationId: 'ann-peek-1',
+        docId: 'doc-peek',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 0, 10, 0],
+        authorSub: 'author-a',
+      });
+      // Creating an item means undo -> delete, redo -> create
+      mgr.upsert(item, true);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'delete', authorSub: 'author-a' });
+      expect(mgr.canUndo()).toBe(true);
+      mgr.undo();
+      expect(mgr.peekUndo()).toBeNull();
+      expect(mgr.peekRedo()).toEqual({ opKind: 'create', authorSub: 'author-a' });
+      const recreated = mgr.redo();
+      expect(recreated?.kind).toBe('create');
+      const liveId = recreated?.kind === 'create' ? recreated.item.annotationId : '';
+
+      // Updating an item means both undo and redo -> update
+      const liveItem = mgr.get(liveId)!;
+      mgr.upsert({ ...liveItem, contentText: 'edited' }, true);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'update', authorSub: 'author-a' });
+      mgr.undo();
+      expect(mgr.peekRedo()).toEqual({ opKind: 'update', authorSub: 'author-a' });
+
+      // Deleting an item means undo -> create, redo -> delete
+      mgr.remove(liveId, true);
+      expect(mgr.peekUndo()).toEqual({ opKind: 'create', authorSub: 'author-a' });
+      mgr.undo();
+      expect(mgr.peekRedo()).toEqual({ opKind: 'delete', authorSub: 'author-a' });
+    } finally {
+      mgr.dispose();
+    }
+  });
 });

@@ -300,4 +300,149 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
     expect(fullWrap.find('[data-testid="empty-open-btn"]').exists()).toBe(true);
     fullWrap.unmount();
   });
+
+  it('fails closed on pre-token Bearer bootstrap and enforces drawing:export + drawing:read revocation on embed bridge', async () => {
+    // 1. Pre-token Bearer bootstrap: getEmbedConfig returns bearer, getSession rejects 401 -> UI fails closed (0 caps)
+    let currentCaps: readonly XCadCapability[] = ['drawing:read'];
+    const fetchedUrls: string[] = [];
+    const bearerClient = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        fetchedUrls.push(`${init?.method ?? 'GET'} ${url} [${new Headers(init?.headers).get('Authorization') ?? ''}]`);
+        const headers = new Headers(init?.headers);
+        const auth = headers.get('Authorization') ?? '';
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/embed/config')) {
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              watermarkEnforced: false,
+              embedAllowedOrigins: [window.location.origin],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/session')) {
+          if (!auth.startsWith('Bearer ')) {
+            return new Response(JSON.stringify({ error: 'unauthorized' }), {
+              status: 401,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              user: {
+                sub: 'embed-user',
+                displayName: '审图员',
+                roleLabel: null,
+                capabilities: [...currentCaps],
+              },
+              watermarkEnforced: false,
+              docScope: null,
+              embedAllowedOrigins: [window.location.origin],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    const appWrap = mount(App, {
+      props: { client: bearerClient, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    // Before xcad:init delivers a token, upload/export controls MUST be hidden (fail-closed)
+    expect(appWrap.find('[data-testid="empty-open-btn"]').exists()).toBe(false);
+    await appWrap.get('[data-testid="nav-tab-library"]').trigger('click');
+    await flushPromises();
+    expect(appWrap.find('[data-testid="btn-add-drawing"]').exists()).toBe(false);
+
+    // 2. Deliver xcad:init with drawing:read ONLY (no drawing:export) and invoke xcad:captureViewport
+    const responses: Array<Record<string, unknown>> = [];
+    const origParentDesc = Object.getOwnPropertyDescriptor(window, 'parent');
+    const fakeParent = {
+      postMessage: (msg: unknown) => {
+        if (msg && typeof msg === 'object') {
+          responses.push(msg as Record<string, unknown>);
+        }
+      },
+    } as unknown as Window;
+    Object.defineProperty(window, 'parent', { value: fakeParent, configurable: true });
+
+    try {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: fakeParent,
+          data: {
+            type: 'xcad:init',
+            requestId: 'req-init-1',
+            payload: { bearerToken: 'tok-read-only' },
+          },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(fetchedUrls.some((u) => u.includes('/api/v1/session') && u.includes('tok-read-only'))).toBe(true);
+        expect(responses).toContainEqual(
+          expect.objectContaining({ requestId: 'req-init-1', ok: true }),
+        );
+      });
+
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: fakeParent,
+          data: {
+            type: 'xcad:captureViewport',
+            requestId: 'req-cap-1',
+            payload: {},
+          },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(responses).toContainEqual(expect.objectContaining({ requestId: 'req-cap-1' }));
+      });
+      const capResp = responses.find((r) => r.requestId === 'req-cap-1');
+      expect(capResp?.ok).toBe(false);
+      expect(String(capResp?.error ?? '')).toContain('drawing:export');
+
+      // 3. Swap to token with drawing:read REVOKED (same sub & docScope) -> succeeds and keeps UI fail-closed
+      currentCaps = [];
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: fakeParent,
+          data: {
+            type: 'xcad:init',
+            requestId: 'req-init-2',
+            payload: { bearerToken: 'tok-no-read' },
+          },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(responses).toContainEqual(
+          expect.objectContaining({ requestId: 'req-init-2', ok: true }),
+        );
+      });
+      expect(appWrap.find('[data-testid="btn-add-drawing"]').exists()).toBe(false);
+    } finally {
+      if (origParentDesc) {
+        Object.defineProperty(window, 'parent', origParentDesc);
+      }
+      appWrap.unmount();
+      bearerClient.dispose();
+    }
+  });
 });

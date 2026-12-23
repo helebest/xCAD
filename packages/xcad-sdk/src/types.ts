@@ -64,6 +64,7 @@ export interface DrawingDetailDto {
   rasterBindings?: Record<string, string>;
   fileSizeBytes?: number | null;
   thumbnailUrl?: string | null;
+  rollbackToken?: string;
 }
 
 export interface RevisionSummaryDto {

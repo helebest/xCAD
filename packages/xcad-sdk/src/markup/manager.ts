@@ -709,6 +709,52 @@ export class MarkupSessionManager {
     return (this.historyByScope.get(this.activeScopeKey)?.redo.length ?? 0) > 0;
   }
 
+  /**
+   * Peeks the resulting server mutation (`create` | `delete` | `update`) and annotation author
+   * for the top undo entry in the active scene scope without mutating stacks.
+   */
+  peekUndo(): { opKind: 'create' | 'delete' | 'update'; authorSub: string } | null {
+    const stack = this.historyByScope.get(this.activeScopeKey)?.undo;
+    if (!stack || stack.length === 0) return null;
+    const rec = stack[stack.length - 1]!;
+    if (rec.kind === 'update') {
+      const current = this.items.get(rec.annotationId);
+      if (!current) return null;
+      return { opKind: 'update', authorSub: current.authorSub };
+    }
+    if (rec.kind === 'create' && rec.afterItem) {
+      const target = this.items.get(rec.annotationId) ?? rec.afterItem;
+      return { opKind: 'delete', authorSub: target.authorSub };
+    }
+    if (rec.kind === 'delete' && rec.beforeItem) {
+      return { opKind: 'create', authorSub: rec.beforeItem.authorSub };
+    }
+    return null;
+  }
+
+  /**
+   * Peeks the resulting server mutation (`create` | `delete` | `update`) and annotation author
+   * for the top redo entry in the active scene scope without mutating stacks.
+   */
+  peekRedo(): { opKind: 'create' | 'delete' | 'update'; authorSub: string } | null {
+    const stack = this.historyByScope.get(this.activeScopeKey)?.redo;
+    if (!stack || stack.length === 0) return null;
+    const rec = stack[stack.length - 1]!;
+    if (rec.kind === 'update') {
+      const current = this.items.get(rec.annotationId);
+      if (!current) return null;
+      return { opKind: 'update', authorSub: current.authorSub };
+    }
+    if (rec.kind === 'create' && rec.afterItem) {
+      return { opKind: 'create', authorSub: rec.afterItem.authorSub };
+    }
+    if (rec.kind === 'delete' && rec.beforeItem) {
+      const target = this.items.get(rec.annotationId) ?? rec.beforeItem;
+      return { opKind: 'delete', authorSub: target.authorSub };
+    }
+    return null;
+  }
+
   private mintRecreatedLocalId(): string {
     this.recreateLocalSeq += 1;
     return `local-ann-r-${Date.now()}-${this.recreateLocalSeq}`;

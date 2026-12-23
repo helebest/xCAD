@@ -459,8 +459,17 @@ let libraryFetchSeq = 0;
 let embedSessionEpoch = 0;
 let embedAuthTransitionPromise: Promise<void> | null = null;
 let uploadDialogSessionEpoch = 0;
-let activeUploadSessionDeleter: ((docId: string) => Promise<void>) | null = null;
-let activeRevisionRollbackDeleter: ((docId: string, revId: string) => Promise<void>) | null = null;
+let activeUploadSessionDeleter:
+  | ((docId: string, signal?: AbortSignal, rollbackToken?: string) => Promise<void>)
+  | null = null;
+let activeRevisionRollbackDeleter:
+  | ((
+      docId: string,
+      revId: string,
+      signal?: AbortSignal,
+      rollbackToken?: string,
+    ) => Promise<void>)
+  | null = null;
 const stagedDocDeleterByDocId = new Map<string, (docId: string) => Promise<void>>();
 const stagedRevDeleterByKey = new Map<string, (docId: string, revId: string) => Promise<void>>();
 const stagedRevisionThumbBlobByKey = new Map<string, Blob>();
@@ -474,11 +483,17 @@ type XCadClientWithRevisionCompat = XCadClient & {
     companionImages?: readonly CompanionImageUpload[],
     options?: UploadDrawingOptions,
   ) => Promise<DrawingDetailWithSize>;
-  deleteRevision?: (docId: string, revId: string, signal?: AbortSignal) => Promise<void>;
+  deleteRevision?: (
+    docId: string,
+    revId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ) => Promise<void>;
   createRevisionRollbackDeleter?: () => (
     docId: string,
     revId: string,
     signal?: AbortSignal,
+    rollbackToken?: string,
   ) => Promise<void>;
 };
 
@@ -1970,14 +1985,27 @@ const hasMarkupDraft = computed<boolean>(
     markupPendingReviewRegion.value !== null,
 );
 
+function canPerformMarkupHistoryMutation(
+  peek: { opKind: 'create' | 'delete' | 'update'; authorSub: string } | null,
+): boolean {
+  if (!peek) return false;
+  if (peek.opKind === 'create') {
+    return canCreateAnnotation.value;
+  }
+  return (
+    canManageAnnotation.value ||
+    (canReplyAnnotation.value && peek.authorSub === reviewerSub.value)
+  );
+}
+
 const markupCanUndo = computed<boolean>(() => {
   void markupVersion.value;
-  return !markupSyncInFlight.value && markupManager.canUndo();
+  return !markupSyncInFlight.value && canPerformMarkupHistoryMutation(markupManager.peekUndo());
 });
 
 const markupCanRedo = computed<boolean>(() => {
   void markupVersion.value;
-  return !markupSyncInFlight.value && markupManager.canRedo();
+  return !markupSyncInFlight.value && canPerformMarkupHistoryMutation(markupManager.peekRedo());
 });
 
 function currentMarkupWorldScale(): number {
@@ -3788,8 +3816,8 @@ function handleConfirmClearAllMarkups(): void {
 
 function handleMarkupUndo(): void {
   if (
-    !(canCreateAnnotation.value || canReplyAnnotation.value || canManageAnnotation.value) ||
-    markupSyncInFlight.value
+    markupSyncInFlight.value ||
+    !canPerformMarkupHistoryMutation(markupManager.peekUndo())
   ) {
     return;
   }
@@ -3813,8 +3841,8 @@ function handleMarkupUndo(): void {
 
 function handleMarkupRedo(): void {
   if (
-    !(canCreateAnnotation.value || canReplyAnnotation.value || canManageAnnotation.value) ||
-    markupSyncInFlight.value
+    markupSyncInFlight.value ||
+    !canPerformMarkupHistoryMutation(markupManager.peekRedo())
   ) {
     return;
   }
@@ -7878,11 +7906,13 @@ watch(displaySettingsMode, (mode, prevMode) => {
 });
 
 function triggerFileDialog(forCompare: unknown = false): void {
+  if (!canUploadDrawing.value) return;
   pendingCompareFileOpen = forCompare === true;
   fileInputRef.value?.click();
 }
 
 function triggerCompanionUpload(docId: string): void {
+  if (!canUploadDrawing.value) return;
   companionTargetDocId.value = docId;
   companionFileInputRef.value?.click();
 }
@@ -7893,7 +7923,7 @@ async function handleFileInputChange(ev: Event): Promise<void> {
   const input = ev.target as HTMLInputElement;
   const files = input.files ? Array.from(input.files) : [];
   input.value = '';
-  if (files.length === 0) return;
+  if (!canUploadDrawing.value || files.length === 0) return;
   await uploadFileBatch(files, { forCompare });
 }
 
@@ -7903,7 +7933,7 @@ async function handleCompanionFileChange(ev: Event): Promise<void> {
   input.value = '';
   const targetDocId = companionTargetDocId.value ?? activeDocId.value;
   companionTargetDocId.value = null;
-  if (!targetDocId || files.length === 0) return;
+  if (!canUploadDrawing.value || !targetDocId || files.length === 0) return;
   await uploadMissingImagesForDoc(targetDocId, files);
 }
 
@@ -8907,7 +8937,11 @@ async function refreshLibraryDrawings(): Promise<void> {
   }
 }
 
-function captureUploadRollbackDeleter(): (docId: string) => Promise<void> {
+function captureUploadRollbackDeleter(): (
+  docId: string,
+  signal?: AbortSignal,
+  rollbackToken?: string,
+) => Promise<void> {
   if (
     !client.isDisposed() &&
     typeof (client as { createDrawingRollbackDeleter?: unknown }).createDrawingRollbackDeleter ===
@@ -8917,7 +8951,11 @@ function captureUploadRollbackDeleter(): (docId: string) => Promise<void> {
   }
   const capturedToken =
     typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
-  return async (docId: string): Promise<void> => {
+  return async (
+    docId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ): Promise<void> => {
     if (client.isDisposed() || typeof client.deleteDrawing !== 'function') {
       throw new Error('XCadClient unavailable for staged drawing rollback');
     }
@@ -8926,18 +8964,28 @@ function captureUploadRollbackDeleter(): (docId: string) => Promise<void> {
     if (capturedToken !== currentToken) {
       throw new Error('Refusing cross-tenant rollback without isolated credentials');
     }
-    await client.deleteDrawing(docId);
+    await client.deleteDrawing(docId, signal, rollbackToken);
   };
 }
 
-function captureRevisionRollbackDeleter(): (docId: string, revId: string) => Promise<void> {
+function captureRevisionRollbackDeleter(): (
+  docId: string,
+  revId: string,
+  signal?: AbortSignal,
+  rollbackToken?: string,
+) => Promise<void> {
   const compatClient = client as XCadClientWithRevisionCompat;
   if (!client.isDisposed() && typeof compatClient.createRevisionRollbackDeleter === 'function') {
     return compatClient.createRevisionRollbackDeleter();
   }
   const capturedToken =
     typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
-  return async (docId: string, revId: string): Promise<void> => {
+  return async (
+    docId: string,
+    revId: string,
+    signal?: AbortSignal,
+    rollbackToken?: string,
+  ): Promise<void> => {
     if (client.isDisposed()) {
       throw new Error('XCadClient unavailable for staged revision rollback');
     }
@@ -8948,7 +8996,7 @@ function captureRevisionRollbackDeleter(): (docId: string, revId: string) => Pro
     }
     const runtimeClient = client as XCadClientWithRevisionCompat;
     if (typeof runtimeClient.deleteRevision === 'function') {
-      await runtimeClient.deleteRevision(docId, revId);
+      await runtimeClient.deleteRevision(docId, revId, signal, rollbackToken);
     }
   };
 }
@@ -8994,8 +9042,11 @@ async function handleUploadSingleFromDialog(
         : undefined,
     );
     const revKey = makeDocRevKey(detail.docId, detail.revId);
+    const revRollbackToken = detail.rollbackToken;
+    const boundRevRollbackDeleter = (id: string, rid: string): Promise<void> =>
+      revRollbackDeleter(id, rid, undefined, revRollbackToken);
     if (detail.docId && detail.revId) {
-      stagedRevDeleterByKey.set(revKey, revRollbackDeleter);
+      stagedRevDeleterByKey.set(revKey, boundRevRollbackDeleter);
     }
     if (file.size > 0) {
       stagedFileSizeByDocRevKey.set(revKey, file.size);
@@ -9007,7 +9058,7 @@ async function handleUploadSingleFromDialog(
       stagedRevisionThumbBlobByKey.delete(revKey);
       stagedFileSizeByDocRevKey.delete(revKey);
       if (detail.docId && detail.revId) {
-        void revRollbackDeleter(detail.docId, detail.revId)
+        void boundRevRollbackDeleter(detail.docId, detail.revId)
           .then(() => {
             stagedRevDeleterByKey.delete(revKey);
           })
@@ -9090,14 +9141,17 @@ async function handleUploadSingleFromDialog(
       detail = { ...detail, fileSizeBytes: file.size };
     }
   }
+  const docRollbackToken = detail.rollbackToken;
+  const boundDocRollbackDeleter = (id: string): Promise<void> =>
+    rollbackDeleter(id, undefined, docRollbackToken);
   if (detail.docId) {
-    stagedDocDeleterByDocId.set(detail.docId, rollbackDeleter);
+    stagedDocDeleterByDocId.set(detail.docId, boundDocRollbackDeleter);
   }
   if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
     stagedFileSizeByDocRevKey.delete(revKey);
     if (detail.docId) {
       stagedUploadedThumbUrlByDocId.delete(detail.docId);
-      void rollbackDeleter(detail.docId)
+      void boundDocRollbackDeleter(detail.docId)
         .then(() => {
           stagedDocDeleterByDocId.delete(detail.docId);
         })
@@ -10742,6 +10796,9 @@ function createOverlayCaptureCallbacks(
 async function handleCapturePrintPreview(
   req: PrintExportRequest,
 ): Promise<PrintExportPreviewResult> {
+  if (!canExportDrawing.value) {
+    throw new Error('Current session lacks drawing:export capability');
+  }
   if (!viewer || viewer.isDisposed()) {
     throw new Error('渲染引擎尚未就绪');
   }
@@ -10829,6 +10886,7 @@ async function handleSerializedEmbedInit(
     let session: Awaited<ReturnType<typeof client.getSession>>;
     let subChanged = false;
     let scopeChanged = false;
+    let readRevoked = false;
     let tenantSwitched = false;
     try {
       client.setAuthToken(payload.bearerToken);
@@ -10846,7 +10904,21 @@ async function handleSerializedEmbedInit(
         );
         applySessionMetadata(session);
         initOrUpdateEmbedBridge();
-        if (subChanged || scopeChanged) {
+        readRevoked = !sessionCapabilities.value.has('drawing:read');
+        if (!canUploadDrawing.value) {
+          uploadDialogOpen.value = false;
+          uploadTargetDrawing.value = null;
+        }
+        if (!canExportDrawing.value) {
+          printDialogOpen.value = false;
+          printCropActive.value = false;
+          printCropRect.value = null;
+          printCropPointerId = null;
+        }
+        if (!canManageAnnotation.value) {
+          clearMarkupsDialogOpen.value = false;
+        }
+        if (subChanged || scopeChanged || readRevoked) {
           tenantSwitched = true;
           // Always invalidate any in-flight openDrawingById/loadLayout/uploads and clear tenant library caches
           // from the prior session, even when no tabs have mounted yet.
@@ -10900,10 +10972,10 @@ async function handleSerializedEmbedInit(
       collabClient = null;
       initCollabClient();
       const activeCollab = collabClient as CollabRoomClient | null;
-      if (!subChanged && !scopeChanged && activeDocId.value) {
+      if (!subChanged && !scopeChanged && !readRevoked && activeDocId.value) {
         activeCollab?.connect(activeDocId.value, activeLayoutName.value);
       }
-      if (tenantSwitched && !payload.docId && activeView.value === 'library') {
+      if (tenantSwitched && !readRevoked && !payload.docId && activeView.value === 'library') {
         void refreshLibraryDrawings();
       }
     }
@@ -11022,6 +11094,9 @@ function initOrUpdateEmbedBridge(): void {
         return viewer && !viewer.isDisposed() ? viewer.getWatermark() : null;
       },
       onCaptureViewport: async ({ options }) => {
+        if (!canExportDrawing.value) {
+          throw new Error('Current session lacks drawing:export capability');
+        }
         if (!viewer || viewer.isDisposed()) {
           throw new Error('Viewer is not ready');
         }
@@ -11536,6 +11611,9 @@ onMounted(() => {
         if (!componentUnmounted && !client.isDisposed()) {
           policyVerified = true;
           authMode.value = embedCfg.authMode;
+          if (embedCfg.authMode === 'bearer') {
+            sessionCapabilities.value = new Set();
+          }
           if (embedCfg.watermarkEnforced) {
             watermarkEnforced.value = true;
             watermarkEnabled.value = true;
@@ -12066,6 +12144,7 @@ onUnmounted(() => {
         缺失 {{ activeMissingImages.length }} 张关联光栅图（{{ activeMissingImages.slice(0, 2).join('、') }}）
       </span>
       <Button
+        v-if="canUploadDrawing"
         variant="outline"
         size="sm"
         class="min-h-6 px-2 py-0.5 bg-surface-hover font-medium hover:bg-accent hover:text-accent-foreground"

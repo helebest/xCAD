@@ -1663,7 +1663,7 @@ pub(crate) async fn patch_annotation_handler(
         || body.patch.assignee.is_some()
         || snapshot_hash64.is_some()
         || attachments_json.is_some();
-    let snapshot_only_non_status = snapshot_hash64.is_some()
+    let sets_snapshot_only_non_status = matches!(snapshot_hash64, Some(Some(_)))
         && body.patch.geometry.is_none()
         && body.patch.anchor.is_none()
         && body.patch.entity_bbox_wcs.is_none()
@@ -1735,10 +1735,12 @@ pub(crate) async fn patch_annotation_handler(
                 .get_annotation_raw(&doc_c, &ann_c)
                 .map_err(|e| map_storage_err(e, "failed checking annotation permissions"))?
             {
+                let initial_snapshot_attach_only =
+                    sets_snapshot_only_non_status && existing.snapshot_hash64.is_none();
                 if !id_clone.can_patch_annotation(
                     &existing.author_sub,
                     edits_non_status,
-                    snapshot_only_non_status,
+                    initial_snapshot_attach_only,
                     status_ref.as_deref(),
                 ) {
                     return Err(AuthError::ForbiddenCapability.into());

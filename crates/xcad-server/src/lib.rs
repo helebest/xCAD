@@ -955,6 +955,8 @@ pub struct DrawingDetailDto {
     pub file_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1218,6 +1220,7 @@ fn build_drawing_detail_dto(
         raster_bindings,
         file_size_bytes,
         thumbnail_url,
+        rollback_token: None,
     })
 }
 
@@ -1839,11 +1842,11 @@ async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> 
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         if is_conversion_route {
             HeaderValue::from_static(
-                "Authorization, Content-Type, If-None-Match, Range, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear",
+                "Authorization, Content-Type, If-None-Match, Range, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear, X-XCad-Rollback-Token",
             )
         } else {
             HeaderValue::from_static(
-                "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear",
+                "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear, X-XCad-Rollback-Token",
             )
         },
     );
@@ -2049,7 +2052,7 @@ async fn upload_drawing_handler(
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
-    ingest_drawing_multipart(state, None, multipart).await
+    ingest_drawing_multipart(state, identity, None, multipart).await
 }
 
 async fn upload_revision_handler(
@@ -2062,11 +2065,12 @@ async fn upload_revision_handler(
     if !identity.can_upload_drawing() {
         return Err(AuthError::ForbiddenCapability.into());
     }
-    ingest_drawing_multipart(state, Some(doc_id), multipart).await
+    ingest_drawing_multipart(state, identity, Some(doc_id), multipart).await
 }
 
 async fn ingest_drawing_multipart(
     state: AppState,
+    identity: SessionIdentity,
     existing_doc_id: Option<String>,
     mut multipart: Multipart,
 ) -> Result<Response, ApiError> {
@@ -2465,6 +2469,7 @@ async fn ingest_drawing_multipart(
                                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
                                     file_size_bytes: Some(total_bytes),
                                     thumbnail_url,
+                                    rollback_token: None,
                                 },
                                 bg_tiles,
                                 bg_search,
@@ -2881,6 +2886,7 @@ async fn ingest_drawing_multipart(
                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
                     file_size_bytes: Some(total_bytes),
                     thumbnail_url,
+                    rollback_token: None,
                 };
 
                 let st_hdr = format!(
@@ -2922,10 +2928,19 @@ async fn ingest_drawing_multipart(
             );
         }
 
-        Ok::<(DrawingDetailDto, String), ApiError>((
-            commit_result.detail,
-            commit_result.server_timing,
-        ))
+        let mut final_detail = commit_result.detail;
+        let rollback_rev_id = if existing_doc_id.is_some() {
+            final_detail.rev_id.as_deref()
+        } else {
+            None
+        };
+        final_detail.rollback_token = state_for_commit.auth_mode.issue_upload_rollback_token(
+            &identity.sub,
+            &final_detail.doc_id,
+            rollback_rev_id,
+        );
+
+        Ok::<(DrawingDetailDto, String), ApiError>((final_detail, commit_result.server_timing))
     })
     .await
     .map_err(|e| ApiError::internal(format!("upload commit supervisor failed: {e}")))??;
@@ -3748,24 +3763,78 @@ async fn list_drawings_handler(
     Ok(Json(dtos))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RollbackTokenQuery {
+    rollback_token: Option<String>,
+}
+
+fn extract_rollback_token(headers: &HeaderMap, query: &RollbackTokenQuery) -> Option<String> {
+    if let Some(hdr) = headers
+        .get("x-xcad-rollback-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(hdr.to_string());
+    }
+    query
+        .rollback_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 async fn delete_drawing_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath(doc_id): AxumPath<String>,
+    Query(query): Query<RollbackTokenQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_delete_drawing() {
-        return Err(AuthError::ForbiddenCapability.into());
-    }
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
+    let rollback_authorized = if identity.can_delete_drawing() {
+        false
+    } else if identity.can_upload_drawing() {
+        let valid_rollback = extract_rollback_token(&headers, &query).is_some_and(|tok| {
+            state
+                .auth_mode
+                .verify_upload_rollback_token(&tok, &identity.sub, &doc_id, None)
+        });
+        if !valid_rollback {
+            return Err(AuthError::ForbiddenCapability.into());
+        }
+        true
+    } else {
+        return Err(AuthError::ForbiddenCapability.into());
+    };
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
-    let deleted = tokio::task::spawn_blocking(move || repo.delete_document(&doc_c))
-        .await
-        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
-        .map_err(|e| ApiError::internal(format!("failed deleting drawing: {e}")))?;
+    let deleted = tokio::task::spawn_blocking(move || -> Result<Option<bool>, ApiError> {
+        if rollback_authorized {
+            let revs = repo
+                .list_revisions_for_document(&doc_c)
+                .map_err(|e| ApiError::internal(format!("failed checking revisions: {e}")))?;
+            if revs.len() > 1 {
+                return Ok(None);
+            }
+        }
+        let removed = repo
+            .delete_document(&doc_c)
+            .map_err(|e| ApiError::internal(format!("failed deleting drawing: {e}")))?;
+        Ok(Some(removed))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
+    let Some(deleted) = deleted else {
+        return Err(ApiError::conflict(format!(
+            "cannot roll back drawing '{doc_id}' because subsequent revisions already exist"
+        )));
+    };
     if !deleted {
         return Err(ApiError::not_found(format!("drawing '{doc_id}' not found")));
     }
@@ -4063,10 +4132,23 @@ async fn delete_revision_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath((doc_id, rev_id)): AxumPath<(String, String)>,
+    Query(query): Query<RollbackTokenQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_delete_drawing() {
-        return Err(AuthError::ForbiddenCapability.into());
+        let valid_rollback = identity.can_upload_drawing()
+            && extract_rollback_token(&headers, &query).is_some_and(|tok| {
+                state.auth_mode.verify_upload_rollback_token(
+                    &tok,
+                    &identity.sub,
+                    &doc_id,
+                    Some(&rev_id),
+                )
+            });
+        if !valid_rollback {
+            return Err(AuthError::ForbiddenCapability.into());
+        }
     }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
