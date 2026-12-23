@@ -66,7 +66,11 @@ const trimmedRoleLabel = computed(() => {
 });
 
 const showCollabSignal = computed(
-  () => props.inCollabRoom && props.connectionState !== 'disconnected',
+  () =>
+    props.inCollabRoom &&
+    (props.connectionState === 'connected' ||
+      props.connectionState === 'connecting' ||
+      props.connectionState === 'reconnecting'),
 );
 
 const connectionDotClass = computed(() =>
@@ -81,7 +85,7 @@ const popoverConnectionBadgeText = computed(() => {
 const triggerAriaLabel = computed(() => {
   const labelSuffix =
     isBearerMode.value && trimmedRoleLabel.value ? `（${trimmedRoleLabel.value}）` : '';
-  if (!props.inCollabRoom) {
+  if (!showCollabSignal.value) {
     return `审图身份：${props.userName}${labelSuffix}`;
   }
   const roomStatus =
@@ -230,7 +234,7 @@ onUnmounted(() => {
             审图身份
           </h2>
           <span
-            v-if="inCollabRoom"
+            v-if="showCollabSignal"
             class="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-sm bg-surface-container border border-border text-meta font-sans tabular-nums text-foreground shrink-0"
             data-testid="reviewer-connection-badge"
           >

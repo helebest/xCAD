@@ -222,4 +222,74 @@ describe('demo-identity-slot (PR 2 multi-tab 1..9 allocator)', () => {
     expect(() => degraded.renew()).not.toThrow();
     expect(() => degraded.release()).not.toThrow();
   });
+
+  it('allocates a fresh free slot on Duplicate Tab when cloned sessionStorage slot is still leased, and re-allocates via onSlotChange if a suspended tab loses its lease', () => {
+    let nowMs = 1_700_000_000_000;
+    const sharedLocal = new MemoryStorage();
+    const tab1Session = new MemoryStorage();
+
+    // Tab 1 claims slot 1
+    const h1 = acquireDemoIdentitySlot({
+      now: () => nowMs,
+      tabId: 'tab-1',
+      sessionStorage: tab1Session,
+      localStorage: sharedLocal,
+      registerPagehide: false,
+    });
+    expect(h1.identity.slot).toBe(1);
+
+    // Browser "Duplicate Tab" clones sessionStorage ('1') while tab-1 lease is still live -> MUST get slot 2!
+    const duplicatedSession = new MemoryStorage();
+    duplicatedSession.setItem(DEMO_SLOT_SESSION_KEY, tab1Session.getItem(DEMO_SLOT_SESSION_KEY)!);
+    const hDup = acquireDemoIdentitySlot({
+      now: () => nowMs + 500,
+      tabId: 'tab-dup',
+      sessionStorage: duplicatedSession,
+      localStorage: sharedLocal,
+      registerPagehide: false,
+    });
+    expect(hDup.identity).toEqual({
+      slot: 2,
+      sub: 'demo-user-2',
+      displayName: '演示用户 2',
+      avatarText: '2',
+    });
+    expect(duplicatedSession.getItem(DEMO_SLOT_SESSION_KEY)).toBe('2');
+
+    // Suspended tab-1 wakes up AFTER its 45s lease expired and tab-3 already claimed slot 1 -> renew() moves tab-1 to slot 3 and notifies onSlotChange
+    const changedSlots: number[] = [];
+    h1.release();
+    const hSuspended = acquireDemoIdentitySlot({
+      now: () => nowMs,
+      tabId: 'tab-suspended',
+      sessionStorage: tab1Session,
+      localStorage: sharedLocal,
+      registerPagehide: false,
+      heartbeatMs: 0,
+      onSlotChange: (next) => changedSlots.push(next.slot),
+    });
+    expect(hSuspended.identity.slot).toBe(1);
+
+    // Advance past TTL so tab-suspended expires, keep hDup renewed, and let tab-3 claim slot 1
+    nowMs += DEMO_LEASE_TTL_MS + 1000;
+    hDup.renew();
+    const h3 = acquireDemoIdentitySlot({
+      now: () => nowMs,
+      tabId: 'tab-3',
+      sessionStorage: new MemoryStorage(),
+      localStorage: sharedLocal,
+      registerPagehide: false,
+    });
+    expect(h3.identity.slot).toBe(1);
+
+    // Suspended tab resumes & calls renew() -> detects slot 1 taken by tab-3, moves cleanly to slot 3!
+    hSuspended.renew();
+    expect(hSuspended.identity.slot).toBe(3);
+    expect(changedSlots).toEqual([3]);
+    expect(tab1Session.getItem(DEMO_SLOT_SESSION_KEY)).toBe('3');
+
+    hDup.release();
+    h3.release();
+    hSuspended.release();
+  });
 });

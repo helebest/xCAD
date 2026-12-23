@@ -539,6 +539,21 @@ function handleUpdateIdentityPopoverOpen(open: boolean): void {
   identityPopoverOpen.value = open;
   if (open) {
     activeWorkbenchPanel.value = null;
+    if (isNarrowMobile.value) {
+      activeLeftOverlay.value = null;
+      if (snapPopoverOpen.value) {
+        cancelDeferredDisplacedRestore();
+        mobileDisplacedPanel.value = null;
+        snapPopoverOpen.value = false;
+      }
+    }
+  } else if (activeWorkbenchPanel.value === null && !isNarrowMobile.value) {
+    activeWorkbenchPanel.value =
+      measureActive.value && measureLedgerPreferredOpen.value
+        ? 'measure'
+        : markupActive.value && markupLedgerPreferredOpen.value
+          ? 'markup'
+          : null;
   }
 }
 
@@ -574,8 +589,13 @@ function makeLeftOverlayFlag(overlay: Exclude<ActiveLeftOverlay, null>) {
     set: (open: boolean) => {
       if (open) {
         activeLeftOverlay.value = overlay;
-        if (isNarrowMobile.value && activeWorkbenchPanel.value !== null) {
-          activeWorkbenchPanel.value = null;
+        if (isNarrowMobile.value) {
+          if (activeWorkbenchPanel.value !== null) {
+            activeWorkbenchPanel.value = null;
+          }
+          if (identityPopoverOpen.value) {
+            identityPopoverOpen.value = false;
+          }
         }
       } else if (activeLeftOverlay.value === overlay) {
         activeLeftOverlay.value = null;
@@ -733,6 +753,8 @@ const reviewerName = ref<string>('演示用户 1');
 const reviewerSub = ref<string>('demo-user-1');
 const reviewerAvatarText = ref<string | null>('1');
 let demoSlotHandle: DemoIdentityLeaseHandle | null = null;
+let installedDemoHeadersOnClient = false;
+let callerConfiguredIdentityOnMount = false;
 const collabConnectionState = ref<CollabConnectionState>('disconnected');
 const collabPeers = ref<CollabPresenceUser[]>([]);
 const collabVersion = ref<number>(0);
@@ -1872,7 +1894,7 @@ function handleToggleMeasureMode(): void {
     activeView.value = 'workbench';
     if (
       activeLeftOverlay.value !== null ||
-      (isNarrowMobile.value && activeWorkbenchPanel.value !== null)
+      (isNarrowMobile.value && (activeWorkbenchPanel.value !== null || identityPopoverOpen.value))
     ) {
       if (searchPanelOpen.value) {
         closeSearchPanel();
@@ -1882,6 +1904,7 @@ function handleToggleMeasureMode(): void {
       }
       if (isNarrowMobile.value) {
         activeWorkbenchPanel.value = null;
+        identityPopoverOpen.value = false;
       }
       measureSubPanelOpen.value = true;
       return;
@@ -2809,8 +2832,9 @@ function handleToggleMarkupMode(): void {
       markupSubPanelOpen.value = true;
       return;
     }
-    if (isNarrowMobile.value && activeWorkbenchPanel.value !== null) {
+    if (isNarrowMobile.value && (activeWorkbenchPanel.value !== null || identityPopoverOpen.value)) {
       activeWorkbenchPanel.value = null;
+      identityPopoverOpen.value = false;
       markupSubPanelOpen.value = true;
       return;
     }
@@ -9924,17 +9948,21 @@ watch([activeWorkbenchPanel, activeLeftOverlay, activeView], ([panel, leftOverla
   }
 });
 
-watch([activeWorkbenchPanel, activeLeftOverlay, isNarrowMobile], ([panel, leftOverlay, narrow]) => {
-  if (narrow && panel !== null && leftOverlay !== null) {
-    // Prevent left/right overlap when resizing from desktop to narrow viewport
-    activeLeftOverlay.value = null;
-  }
-  if ((panel !== null || leftOverlay !== null) && narrow && snapPopoverOpen.value) {
-    cancelDeferredDisplacedRestore();
-    mobileDisplacedPanel.value = null;
-    snapPopoverOpen.value = false;
-  }
-});
+watch(
+  [activeWorkbenchPanel, activeLeftOverlay, identityPopoverOpen, isNarrowMobile],
+  ([panel, leftOverlay, identityOpen, narrow]) => {
+    const rightSlotOpen = panel !== null || identityOpen;
+    if (narrow && rightSlotOpen && leftOverlay !== null) {
+      // Prevent left/right overlap when resizing from desktop to narrow viewport
+      activeLeftOverlay.value = null;
+    }
+    if ((rightSlotOpen || leftOverlay !== null) && narrow && snapPopoverOpen.value) {
+      cancelDeferredDisplacedRestore();
+      mobileDisplacedPanel.value = null;
+      snapPopoverOpen.value = false;
+    }
+  },
+);
 
 watch(
   [
@@ -10860,11 +10888,7 @@ async function handleCapturePrintPreview(
   };
 }
 
-function ensureOpenDemoIdentitySlot(): void {
-  if (!demoSlotHandle) {
-    demoSlotHandle = acquireDemoIdentitySlot();
-  }
-  const slot = demoSlotHandle.identity;
+function applyDemoSlotIdentity(slot: { sub: string; displayName: string; avatarText: string }): void {
   reviewerSub.value = slot.sub;
   reviewerName.value = slot.displayName;
   reviewerAvatarText.value = slot.avatarText;
@@ -10875,6 +10899,7 @@ function ensureOpenDemoIdentitySlot(): void {
       userSub: slot.sub,
       userName: slot.displayName,
     });
+    installedDemoHeadersOnClient = true;
   }
   collabClient?.updateIdentity({
     sub: slot.sub,
@@ -10882,10 +10907,26 @@ function ensureOpenDemoIdentitySlot(): void {
   });
 }
 
+function ensureOpenDemoIdentitySlot(): void {
+  if (!demoSlotHandle) {
+    demoSlotHandle = acquireDemoIdentitySlot({
+      onSlotChange: (next) => {
+        if (componentUnmounted || authMode.value === 'bearer') return;
+        applyDemoSlotIdentity(next);
+      },
+    });
+  }
+  applyDemoSlotIdentity(demoSlotHandle.identity);
+}
+
 function releaseOpenDemoIdentitySlot(): void {
   demoSlotHandle?.release();
   demoSlotHandle = null;
   reviewerAvatarText.value = null;
+  if (installedDemoHeadersOnClient && !client.isDisposed() && typeof client.setUserIdentity === 'function') {
+    client.setUserIdentity({ userSub: '', userName: '' });
+  }
+  installedDemoHeadersOnClient = false;
 }
 
 function applySessionMetadata(session: {
@@ -10916,7 +10957,11 @@ function applySessionMetadata(session: {
     }
     if (session.userSub) reviewerSub.value = session.userSub;
   } else {
-    ensureOpenDemoIdentitySlot();
+    if (!callerConfiguredIdentityOnMount) {
+      ensureOpenDemoIdentitySlot();
+    } else {
+      reviewerAvatarText.value = null;
+    }
     if (
       session.userSub &&
       session.userSub !== 'open-reviewer' &&
@@ -11653,7 +11698,25 @@ onMounted(() => {
       // WASM markup engine falls back gracefully in non-WASM unit test environments.
     });
 
-  ensureOpenDemoIdentitySlot();
+  const callerToken =
+    typeof client.getAuthToken === 'function' ? client.getAuthToken()?.trim() : '';
+  const callerIdentity =
+    typeof client.getUserIdentity === 'function' ? client.getUserIdentity() : {};
+  callerConfiguredIdentityOnMount = Boolean(
+    callerToken || callerIdentity.userSub?.trim() || callerIdentity.userName?.trim(),
+  );
+  if (!callerConfiguredIdentityOnMount) {
+    ensureOpenDemoIdentitySlot();
+  } else {
+    reviewerAvatarText.value = null;
+    if (callerIdentity.userSub?.trim()) {
+      reviewerSub.value = callerIdentity.userSub.trim();
+    }
+    if (callerIdentity.userName?.trim()) {
+      reviewerName.value = callerIdentity.userName.trim();
+      stampCustomAuthor.value = callerIdentity.userName.trim();
+    }
+  }
 
   const bootstrapSessionAndEmbed = async () => {
     let policyVerified = false;
@@ -12538,7 +12601,7 @@ onUnmounted(() => {
         measureActive &&
         measureSubPanelOpen &&
         activeLeftOverlay === null &&
-        !(isNarrowMobile && activeWorkbenchPanel !== null) &&
+        !(isNarrowMobile && (activeWorkbenchPanel !== null || identityPopoverOpen)) &&
         !registrationWizard?.active
       "
       :active-mode="measureMode"
@@ -12605,7 +12668,7 @@ onUnmounted(() => {
         markupActive &&
         markupSubPanelOpen &&
         activeLeftOverlay === null &&
-        !(isNarrowMobile && activeWorkbenchPanel !== null) &&
+        !(isNarrowMobile && (activeWorkbenchPanel !== null || identityPopoverOpen)) &&
         !registrationWizard?.active
       "
       :active-kind="markupKind"

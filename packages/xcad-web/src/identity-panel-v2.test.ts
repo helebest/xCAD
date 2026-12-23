@@ -153,6 +153,13 @@ describe('PR 2 — Dual-Mode Read-Only「审图身份」Panel, Multi-Tab Slot & 
     expect(
       document.body.querySelector('[data-testid="reviewer-connection-badge"]')?.textContent?.trim(),
     ).toBe('重连中…');
+
+    // Terminal unauthorized state MUST NOT misreport as 重连中… or render warning dot
+    await wrapper.setProps({ connectionState: 'unauthorized' });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="reviewer-connection-dot"]').exists()).toBe(false);
+    expect(document.body.querySelector('[data-testid="reviewer-connection-badge"]')).toBeNull();
+    expect(trigger.attributes('aria-label')).not.toContain('重连');
     } finally {
       wrapper.unmount();
     }
@@ -262,6 +269,91 @@ describe('PR 2 — Dual-Mode Read-Only「审图身份」Panel, Multi-Tab Slot & 
     } finally {
       appWrap.unmount();
       client.dispose();
+    }
+  });
+
+  it('restores preferred active ledger on desktop close, displaces left panels on narrow mobile (<776px), and clears demo headers when switching to bearer mode', async () => {
+    // 1. Desktop preferred ledger restoration + narrow-mobile left-overlay mutual exclusion
+    window.history.replaceState({}, '', '/?docId=doc-id-1');
+    const origWidth = window.innerWidth;
+    const openClient = makeOpenStubClient();
+    const appWrap = mount(App, {
+      props: { client: openClient, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    try {
+      await flushPromises();
+      // Enable markup mode & open markup ledger on desktop
+      await appWrap.get('[data-testid="tool-markup"]').trigger('click');
+      await flushPromises();
+      await appWrap.get('[data-testid="toggle-markup-ledger"]').setValue(true);
+      await flushPromises();
+      expect(appWrap.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
+
+      // Opening 审图身份 temporarily hides markup ledger; closing restores preferred markup ledger on desktop!
+      await appWrap.get('[data-testid="btn-reviewer-identity"]').trigger('click');
+      await flushPromises();
+      expect(appWrap.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
+      await appWrap.get('[data-testid="btn-reviewer-identity"]').trigger('click');
+      await flushPromises();
+      expect(appWrap.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
+
+      // Narrow mobile (<776px): opening 审图身份 closes Search overlay & hides markup sub-panel
+      Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+      window.dispatchEvent(new Event('resize'));
+      await flushPromises();
+      await appWrap.get('[data-testid="tool-search"]').trigger('click');
+      await flushPromises();
+      expect(appWrap.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+
+      await appWrap.get('[data-testid="btn-reviewer-identity"]').trigger('click');
+      await flushPromises();
+      expect(appWrap.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      expect(appWrap.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: origWidth, configurable: true });
+      window.dispatchEvent(new Event('resize'));
+      appWrap.unmount();
+      openClient.dispose();
+    }
+
+    // 2. Bearer mode transition clears any demo-installed X-XCad-User-* headers on XCadClient
+    const seenSessionHeaders: Array<{ sub: string | null; name: string | null }> = [];
+    const bearerClient = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/embed/config')) {
+          return new Response(
+            JSON.stringify({ authMode: 'bearer', watermarkEnforced: false, embedAllowedOrigins: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/session')) {
+          const hdrs = new Headers(init?.headers);
+          seenSessionHeaders.push({
+            sub: hdrs.get('X-XCad-User-Sub'),
+            name: hdrs.get('X-XCad-User-Name'),
+          });
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    const bearerWrap = mount(App, { props: { client: bearerClient, initialView: 'library' } });
+    try {
+      await flushPromises();
+      // After getEmbedConfig() reports bearer, releaseOpenDemoIdentitySlot() cleared demo headers before getSession()!
+      expect(seenSessionHeaders).toEqual([{ sub: null, name: null }]);
+    } finally {
+      bearerWrap.unmount();
+      bearerClient.dispose();
     }
   });
 });

@@ -24,6 +24,7 @@ export interface AcquireDemoIdentitySlotOptions {
   registerPagehide?: boolean;
   heartbeatMs?: number;
   ttlMs?: number;
+  onSlotChange?: (next: DemoIdentitySlot) => void;
 }
 
 interface LeaseEntry {
@@ -148,26 +149,42 @@ export function acquireDemoIdentitySlot(
   const initialNow = now();
   const leases = readLiveLeases(locStorage, initialNow);
 
-  let slot = readSavedSessionSlot(sessStorage);
-  if (slot === null) {
-    const usedSlots = new Set<number>();
-    for (const [id, entry] of Object.entries(leases)) {
+  const collectUsedByOtherTabs = (leaseMap: LeaseMap): Set<number> => {
+    const used = new Set<number>();
+    for (const [id, entry] of Object.entries(leaseMap)) {
       if (id !== tabId) {
-        usedSlots.add(entry.slot);
+        used.add(entry.slot);
       }
     }
+    return used;
+  };
+
+  const pickSmallestFreeSlot = (used: ReadonlySet<number>): number => {
     let candidate = 1;
-    while (usedSlots.has(candidate)) {
+    while (used.has(candidate)) {
       candidate += 1;
     }
-    slot = candidate;
-    writeSavedSessionSlot(sessStorage, slot);
-  }
+    return candidate;
+  };
+
+  const usedByOtherTabs = collectUsedByOtherTabs(leases);
+  const savedSlot = readSavedSessionSlot(sessStorage);
+  // Reuse savedSlot across F5 reload (when pagehide released this tab's old lease),
+  // but allocate a fresh free slot on Duplicate Tab when another live tab still holds savedSlot.
+  const slot =
+    savedSlot !== null && !usedByOtherTabs.has(savedSlot)
+      ? savedSlot
+      : pickSmallestFreeSlot(usedByOtherTabs);
+  writeSavedSessionSlot(sessStorage, slot);
 
   leases[tabId] = { slot, expiresAt: initialNow + ttlMs };
   writeLeases(locStorage, leases);
 
-  const identity = makeDemoIdentity(slot);
+  const handle: DemoIdentityLeaseHandle = {
+    identity: makeDemoIdentity(slot),
+    renew: () => {},
+    release: () => {},
+  };
   let released = false;
   let timerId: ReturnType<typeof setInterval> | null = null;
 
@@ -175,7 +192,17 @@ export function acquireDemoIdentitySlot(
     if (released) return;
     const currentNow = now();
     const currentLeases = readLiveLeases(locStorage, currentNow);
-    currentLeases[tabId] = { slot: identity.slot, expiresAt: currentNow + ttlMs };
+    const otherUsed = collectUsedByOtherTabs(currentLeases);
+    if (otherUsed.has(handle.identity.slot)) {
+      const nextSlot = pickSmallestFreeSlot(otherUsed);
+      writeSavedSessionSlot(sessStorage, nextSlot);
+      handle.identity = makeDemoIdentity(nextSlot);
+      currentLeases[tabId] = { slot: nextSlot, expiresAt: currentNow + ttlMs };
+      writeLeases(locStorage, currentLeases);
+      options.onSlotChange?.(handle.identity);
+      return;
+    }
+    currentLeases[tabId] = { slot: handle.identity.slot, expiresAt: currentNow + ttlMs };
     writeLeases(locStorage, currentLeases);
   };
 
@@ -221,9 +248,7 @@ export function acquireDemoIdentitySlot(
     releaseLeaseEntry();
   };
 
-  return {
-    identity,
-    renew,
-    release,
-  };
+  handle.renew = renew;
+  handle.release = release;
+  return handle;
 }
