@@ -1196,9 +1196,11 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
       const toastEl = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'toast')[0]!;
       sdk.Tips.showProgress('加载中', 42.6);
       expect(progressEl.classList.contains('is-open')).toBe(true);
-      expect(progressEl.queryAll((el) => el.textContent === '加载中 (43%)')).toHaveLength(1);
+      expect(progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-msg'))[0]!.textContent).toBe('加载中');
+      expect(progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-pct'))[0]!.textContent).toBe('43%');
       sdk.Tips.showProgress('超界', 180);
-      expect(progressEl.queryAll((el) => el.textContent === '超界 (100%)')).toHaveLength(1);
+      expect(progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-msg'))[0]!.textContent).toBe('超界');
+      expect(progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-pct'))[0]!.textContent).toBe('100%');
 
       sdk.Tips.showToast('持久提示', 0);
       expect(toastEl.classList.contains('is-open')).toBe(true);
@@ -1263,30 +1265,35 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(trackEl.getAttribute('aria-valuenow')).toBeNull();
     expect(fillEl.style.width).toBe('38%');
 
-    // Determinate fractional percent rounds cleanly and splits message + non-truncating percentage span
-    const longMsg = '正在解析超长示例工程测试图纸文件名_标准办公楼一层平面布置图_r2.dwg';
+    // Determinate fractional percent rounds cleanly and splits single-line truncated message + unparenthesized percentage span
+    const longMsg = '正在解析超长示例工程测试图纸文件名_标准办公楼一层平面布置图(送审修改版)_r2.dwg';
     sdk.Tips.showProgress(longMsg, 84);
     expect(msgEl.textContent).toBe(longMsg);
-    expect(pctEl.textContent).toBe(' (84%)');
-    expect(textEl.textContent).toBe(`${longMsg} (84%)`);
+    expect(msgEl.getAttribute('title')).toBe(longMsg);
+    expect(trackEl.getAttribute('aria-labelledby')).toBe(msgEl.getAttribute('id'));
+    expect(pctEl.textContent).toBe('84%');
+    expect(pctEl.textContent).not.toContain('(');
+    expect(pctEl.textContent).not.toContain(')');
     expect(trackEl.getAttribute('aria-valuenow')).toBe('84');
     expect(fillEl.style.width).toBe('84%');
 
     sdk.Tips.showProgress('正在上传 demo.dwg', 42.6);
     expect(msgEl.textContent).toBe('正在上传 demo.dwg');
-    expect(pctEl.textContent).toBe(' (43%)');
-    expect(textEl.textContent).toBe('正在上传 demo.dwg (43%)');
+    expect(msgEl.getAttribute('title')).toBe('正在上传 demo.dwg');
+    expect(pctEl.textContent).toBe('43%');
     expect(trackEl.getAttribute('aria-valuenow')).toBe('43');
     expect(fillEl.style.width).toBe('43%');
 
     // Clamp below 0 and above 100
     sdk.Tips.showProgress('下界', -15);
-    expect(textEl.textContent).toBe('下界 (0%)');
+    expect(msgEl.textContent).toBe('下界');
+    expect(pctEl.textContent).toBe('0%');
     expect(trackEl.getAttribute('aria-valuenow')).toBe('0');
     expect(fillEl.style.width).toBe('0%');
 
     sdk.Tips.showProgress('超界', 180);
-    expect(textEl.textContent).toBe('超界 (100%)');
+    expect(msgEl.textContent).toBe('超界');
+    expect(pctEl.textContent).toBe('100%');
     expect(trackEl.getAttribute('aria-valuenow')).toBe('100');
     expect(fillEl.style.width).toBe('100%');
 
@@ -1310,6 +1317,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-text {');
     expect(XCAD_SDK_SCOPED_CSS).toContain('display:flex; align-items:baseline; justify-content:space-between; gap:8px');
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-msg {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('overflow:hidden; text-overflow:ellipsis; white-space:nowrap');
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-pct {');
     expect(XCAD_SDK_SCOPED_CSS).toContain('flex-shrink:0; white-space:nowrap; color:var(--fg)');
     expect(XCAD_SDK_SCOPED_CSS).toContain('font-variant-numeric:tabular-nums');

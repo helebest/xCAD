@@ -24,9 +24,15 @@ export class XCadSdkTips implements XCadTipsApi {
     this._stageEl = stageEl;
     const doc = stageEl.ownerDocument ?? document;
     const labelId = `xcad-sdk-pt-${++tipSeq}`;
-    const msgEl = createDomEl(doc, 'span', 'xcad-sdk-progress-msg', undefined, [defaultLoadingText]);
+    const msgEl = createDomEl(
+      doc,
+      'span',
+      'xcad-sdk-progress-msg',
+      { id: labelId, title: defaultLoadingText },
+      [defaultLoadingText],
+    );
     const pctEl = createDomEl(doc, 'span', 'xcad-sdk-progress-pct');
-    const textEl = createDomEl(doc, 'div', 'xcad-sdk-progress-text', { id: labelId }, [msgEl, pctEl]);
+    const textEl = createDomEl(doc, 'div', 'xcad-sdk-progress-text', undefined, [msgEl, pctEl]);
     const fillEl = createDomEl(doc, 'div', 'xcad-sdk-progress-fill');
     fillEl.style.width = '38%';
     const trackEl = createDomEl(
@@ -80,8 +86,9 @@ export class XCadSdkTips implements XCadTipsApi {
         : null;
     if (message !== undefined) {
       this._progressMsgEl.textContent = message;
+      this._progressMsgEl.setAttribute('title', message);
     }
-    this._progressPctEl.textContent = clampedPct !== null ? ` (${clampedPct}%)` : '';
+    this._progressPctEl.textContent = clampedPct !== null ? `${clampedPct}%` : '';
     if (clampedPct !== null) {
       this._progressTrackEl.setAttribute('aria-valuenow', String(clampedPct));
       this._progressFillEl.style.width = `${clampedPct}%`;
