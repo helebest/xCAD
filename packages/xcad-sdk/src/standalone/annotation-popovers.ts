@@ -349,23 +349,71 @@ export class XCadAnnotationPopovers {
   }
 
   _showSelectionCapsule(opts: {
-    _anchor: [number, number];
-    _showInspect: boolean;
+    _screenBox: [left: number, top: number, w: number, h: number];
+    _kindLabel: string;
+    _showViewPhoto: boolean;
     _onInspect: () => void;
     _onDelete: () => void;
   }): void {
     this._hideCapsule();
-    const btn = (cls: string, txt: string, act: string, fn: () => void) =>
-      createButton(this._doc, cls, txt, { 'data-xcad-ann-action': act }, (ev) => {
-        ev.stopPropagation();
-        fn();
-      });
-    const capsule = createEl(this._doc, 'div', 'xcad-sdk-ann-capsule', undefined, { 'data-xcad-ann-capsule': '1' }, [
-      opts._showInspect ? btn('xcad-sdk-btn', this._strings.annInspect, 'inspect', opts._onInspect) : null,
-      btn('xcad-sdk-btn xcad-sdk-btn-danger', this._strings.annDelete, 'delete', opts._onDelete),
-    ]);
-    this._positionEl(capsule, opts._anchor[0] - 48, opts._anchor[1] - 42, 130, 36);
+    const doc = this._doc;
+    const makeBtn = (
+      cls: string,
+      icon: 'image' | 'deleteBin',
+      txt: string,
+      act: string,
+      fn: () => void,
+    ) => {
+      const b = createButton(
+        doc,
+        cls,
+        undefined,
+        { 'data-xcad-ann-action': act },
+        (ev) => {
+          ev.stopPropagation();
+          fn();
+        },
+        [
+          createEl(doc, 'span', 'xcad-sdk-cap-ico', undefined, { 'aria-hidden': 'true' }, [
+            createRemixIconSvg(doc, icon),
+          ]),
+          createEl(doc, 'span', undefined, txt),
+        ],
+      );
+      b.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      return b;
+    };
+    const capsule = createEl(
+      doc,
+      'div',
+      'xcad-sdk-ann-capsule',
+      undefined,
+      {
+        'data-xcad-ann-capsule': '1',
+        role: 'toolbar',
+        'aria-label': opts._kindLabel,
+      },
+      [
+        createEl(doc, 'span', 'xcad-sdk-cap-label', opts._kindLabel),
+        createEl(doc, 'span', 'xcad-sdk-cap-sep', undefined, { 'aria-hidden': 'true' }),
+        opts._showViewPhoto
+          ? makeBtn('xcad-sdk-cap-btn', 'image', this._strings.annViewPhoto, 'inspect', opts._onInspect)
+          : null,
+        makeBtn('xcad-sdk-cap-btn is-danger', 'deleteBin', this._strings.annDelete, 'delete', opts._onDelete),
+      ],
+    );
+    capsule.addEventListener('pointerdown', (ev) => ev.stopPropagation());
     this._stageEl.appendChild(capsule);
+    const [bl, bt, bw, bh] = opts._screenBox;
+    const stageW = this._stageEl.clientWidth || 640;
+    const stageH = this._stageEl.clientHeight || 480;
+    const capW = capsule.offsetWidth || (opts._showViewPhoto ? 176 : 102);
+    const capH = capsule.offsetHeight || 34;
+    const topAbove = bt - capH - 8;
+    const top = clamp(topAbove >= 8 ? topAbove : bt + bh + 8, 8, stageH - capH - 8);
+    const left = clamp(bl + (bw - capW) * 0.5, 8, stageW - capW - 8);
+    capsule.style.left = `${Math.round(left)}px`;
+    capsule.style.top = `${Math.round(top)}px`;
     this._capsuleEl = capsule;
   }
 

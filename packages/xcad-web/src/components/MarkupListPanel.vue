@@ -20,7 +20,7 @@ import type {
   MarkupStatus,
   XCadClient,
 } from '@xcad/sdk';
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { MARKUP_KIND_LABELS } from '../markup-overlay';
 import type { SnapshotBlobLruCache } from '../snapshot-blob-cache';
 import { Badge } from './ui/badge';
@@ -168,6 +168,7 @@ const localReplyDrafts = ref<Record<string, string>>({});
 const submittingReplyIds = ref<Set<string>>(new Set());
 const snapshotTick = ref(0);
 const inspectingSnapshotId = ref<string | null>(null);
+const listElRef = ref<HTMLUListElement | null>(null);
 
 const OPEN_GROUP_STATUSES = new Set<MarkupStatus>(['open', 'replied', 'reopened']);
 const RESOLVED_GROUP_STATUSES = new Set<MarkupStatus>(['resolved', 'closed']);
@@ -353,6 +354,31 @@ watch(
     }
   },
   { immediate: true, deep: true },
+);
+
+const isSelectedItemVisible = computed<boolean>(
+  () =>
+    props.selectedId !== null &&
+    filteredItems.value.some((item) => item.annotationId === props.selectedId),
+);
+
+watch(
+  [() => props.open, () => props.selectedId, isSelectedItemVisible],
+  async ([isOpen, selId, inFiltered]) => {
+    if (!isOpen || !selId || !inFiltered) return;
+    await nextTick();
+    if (!props.open || props.selectedId !== selId || !isSelectedItemVisible.value) return;
+    const listEl = listElRef.value;
+    if (!listEl) return;
+    const targetTestId = `markup-list-row-${selId}`;
+    for (const child of Array.from(listEl.children)) {
+      if (child instanceof HTMLElement && child.dataset.testid === targetTestId) {
+        child.scrollIntoView?.({ block: 'nearest' });
+        break;
+      }
+    }
+  },
+  { immediate: true },
 );
 
 function handleRowClick(item: AnnotationItem): void {
@@ -622,7 +648,7 @@ function handleSubmitReply(item: AnnotationItem): void {
         暂无批注记录，可在左侧选择批注类型绘制
       </div>
 
-      <ul v-else class="m-0 p-0 list-none divide-y divide-border" data-testid="markup-list-items">
+      <ul v-else ref="listElRef" class="m-0 p-0 list-none divide-y divide-border" data-testid="markup-list-items">
         <li
           v-for="(item, idx) in filteredItems"
           :key="item.annotationId"

@@ -668,11 +668,37 @@ export interface AnnotationsEngineDeps {
   _onStageHintChange?: (hintKey: string | null) => void;
 }
 
+const GRIP_HALO: Readonly<Record<XCadBackgroundMode, string>> = {
+  dark: '#111318',
+  light: '#f8f9fa',
+  gray: '#252a32',
+};
+
+function isHiddenCenterGrip(
+  kind: MarkupKind,
+  params: readonly number[],
+  grip: MarkupGripHandle,
+  grips: readonly MarkupGripHandle[],
+): boolean {
+  if (kind === 'text') return grip.kind === 5;
+  if (kind === 'stamp') return grip.id === 0;
+  if (kind === 'rev-cloud-leader') {
+    return (
+      grip.kind === 5 ||
+      (isReviewLeaderV2Params(params) && grips.length > 0 && grip.id === grips[grips.length - 1]!.id)
+    );
+  }
+  return false;
+}
+
 interface GripDragState {
   _id: string;
   _grip: number;
   _orig: number[];
   _prev: number[];
+  _offset: [number, number];
+  _startScreen?: [number, number];
+  _active: boolean;
 }
 
 interface InlineDraftState {
@@ -938,6 +964,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (idx >= 0) this._store[idx] = normalized;
     else this._store.push(normalized);
     this._byId.set(normalized.localId, normalized);
+    if (normalized.localId === this._selectedId) {
+      if (this._isInActiveScene(normalized)) this._positionSelectionCapsule(normalized);
+      else this._clearSelection();
+    }
     this._redraw();
   }
 
@@ -1227,12 +1257,22 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         return null;
       }
     };
+    const isHiddenGrip = (env: XCadAnnotationEnvelope, gId: number): boolean => {
+      const k = resolveEnvelopeKind(env);
+      if (k !== 'text' && k !== 'stamp' && k !== 'rev-cloud-leader') return false;
+      const grips = this._tessellate(k, env.content.params)?._grips ?? [];
+      const g = grips.find((item) => item.id === gId);
+      return Boolean(g && isHiddenCenterGrip(k, env.content.params, g, grips));
+    };
     if (this._selectedId) {
       const selected = this._byId.get(this._selectedId);
       if (selected && this._isInActiveScene(selected)) {
         const res = runHitTest(selected);
         if (res && res.length >= 3 && res[0] === 1) {
-          return [selected.localId, true, Math.round(res[1]!)];
+          const gId = Math.round(res[1]!);
+          if (!isHiddenGrip(selected, gId)) {
+            return [selected.localId, true, gId];
+          }
         }
       }
     }
@@ -1244,12 +1284,17 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       if (res !== null) {
         if (res.length >= 3) {
           const isGrip = res[0] === 1;
-          const dist = res[2]!;
-          if (!best || (isGrip && !best[1]) || (isGrip === best[1] && dist < best[3])) {
-            best = [env.localId, isGrip, isGrip ? Math.round(res[1]!) : -1, dist];
+          const gId = isGrip ? Math.round(res[1]!) : -1;
+          if (!isGrip || !isHiddenGrip(env, gId)) {
+            const dist = res[2]!;
+            if (!best || (isGrip && !best[1]) || (isGrip === best[1] && dist < best[3])) {
+              best = [env.localId, isGrip, gId, dist];
+            }
+            continue;
           }
+        } else {
+          continue;
         }
-        continue;
       }
       const [x0, y0, x1, y1] = computeParamsBbox(env.content.params, resolveEnvelopeKind(env));
       if (!best && worldX >= x0 - tol && worldX <= x1 + tol && worldY >= y0 - tol && worldY <= y1 + tol) {
@@ -1308,22 +1353,76 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       };
       return;
     }
-    if (this._deps._allowAnnotationModify && this._selectedId && !this._activeTool) {
-      const hit = this._hitTest(world[0], world[1]);
-      if (hit && hit[0] === this._selectedId && hit[1]) {
-        const env = this._byId.get(hit[0]);
-        if (env && !this._isSelectionBlocked(env)) {
+    if (this._visible && this._deps._allowAnnotationModify && this._selectedId && !this._activeTool) {
+      const env = this._byId.get(this._selectedId);
+      if (env && this._isInActiveScene(env) && !this._isSelectionBlocked(env)) {
+        const selKind = resolveEnvelopeKind(env);
+        const selParams = env.content.params;
+        const hit = this._hitTest(world[0], world[1]);
+        const grips = this._tessellate(selKind, selParams)?._grips ?? [];
+        const hitGrip =
+          hit && hit[0] === this._selectedId && hit[1]
+            ? (grips.find((g) => g.id === hit[2]) ?? null)
+            : null;
+        if (hitGrip && !isHiddenCenterGrip(selKind, selParams, hitGrip, grips)) {
           stopEvent(ev);
           this._gripDrag = {
             _id: env.localId,
-            _grip: hit[2],
-            _orig: [...env.content.params],
-            _prev: [...env.content.params],
+            _grip: hitGrip.id,
+            _orig: [...selParams],
+            _prev: [...selParams],
+            _offset: [0, 0],
+            _active: true,
           };
           this._gripPointerId = ev.pointerId;
           this._setPointerCapture(ev.pointerId, true);
           this._suppressNextClick = true;
           this._redraw();
+        } else if (
+          (!hit || hit[0] === this._selectedId) &&
+          (selKind === 'text' || selKind === 'stamp' || selKind === 'rev-cloud-leader')
+        ) {
+          const tol = Math.max(1e-4, 6 / this._scale());
+          const inBox = (x0: number, y0: number, x1: number, y1: number) => {
+            const [bl, bt, bw, bh] = screenBox(this._deps._viewer, x0, y0, x1, y1);
+            return (
+              screen[0] >= bl - 6 &&
+              screen[0] <= bl + bw + 6 &&
+              screen[1] >= bt - 6 &&
+              screen[1] <= bt + bh + 6
+            );
+          };
+          let moveGrip: MarkupGripHandle | null = null;
+          if (selKind === 'text' && selParams.length >= 4 && inBox(selParams[0]!, selParams[1]!, selParams[2]!, selParams[3]!)) {
+            moveGrip = grips.find((g) => g.kind === 5) ?? null;
+          } else if (
+            selKind === 'stamp' &&
+            selParams.length >= 3 &&
+            Math.hypot(world[0] - selParams[0]!, world[1] - selParams[1]!) <= Math.abs(selParams[2]!) + tol
+          ) {
+            moveGrip = grips.find((g) => g.id === 0) ?? null;
+          } else if (selKind === 'rev-cloud-leader') {
+            if (isReviewLeaderV2Params(selParams) && inBox(selParams[4]!, selParams[5]!, selParams[6]!, selParams[7]!)) {
+              moveGrip = grips[grips.length - 1] ?? null;
+            } else if (hit && hit[0] === this._selectedId) {
+              moveGrip = grips.find((g) => g.kind === 5) ?? null;
+            }
+          }
+          if (moveGrip) {
+            stopEvent(ev);
+            this._gripDrag = {
+              _id: env.localId,
+              _grip: moveGrip.id,
+              _orig: [...selParams],
+              _prev: [...selParams],
+              _offset: [moveGrip.x - world[0], moveGrip.y - world[1]],
+              _startScreen: screen,
+              _active: false,
+            };
+            this._gripPointerId = ev.pointerId;
+            this._setPointerCapture(ev.pointerId, true);
+            this._suppressNextClick = true;
+          }
         }
       }
     }
@@ -1333,7 +1432,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (this._disposed) return;
     const snapMove =
       (this._cloudDrag !== null && !this._cloudDrag._free) ||
-      this._gripPointerId !== null ||
+      (this._gripPointerId !== null && !this._gripDrag?._startScreen) ||
       (this._activeTool !== null &&
         !isFreehandKind(this._activeTool) &&
         (this._draftPoints.length > 0 || Boolean(this._pendingCloudLoop)));
@@ -1368,16 +1467,21 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     }
     if (this._gripPointerId !== null && this._gripPointerId === ev.pointerId && this._gripDrag) {
       stopEvent(ev);
-      const env = this._byId.get(this._gripDrag._id);
+      const drag = this._gripDrag;
+      if (!drag._active && drag._startScreen) {
+        if (dist2d(screen, drag._startScreen) < 3) return;
+        drag._active = true;
+      }
+      const env = this._byId.get(drag._id);
       const engine = this._ensureWasmEngine();
       if (env && engine) {
-        this._gripDrag._prev = Array.from(
+        drag._prev = Array.from(
           engine.apply_grip_drag(
             MARKUP_KIND_CODE[resolveEnvelopeKind(env)],
-            new Float64Array(this._gripDrag._orig),
-            this._gripDrag._grip,
-            world[0],
-            world[1],
+            new Float64Array(drag._orig),
+            drag._grip,
+            world[0] + drag._offset[0],
+            world[1] + drag._offset[1],
           ),
         );
       }
@@ -1454,7 +1558,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._gripPointerId = null;
       const drag = this._gripDrag;
       this._gripDrag = null;
-      if (drag && this._deps._allowAnnotationModify) {
+      if (drag && drag._active && this._deps._allowAnnotationModify) {
         const env = this._byId.get(drag._id);
         const changed =
           drag._orig.length !== drag._prev.length ||
@@ -2003,31 +2107,28 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   }
 
   private _inspectEnvelope(env: XCadAnnotationEnvelope): void {
-    const kind = resolveEnvelopeKind(env);
-    if (kind === 'photo-pin') {
-      if (typeof this.photoPinHooks.onClickPhotoPin === 'function') {
-        this.photoPinHooks.onClickPhotoPin(safeCloneDeep(env));
-        return;
-      }
-      const attachments = resolveEnvelopePhotos(env);
-      if (attachments.length > 0) {
-        this._popovers._openPhotoLightbox(attachments, 0, env.content.text ?? '');
-        return;
-      }
+    if (resolveEnvelopeKind(env) !== 'photo-pin') return;
+    if (typeof this.photoPinHooks.onClickPhotoPin === 'function') {
+      this.photoPinHooks.onClickPhotoPin(safeCloneDeep(env));
+      return;
     }
-    this._deps._showToast(
-      env.content.text || env.content.stampTitle || this._deps._strings.annKinds[kind] || kind,
-    );
+    const attachments = resolveEnvelopePhotos(env);
+    if (attachments.length > 0) {
+      this._popovers._openPhotoLightbox(attachments, 0, env.content.text ?? '');
+    }
   }
 
   private _positionSelectionCapsule(env: XCadAnnotationEnvelope): void {
     const kind = resolveEnvelopeKind(env);
-    const [x0, , x1, y1] = computeParamsBbox(env.content.params, kind);
-    const topCenter = this._deps._viewer.wcsToScreen((x0 + x1) * 0.5, y1);
+    const [x0, y0, x1, y1] = computeParamsBbox(env.content.params, kind);
+    const showViewPhoto =
+      kind === 'photo-pin' &&
+      (typeof this.photoPinHooks.onClickPhotoPin === 'function' ||
+        resolveEnvelopePhotos(env).length > 0);
     this._popovers._showSelectionCapsule({
-      _anchor: [topCenter.x, topCenter.y],
-      _showInspect:
-        kind === 'photo-pin' || Boolean(env.content.text) || Boolean(env.content.stampTitle),
+      _screenBox: screenBox(this._deps._viewer, x0, y0, x1, y1),
+      _kindLabel: this._deps._strings.annKinds[kind] || kind,
+      _showViewPhoto: showViewPhoto,
       _onInspect: () => this._inspectEnvelope(env),
       _onDelete: () => this._deleteInteractive(env.localId),
     });
@@ -2038,7 +2139,11 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const viewer = this._deps._viewer;
     const theme = this._theme();
     const activeHex = this._hex();
-    let selectedGrips: MarkupGripHandle[] | null = null;
+    let selectedInfo: {
+      _kind: MarkupKind;
+      _params: readonly number[];
+      _grips: MarkupGripHandle[];
+    } | null = null;
 
     if (this._visible) {
       for (const env of this._store) {
@@ -2063,7 +2168,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
           false,
         );
         if (isSelected && tess && this._deps._allowAnnotationModify) {
-          selectedGrips = tess._grips;
+          selectedInfo = { _kind: kind, _params: params, _grips: tess._grips };
         }
       }
     }
@@ -2132,15 +2237,24 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       }
     }
 
-    if (selectedGrips && selectedGrips.length > 0) {
+    if (selectedInfo && selectedInfo._grips.length > 0) {
+      const { _kind, _params, _grips } = selectedInfo;
       withSavedCtx(ctx, () => {
-        ctx.fillStyle = '#f59e0b';
-        ctx.strokeStyle = '#fff';
-        ctx.lineWidth = 1.5;
-        for (const grip of selectedGrips!) {
+        ctx.fillStyle = resolveColorHex('blue', theme);
+        ctx.strokeStyle = GRIP_HALO[theme] ?? GRIP_HALO.dark;
+        ctx.lineWidth = 1.6;
+        for (const grip of _grips) {
+          if (isHiddenCenterGrip(_kind, _params, grip, _grips)) continue;
           const s = viewer.wcsToScreen(grip.x, grip.y);
-          ctx.fillRect(s.x - 4, s.y - 4, 8, 8);
-          ctx.strokeRect(s.x - 4, s.y - 4, 8, 8);
+          if (grip.kind === 3 || grip.kind === 4 || grip.kind === 5) {
+            ctx.beginPath();
+            ctx.arc(s.x, s.y, 4.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          } else {
+            ctx.fillRect(s.x - 4, s.y - 4, 8, 8);
+            ctx.strokeRect(s.x - 4, s.y - 4, 8, 8);
+          }
         }
       });
     }
