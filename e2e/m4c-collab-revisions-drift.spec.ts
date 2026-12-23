@@ -174,59 +174,102 @@ async function uploadDrawing(page: Page, name: string, buffer: Buffer): Promise<
 }
 
 test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, Multi-Revision & 5-State Drift E2E', () => {
-  test('dual BrowserContext live cursors, Grip drag ghost, open->resolved->closed workflow, authenticated vol=3 snapshot, disjoint merge & 409 conflict recovery', async ({
+  test('dual-tab auto-slot (1 & 2) live cursors, Grip drag ghost, open->resolved->closed workflow, authenticated vol=3 snapshot, 3-viewport HUD alignment & mutex, and 409 conflict recovery', async ({
     browser,
   }) => {
-    const ctxReviewer = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    const ctxDesigner = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-    const pageReviewer = await ctxReviewer.newPage();
-    const pageDesigner = await ctxDesigner.newPage();
+    // Share one BrowserContext so both tabs share localStorage leases while each tab keeps its own sessionStorage slot.
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const pageReviewer = await ctx.newPage();
+    const pageDesigner = await ctx.newPage();
     const pageErrors: string[] = [];
     pageReviewer.on('pageerror', (e) => pageErrors.push(`reviewer: ${e.message}`));
     pageDesigner.on('pageerror', (e) => pageErrors.push(`designer: ${e.message}`));
 
     try {
       await pageReviewer.goto('/');
+      // Tab 1 automatically claims demo slot 1 in Drawing Library with zero offline dot / zero manual identity edit
+      await expect(pageReviewer.getByTestId('reviewer-avatar-initial')).toHaveText('1');
+      await expect(pageReviewer.getByTestId('reviewer-connection-dot')).toHaveCount(0);
+
       const { docId } = await uploadDrawing(pageReviewer, 'm4c_collab_dual.dxf', buildRevisionV1Dxf());
       await expect(pageReviewer.getByTestId('loading-indicator')).toHaveCount(0);
       await expect(pageReviewer.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
-
-      // Set Reviewer display name in Open mode
-      await pageReviewer.getByTestId('btn-reviewer-identity').click();
-      await pageReviewer.getByTestId('identity-name-input').fill('王校审');
-      await pageReviewer.getByTestId('btn-apply-identity').click();
-      await expect(pageReviewer.getByTestId('reviewer-avatar-initial')).toHaveText('王');
+      await expect(pageReviewer.getByTestId('reviewer-avatar-initial')).toHaveText('1');
       await expect(pageReviewer.getByTestId('btn-reviewer-identity')).toHaveAttribute(
         'aria-label',
-        /王校审/,
+        /演示用户 1/,
       );
 
-      // Designer opens the same drawing in second isolated BrowserContext
+      // Tab 2 opens the same drawing in the SAME BrowserContext -> automatically claims slot 2 ('演示用户 2') with zero manual editing
       await pageDesigner.goto(`/?docId=${encodeURIComponent(docId)}`);
       await expect(pageDesigner.getByTestId('loading-indicator')).toHaveCount(0);
       await expect(pageDesigner.getByTestId('btn-layout-switcher')).toBeVisible();
-
-      await pageDesigner.getByTestId('btn-reviewer-identity').click();
-      await pageDesigner.getByTestId('identity-name-input').fill('李设计');
-      await pageDesigner.getByTestId('btn-apply-identity').click();
-      await expect(pageDesigner.getByTestId('reviewer-avatar-initial')).toHaveText('李');
+      await expect(pageDesigner.getByTestId('reviewer-avatar-initial')).toHaveText('2');
       await expect(pageDesigner.getByTestId('btn-reviewer-identity')).toHaveAttribute(
         'aria-label',
-        /李设计/,
+        /演示用户 2/,
       );
 
-      // Both contexts see 2 online collaborators in the room via the identity popover badge
+      // Both tabs see 2 online collaborators in the room via the read-only identity card (zero inputs/apply button)
       await pageReviewer.getByTestId('btn-reviewer-identity').click();
+      await expect(pageReviewer.getByTestId('reviewer-identity-name')).toHaveText('演示用户 1');
       await expect(pageReviewer.getByTestId('reviewer-connection-badge')).toContainText('2 在线', {
         timeout: 5000,
       });
+      await expect(pageReviewer.getByTestId('reviewer-identity-popover').locator('input')).toHaveCount(0);
       await pageReviewer.keyboard.press('Escape');
 
       await pageDesigner.getByTestId('btn-reviewer-identity').click();
+      await expect(pageDesigner.getByTestId('reviewer-identity-name')).toHaveText('演示用户 2');
       await expect(pageDesigner.getByTestId('reviewer-connection-badge')).toContainText('2 在线', {
         timeout: 5000,
       });
       await pageDesigner.keyboard.press('Escape');
+
+      // Verify single-slot mutex & exact HUD alignment (top === --xcad-topbar-offset, rightGap === 12px) across 3 viewports
+      for (const vp of [
+        { width: 1280, height: 800 },
+        { width: 800, height: 800 },
+        { width: 390, height: 844 },
+      ]) {
+        await pageReviewer.setViewportSize(vp);
+        // Open DisplaySettingsPanel first, then open 审图身份 -> DisplaySettingsPanel closes (zero overlap)
+        await pageReviewer.getByTestId('btn-display-settings').click();
+        await expect(pageReviewer.getByTestId('display-settings-panel')).toBeVisible();
+        await pageReviewer.getByTestId('btn-reviewer-identity').click();
+        await expect(pageReviewer.getByTestId('reviewer-identity-popover')).toBeVisible();
+        await expect(pageReviewer.getByTestId('display-settings-panel')).toHaveCount(0);
+
+        await expect(async () => {
+          const metrics = await pageReviewer.evaluate(() => {
+            const pop = document.querySelector('[data-testid="reviewer-identity-popover"]')?.closest(
+              '[data-popover-content="true"]',
+            ) as HTMLElement | null;
+            const topbar = document.querySelector('[data-testid="app-topbar"]') as HTMLElement | null;
+            const rawOffset = getComputedStyle(document.documentElement)
+              .getPropertyValue('--xcad-topbar-offset')
+              .trim();
+            const topbarOffset = Number.parseFloat(rawOffset);
+            const rect = pop?.getBoundingClientRect();
+            const topbarRect = topbar?.getBoundingClientRect();
+            const vw = document.documentElement.clientWidth || window.innerWidth;
+            return {
+              topbarOffset,
+              popTop: rect?.top ?? -1,
+              popRightGap: rect ? vw - rect.right : -1,
+              topbarBottom: topbarRect?.bottom ?? -1,
+              popHeight: rect?.height ?? -1,
+            };
+          });
+          expect(Math.abs(metrics.popTop - metrics.topbarOffset)).toBeLessThanOrEqual(2);
+          expect(Math.abs(metrics.popRightGap - 12)).toBeLessThanOrEqual(2);
+          expect(metrics.popTop).toBeGreaterThanOrEqual(metrics.topbarBottom + 10);
+          expect(metrics.popHeight).toBeLessThan(120);
+        }).toPass({ timeout: 3000 });
+
+        await pageReviewer.keyboard.press('Escape');
+      }
+      await pageReviewer.setViewportSize({ width: 1280, height: 800 });
 
       const revCanvas = pageReviewer.getByTestId('cad-canvas');
       const box = (await revCanvas.boundingBox())!;
@@ -418,8 +461,7 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
 
       expect(pageErrors).toEqual([]);
     } finally {
-      await ctxReviewer.close();
-      await ctxDesigner.close();
+      await ctx.close();
     }
   });
 

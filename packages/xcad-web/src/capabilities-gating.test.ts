@@ -62,7 +62,6 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
       authMode: 'bearer' as const,
       userName: '陈工',
       roleLabel: null,
-      userSub: 'u-1',
       peerCount: 0,
       connectionState: 'connected' as const,
     };
@@ -269,7 +268,6 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
         authMode: 'bearer',
         userName: '匿名访客',
         roleLabel: null,
-        userSub: 'u-nolabel',
         peerCount: 0,
         connectionState: 'disconnected',
       },
@@ -277,7 +275,7 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
     });
     await capWrap.get('[data-testid="reviewer-identity-locked"]').trigger('click');
     await flushPromises();
-    expect(capWrap.find('[data-testid="reviewer-identity-role"]').exists()).toBe(false);
+    expect(document.body.querySelector('[data-testid="reviewer-identity-role"]')).toBeNull();
     capWrap.unmount();
 
     // App.vue with drawing:read ONLY hides empty-open-btn and library btn-add-drawing

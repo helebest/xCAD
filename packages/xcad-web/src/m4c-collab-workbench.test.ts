@@ -143,30 +143,41 @@ describe('SnapshotBlobLruCache (authenticated vol=3 thumbnail lifecycle)', () =>
 });
 
 describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
-  it('allows editing name in Open mode without legacy role radios and emits updateIdentity', async () => {
+  it('renders pure read-only card in Open mode with numeric slot avatar and conditional collab badge', async () => {
     const wrapper = mount(ReviewerIdentityCapsule, {
       props: {
         authMode: 'open',
-        userName: '王校审',
+        userName: '演示用户 1',
+        avatarText: '1',
         roleLabel: null,
-        userSub: 'local-reviewer',
         peerCount: 1,
         connectionState: 'connected',
+        inCollabRoom: true,
       },
+      attachTo: document.body,
     });
+    try {
+      expect(wrapper.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('1');
+      expect(wrapper.get('[data-testid="btn-reviewer-identity"]').attributes('aria-label')).toContain(
+        '演示用户 1',
+      );
 
-    expect(wrapper.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('王');
-    expect(wrapper.get('[data-testid="btn-reviewer-identity"]').attributes('aria-label')).toContain('王校审');
-
-    await wrapper.get('[data-testid="btn-reviewer-identity"]').trigger('click');
-    await flushPromises();
-    expect(wrapper.get('[data-testid="reviewer-connection-badge"]').text()).toContain('2');
-    expect(wrapper.find('[data-testid="identity-role-designer"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="identity-name-input"]').setValue('李设计');
-    await wrapper.get('[data-testid="btn-apply-identity"]').trigger('click');
-
-    expect(wrapper.emitted('updateIdentity')?.[0]).toEqual([{ userName: '李设计' }]);
-    wrapper.unmount();
+      await wrapper.get('[data-testid="btn-reviewer-identity"]').trigger('click');
+      await flushPromises();
+      const popover = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+      expect(popover).not.toBeNull();
+      expect(
+        popover?.querySelector('[data-testid="reviewer-connection-badge"]')?.textContent?.trim(),
+      ).toContain('2 在线');
+      expect(popover?.querySelector('[data-testid="reviewer-identity-name"]')?.textContent?.trim()).toBe(
+        '演示用户 1',
+      );
+      expect(popover?.querySelector('input')).toBeNull();
+      expect(popover?.querySelector('[data-testid="btn-apply-identity"]')).toBeNull();
+      expect(popover?.querySelector('[data-testid="identity-role-designer"]')).toBeNull();
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it('displays locked read-only identity avatar & popover in Bearer mode with optional roleLabel', async () => {
@@ -175,23 +186,32 @@ describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
         authMode: 'bearer',
         userName: '张总工',
         roleLabel: '结构总工',
-        userSub: 'sso-user-99',
         peerCount: 0,
         connectionState: 'connected',
+        inCollabRoom: true,
       },
       attachTo: document.body,
     });
+    try {
+      const lockedTrigger = wrapper.get('[data-testid="reviewer-identity-locked"]');
+      expect(wrapper.find('[data-testid="btn-reviewer-identity"]').exists()).toBe(false);
+      expect(lockedTrigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
 
-    const lockedTrigger = wrapper.get('[data-testid="reviewer-identity-locked"]');
-    expect(wrapper.find('[data-testid="btn-reviewer-identity"]').exists()).toBe(false);
-    expect(lockedTrigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
-
-    await lockedTrigger.trigger('click');
-    await flushPromises();
-    expect(wrapper.find('[data-testid="identity-name-input"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="reviewer-identity-name"]').text()).toContain('张总工');
-    expect(wrapper.find('[data-testid="reviewer-identity-role"]').text()).toContain('结构总工');
-    wrapper.unmount();
+      await lockedTrigger.trigger('click');
+      await flushPromises();
+      const popover = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+      expect(popover).not.toBeNull();
+      expect(popover?.querySelector('input')).toBeNull();
+      expect(popover?.querySelector('[data-testid="reviewer-identity-name"]')?.textContent?.trim()).toBe(
+        '张总工',
+      );
+      expect(popover?.querySelector('[data-testid="reviewer-identity-role"]')?.textContent?.trim()).toBe(
+        '结构总工',
+      );
+      expect(popover?.querySelector('[data-testid="reviewer-session-id"]')).toBeNull();
+    } finally {
+      wrapper.unmount();
+    }
   });
 });
 

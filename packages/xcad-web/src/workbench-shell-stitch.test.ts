@@ -47,7 +47,6 @@ const baseIdentityProps = {
   authMode: 'open' as const,
   userName: '张工',
   roleLabel: null,
-  userSub: 'user-zhang-session-1234',
   peerCount: 0,
   connectionState: 'connected' as const,
 };
@@ -269,36 +268,41 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       wrapper.unmount();
     });
 
-    it('converges ReviewerIdentityCapsule trigger to a 28x28 circular single-character avatar with connection dot in both open and bearer modes', async () => {
+    it('converges ReviewerIdentityCapsule trigger to a 28x28 circular avatar with conditional connection dot in both open and bearer modes', async () => {
       const openWrap = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'open',
-          userName: '张工',
+          userName: '演示用户 1',
+          avatarText: '1',
           roleLabel: null,
-          userSub: 'local-zhang-0001',
           peerCount: 2,
           connectionState: 'connected',
+          inCollabRoom: true,
         },
         attachTo: document.body,
       });
+      try {
+        const trigger = openWrap.get('[data-testid="btn-reviewer-identity"]');
+        expect(trigger.classes()).toContain('w-7');
+        expect(trigger.classes()).toContain('h-7');
+        expect(trigger.classes()).toContain('rounded-full');
+        expect(trigger.get('[data-testid="reviewer-avatar-initial"]').text().trim()).toBe('1');
+        const dot = trigger.get('[data-testid="reviewer-connection-dot"]');
+        expect(dot.classes()).toContain('rounded-full');
+        expect(dot.classes()).toContain('bg-status-success');
+        expect(trigger.attributes('aria-label')).toContain('演示用户 1');
+        expect(trigger.attributes('aria-label')).toContain('3 人在线');
 
-      const trigger = openWrap.get('[data-testid="btn-reviewer-identity"]');
-      expect(trigger.classes()).toContain('w-7');
-      expect(trigger.classes()).toContain('h-7');
-      expect(trigger.classes()).toContain('rounded-full');
-      expect(trigger.get('[data-testid="reviewer-avatar-initial"]').text().trim()).toBe('张');
-      const dot = trigger.get('[data-testid="reviewer-connection-dot"]');
-      expect(dot.classes()).toContain('rounded-full');
-      expect(dot.classes()).toContain('bg-status-success');
-      expect(trigger.attributes('aria-label')).toContain('张工');
-      expect(trigger.attributes('aria-label')).toContain('已连接');
-
-      await trigger.trigger('click');
-      await flushPromises();
-      const popover = openWrap.get('[data-testid="reviewer-identity-popover"]');
-      expect(popover.text()).toContain('审图身份');
-      expect(popover.get('[data-testid="reviewer-connection-badge"]').text()).toBe('3 在线');
-      openWrap.unmount();
+        await trigger.trigger('click');
+        await flushPromises();
+        const popover = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+        expect(popover?.textContent).toContain('审图身份');
+        expect(
+          popover?.querySelector('[data-testid="reviewer-connection-badge"]')?.textContent?.trim(),
+        ).toBe('3 在线');
+      } finally {
+        openWrap.unmount();
+      }
 
       // Bearer mode: also 28x28 circular avatar, clicking opens read-only locked identity card
       const bearerWrap = mount(ReviewerIdentityCapsule, {
@@ -306,31 +310,39 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
           authMode: 'bearer',
           userName: 'alice',
           roleLabel: '系统管理员',
-          userSub: 'sso-alice-99',
           peerCount: 1,
           connectionState: 'reconnecting',
+          inCollabRoom: true,
         },
         attachTo: document.body,
       });
+      try {
+        const lockedTrigger = bearerWrap.get('[data-testid="reviewer-identity-locked"]');
+        expect(lockedTrigger.classes()).toContain('w-7');
+        expect(lockedTrigger.classes()).toContain('h-7');
+        expect(lockedTrigger.classes()).toContain('rounded-full');
+        expect(lockedTrigger.get('[data-testid="reviewer-avatar-initial"]').text().trim()).toBe('A');
+        expect(lockedTrigger.get('[data-testid="reviewer-connection-dot"]').classes()).toContain(
+          'bg-status-warning',
+        );
 
-      const lockedTrigger = bearerWrap.get('[data-testid="reviewer-identity-locked"]');
-      expect(lockedTrigger.classes()).toContain('w-7');
-      expect(lockedTrigger.classes()).toContain('h-7');
-      expect(lockedTrigger.classes()).toContain('rounded-full');
-      expect(lockedTrigger.get('[data-testid="reviewer-avatar-initial"]').text().trim()).toBe('A');
-      expect(lockedTrigger.get('[data-testid="reviewer-connection-dot"]').classes()).toContain(
-        'bg-status-warning',
-      );
-
-      await lockedTrigger.trigger('click');
-      await flushPromises();
-      const lockedPop = bearerWrap.get('[data-testid="reviewer-identity-popover"]');
-      expect(lockedPop.text()).toContain('审图身份');
-      expect(lockedPop.get('[data-testid="reviewer-identity-name"]').text()).toContain('alice');
-      expect(lockedPop.get('[data-testid="reviewer-identity-role"]').text()).toContain('管理员');
-      expect(lockedPop.get('[data-testid="collab-peer-count"]').text()).toContain('2');
-      expect(lockedPop.find('[data-testid="identity-name-input"]').exists()).toBe(false);
-      bearerWrap.unmount();
+        await lockedTrigger.trigger('click');
+        await flushPromises();
+        const lockedPop = document.body.querySelector('[data-testid="reviewer-identity-popover"]');
+        expect(lockedPop?.textContent).toContain('审图身份');
+        expect(
+          lockedPop?.querySelector('[data-testid="reviewer-identity-name"]')?.textContent?.trim(),
+        ).toBe('alice');
+        expect(
+          lockedPop?.querySelector('[data-testid="reviewer-identity-role"]')?.textContent?.trim(),
+        ).toContain('管理员');
+        expect(
+          lockedPop?.querySelector('[data-testid="reviewer-connection-badge"]')?.textContent?.trim(),
+        ).toBe('重连中…');
+        expect(lockedPop?.querySelector('input')).toBeNull();
+      } finally {
+        bearerWrap.unmount();
+      }
     });
   });
 
