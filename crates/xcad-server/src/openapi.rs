@@ -1042,6 +1042,34 @@ pub fn build_openapi_3_1_spec() -> Value {
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConflictResponse" } } }
                         }
                     }
+                },
+                "delete": {
+                    "summary": "Soft-delete an annotation with role, ownership, and document-scope checks",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "204": {
+                            "description": "Annotation soft-deleted"
+                        },
+                        "401": {
+                            "description": "Missing or invalid Bearer token",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        },
+                        "403": {
+                            "description": "Insufficient role, ownership, or document scope",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        },
+                        "404": {
+                            "description": "Annotation not found or already deleted",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        },
+                        "409": {
+                            "description": "Concurrent deletion or tombstone mutation conflict",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConflictResponse" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/annotations/{annotationId}/status": {
@@ -1271,6 +1299,16 @@ pub fn build_openapi_3_1_spec() -> Value {
     spec
 }
 
+/// `DELETE /openapi/v1/drawings/{doc_id}/annotations/{annotation_id}`
+async fn openapi_delete_annotation_handler(
+    state: State<AppState>,
+    identity: Extension<SessionIdentity>,
+    path: AxumPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let _ = annotations::delete_annotation_handler(state, identity, path).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Mounts the `/openapi/v1/*` route family onto the shared Axum router.
 pub(crate) fn mount_openapi_routes(router: Router<AppState>) -> Router<AppState> {
     router
@@ -1297,7 +1335,9 @@ pub(crate) fn mount_openapi_routes(router: Router<AppState>) -> Router<AppState>
         )
         .route(
             "/openapi/v1/drawings/{doc_id}/annotations/{annotation_id}",
-            get(annotations::get_annotation_handler).patch(annotations::patch_annotation_handler),
+            get(annotations::get_annotation_handler)
+                .patch(annotations::patch_annotation_handler)
+                .delete(openapi_delete_annotation_handler),
         )
         .route(
             "/openapi/v1/drawings/{doc_id}/annotations/{annotation_id}/status",
