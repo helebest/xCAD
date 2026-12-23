@@ -48,9 +48,9 @@ pub use crate::standalone::{
 };
 use crate::text_layout::{
     is_truetype_cjk_style, measure_single_line_text_width,
-    route_literal_single_line_text_with_profile, route_mtext_with_profile,
-    route_single_line_text_for_style_with_ttf, route_single_line_text_with_profile, FontHeightMode,
-    RoutedCharBox, TextFontResources, TextStyleInput,
+    route_literal_single_line_text_with_profile_search, route_mtext_with_profile_search,
+    route_single_line_text_for_style_with_ttf_search, route_single_line_text_with_profile_search,
+    FontHeightMode, RoutedCharBox, TextFontResources, TextStyleInput,
 };
 use crate::triangulate::{
     normalize_hatch_rings_for_pattern, normalize_hatch_shapes_styled,
@@ -893,10 +893,12 @@ struct LayoutCollector {
     spline_cache: HashMap<usize, SplineCacheEntry>,
     /// Total cached spline sample points (bounded by `MAX_CACHED_SPLINE_SAMPLE_PTS`).
     spline_cached_pts: usize,
+    /// When `false`, skips Stage 1 text search-run / character-box accumulation (`SRH0`/`CHR0`).
+    collect_search: bool,
 }
 
 impl LayoutCollector {
-    fn new(max_primitives: usize, max_blocks: usize) -> Self {
+    fn new(max_primitives: usize, max_blocks: usize, collect_search: bool) -> Self {
         Self {
             lines: Vec::new(),
             wide_centerlines: Vec::new(),
@@ -941,17 +943,19 @@ impl LayoutCollector {
             uncharged_chr_boxes: 0,
             spline_cache: HashMap::new(),
             spline_cached_pts: 0,
+            collect_search,
         }
     }
 
     fn new_shard(
         max_primitives: usize,
         max_blocks: usize,
+        collect_search: bool,
         cumulative_hatch_segments: u64,
         abort_hint: Option<Arc<SharedBudgetAbortHint>>,
         shared_empty_proxy_stubs: Option<SharedEmptyProxyStubs>,
     ) -> Self {
-        let mut c = Self::new(max_primitives, max_blocks);
+        let mut c = Self::new(max_primitives, max_blocks, collect_search);
         c.next_order = 0;
         c.cumulative_hatch_segments = cumulative_hatch_segments;
         c.abort_hint = abort_hint;
@@ -963,6 +967,7 @@ impl LayoutCollector {
     fn new_replay_shard(
         max_primitives: usize,
         max_blocks: usize,
+        collect_search: bool,
         prim_offset: usize,
         analytic_offset: usize,
         expanded_blocks: usize,
@@ -970,7 +975,7 @@ impl LayoutCollector {
         cumulative_hatch_segments: u64,
         shared_empty_proxy_stubs: Option<SharedEmptyProxyStubs>,
     ) -> Self {
-        let mut c = Self::new(max_primitives, max_blocks);
+        let mut c = Self::new(max_primitives, max_blocks, collect_search);
         c.next_order = 0;
         c.prim_budget_offset = prim_offset;
         c.analytic_budget_offset = analytic_offset;
@@ -2324,7 +2329,27 @@ pub fn vectorize_single_layout_bundle(
     opts: &VectorizeOptions,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let (bundle, _timings) =
-        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None)?;
+        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None, true)?;
+    Ok(bundle)
+}
+
+/// Vectorizes a single layout (by index in `doc.layouts`) into a `VectorizedLayoutBundle`,
+/// optionally skipping `SRH0`/`CHR0` search-run collection and `SearchIndex` encoding when
+/// `include_search` is `false`.
+pub fn vectorize_single_layout_bundle_with_search(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+    include_search: bool,
+) -> Result<VectorizedLayoutBundle, VectorizeError> {
+    let (bundle, _timings) = vectorize_single_layout_bundle_profiled_inner(
+        doc,
+        layout_idx,
+        opts,
+        None,
+        None,
+        include_search,
+    )?;
     Ok(bundle)
 }
 
@@ -2335,8 +2360,14 @@ pub fn vectorize_single_layout_bundle_with_threads(
     opts: &VectorizeOptions,
     threads: usize,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
-    let (bundle, _timings) =
-        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, Some(threads), None)?;
+    let (bundle, _timings) = vectorize_single_layout_bundle_profiled_inner(
+        doc,
+        layout_idx,
+        opts,
+        Some(threads),
+        None,
+        true,
+    )?;
     Ok(bundle)
 }
 
@@ -2347,7 +2378,7 @@ pub fn vectorize_single_layout_bundle_profiled(
     layout_idx: usize,
     opts: &VectorizeOptions,
 ) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
-    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None)
+    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None, true)
 }
 
 /// Vectorizes a single layout (by index in `doc.layouts`) using an explicit worker thread count
@@ -2358,7 +2389,7 @@ pub fn vectorize_single_layout_bundle_profiled_with_threads(
     opts: &VectorizeOptions,
     threads: usize,
 ) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
-    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, Some(threads), None)
+    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, Some(threads), None, true)
 }
 
 /// Test-only hook allowing randomized micro-batch size fuzzing against the single-thread oracle.
@@ -2376,6 +2407,7 @@ pub fn vectorize_single_layout_bundle_with_batch_size_for_test(
         opts,
         Some(threads),
         Some(micro_batch_size.max(1)),
+        true,
     )
 }
 
@@ -2385,6 +2417,7 @@ fn vectorize_single_layout_bundle_profiled_inner(
     opts: &VectorizeOptions,
     explicit_threads: Option<usize>,
     force_parallel_batch_size: Option<usize>,
+    include_search: bool,
 ) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
     let total_timer = StageTimer::start();
     let prep_timer = StageTimer::start();
@@ -2445,6 +2478,7 @@ fn vectorize_single_layout_bundle_profiled_inner(
                 MAX_EXPANDED_BLOCKS,
                 effective_threads,
                 force_parallel_batch_size,
+                include_search,
                 Some(&mut timings),
             )?;
             Ok::<_, VectorizeError>((bundle, timings))
@@ -2614,6 +2648,7 @@ fn vectorize_document_bundles_with_budgets_inner(
                 max_blocks,
                 effective_threads,
                 None,
+                true,
                 None,
             )?;
             results.push(bundle);
@@ -2644,6 +2679,7 @@ fn vectorize_document_bundles_with_budgets_inner(
                 max_blocks,
                 effective_threads,
                 None,
+                true,
                 None,
             )?);
         }
@@ -3089,6 +3125,7 @@ fn reduce_work_unit_wave(
             let mut replay = LayoutCollector::new_replay_shard(
                 max_primitives,
                 max_blocks,
+                merged.collect_search,
                 progress.cum_prims,
                 progress.cum_analytic,
                 progress.cum_blocks,
@@ -3134,6 +3171,7 @@ fn reduce_work_unit_wave(
             let mut replay = LayoutCollector::new_replay_shard(
                 max_primitives,
                 max_blocks,
+                merged.collect_search,
                 progress.cum_prims,
                 progress.cum_analytic,
                 progress.cum_blocks,
@@ -3261,6 +3299,7 @@ fn reduce_work_unit_wave(
             uncharged_chr_boxes: _,
             spline_cache: _,
             spline_cached_pts: _,
+            collect_search: _,
         } = shard;
 
         for mut l in lines {
@@ -3358,10 +3397,11 @@ fn vectorize_single_layout_bundle_inner(
     max_blocks: usize,
     effective_threads: usize,
     force_parallel_batch_size: Option<usize>,
+    include_search: bool,
     mut timings: Option<&mut VectorizeStageTimings>,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let expand_timer = StageTimer::start();
-    let mut collector = LayoutCollector::new(max_primitives, max_blocks);
+    let mut collector = LayoutCollector::new(max_primitives, max_blocks, include_search);
     let mut synth_vp_holder: Option<CadViewport> = None;
     let mut active_viewports: Vec<(u8, &CadViewport, ViewportProjection)> = Vec::new();
     let mut vp_preps: Vec<PaperViewportPrep> = Vec::new();
@@ -3576,6 +3616,7 @@ fn vectorize_single_layout_bundle_inner(
                     let mut local = LayoutCollector::new_shard(
                         max_primitives,
                         max_blocks,
+                        include_search,
                         wave_prefix_hatch,
                         Some(Arc::clone(&abort_hint)),
                         Some(Arc::clone(&shared_empty_proxy_stubs)),
@@ -4225,9 +4266,6 @@ fn vectorize_single_layout_bundle_inner(
         sort_encode_us,
         search_encode_us,
     ) = if emitted_total_prims <= opts.progressive_threshold_prims {
-        let remap: Vec<Option<(u8, u32)>> = (0..all_xcf_entities.len())
-            .map(|i| Some((0u8, i as u32)))
-            .collect();
         if let Some(t) = timings.as_deref_mut() {
             t.partition_us = partition_timer.elapsed_us();
         }
@@ -4239,79 +4277,92 @@ fn vectorize_single_layout_bundle_inner(
         } else {
             0
         };
+        let entity_count = all_xcf_entities.len();
 
-        let (primary_res, search_res) = parallel::par_join(
-            effective_threads,
-            move || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
-                let st = StageTimer::start();
-                sort_lines_and_tris_with_threads(
-                    &mut all_xcf_lines,
-                    &mut all_xcf_tris,
-                    effective_threads,
-                );
-                let mut primary_texts = Vec::with_capacity(all_text_items.len());
-                for txt in all_text_items {
-                    let (text_off, text_len) = pool
-                        .push(&txt.text)
-                        .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-                    let (font_off, font_len) = pool
-                        .push(&txt.font)
-                        .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-                    primary_texts.push(XcfTextRecord {
-                        anchor_rte: txt.anchor_rte,
-                        basis_u: txt.basis_u,
-                        basis_v: txt.basis_v,
-                        rgba: txt.rgba,
-                        layer_id: txt.layer_id,
-                        viewport_id: txt.viewport_id,
-                        decor_flags: txt.decor_flags,
-                        order_and_flags: txt.order_and_flags,
-                        text_off,
-                        text_len,
-                        font_off,
-                        font_len,
-                        entity_idx: txt.entity_idx,
-                    });
-                }
-                let primary_scene = XcfScene {
-                    head,
-                    strings: pool.into_bytes(),
-                    layouts: vec![XcfLayoutEntry {
-                        extents_f64: extents,
-                        name_off: lay_name_off,
-                        name_len: lay_name_len,
-                        prim_count,
-                        layout_id,
-                        is_paper: u8::from(is_paper),
-                        flags: layout_flags,
-                    }],
-                    layers: xcf_layers,
-                    viewports: xcf_viewports,
-                    clip_verts: xcf_clip_verts,
-                    lines: all_xcf_lines,
-                    tris: all_xcf_tris,
-                    texts: primary_texts,
-                    entities: all_xcf_entities,
-                    images: all_xcf_images,
-                    tiles: Vec::new(),
-                    search_runs: Vec::new(),
-                    char_boxes: Vec::new(),
-                };
-                let primary_xcf_raw_bytes = primary_scene
-                    .encode_with_analytic(&all_xcf_analytic, XcfMode::Compact, XcfCompression::Raw)
-                    .map_err(|e| {
-                        VectorizeError::Encode(format!(
-                            "failed encoding XCF v1 layout '{layout_name_ref}': {e}"
-                        ))
-                    })?;
-                Ok((primary_scene, primary_xcf_raw_bytes, st.elapsed_us()))
-            },
-            || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
-                let st = StageTimer::start();
-                let (sc, bytes) = build_search_index_scene(head, origin, search_runs_ref, &remap)?;
-                Ok((sc, bytes, st.elapsed_us()))
-            },
-        );
+        let build_primary = move || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
+            let st = StageTimer::start();
+            sort_lines_and_tris_with_threads(
+                &mut all_xcf_lines,
+                &mut all_xcf_tris,
+                effective_threads,
+            );
+            let mut primary_texts = Vec::with_capacity(all_text_items.len());
+            for txt in all_text_items {
+                let (text_off, text_len) = pool
+                    .push(&txt.text)
+                    .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                let (font_off, font_len) = pool
+                    .push(&txt.font)
+                    .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                primary_texts.push(XcfTextRecord {
+                    anchor_rte: txt.anchor_rte,
+                    basis_u: txt.basis_u,
+                    basis_v: txt.basis_v,
+                    rgba: txt.rgba,
+                    layer_id: txt.layer_id,
+                    viewport_id: txt.viewport_id,
+                    decor_flags: txt.decor_flags,
+                    order_and_flags: txt.order_and_flags,
+                    text_off,
+                    text_len,
+                    font_off,
+                    font_len,
+                    entity_idx: txt.entity_idx,
+                });
+            }
+            let primary_scene = XcfScene {
+                head,
+                strings: pool.into_bytes(),
+                layouts: vec![XcfLayoutEntry {
+                    extents_f64: extents,
+                    name_off: lay_name_off,
+                    name_len: lay_name_len,
+                    prim_count,
+                    layout_id,
+                    is_paper: u8::from(is_paper),
+                    flags: layout_flags,
+                }],
+                layers: xcf_layers,
+                viewports: xcf_viewports,
+                clip_verts: xcf_clip_verts,
+                lines: all_xcf_lines,
+                tris: all_xcf_tris,
+                texts: primary_texts,
+                entities: all_xcf_entities,
+                images: all_xcf_images,
+                tiles: Vec::new(),
+                search_runs: Vec::new(),
+                char_boxes: Vec::new(),
+            };
+            let primary_xcf_raw_bytes = primary_scene
+                .encode_with_analytic(&all_xcf_analytic, XcfMode::Compact, XcfCompression::Raw)
+                .map_err(|e| {
+                    VectorizeError::Encode(format!(
+                        "failed encoding XCF v1 layout '{layout_name_ref}': {e}"
+                    ))
+                })?;
+            Ok((primary_scene, primary_xcf_raw_bytes, st.elapsed_us()))
+        };
+
+        let (primary_res, search_res) = if include_search {
+            let remap: Vec<Option<(u8, u32)>> =
+                (0..entity_count).map(|i| Some((0u8, i as u32))).collect();
+            parallel::par_join(
+                effective_threads,
+                build_primary,
+                || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
+                    let st = StageTimer::start();
+                    let (sc, bytes) =
+                        build_search_index_scene(head, origin, search_runs_ref, &remap)?;
+                    Ok((sc, bytes, st.elapsed_us()))
+                },
+            )
+        } else {
+            (
+                build_primary(),
+                Ok((XcfScene::empty_model(), Vec::new(), 0)),
+            )
+        };
         let (primary_scene, primary_xcf_raw_bytes, sort_encode_us) = primary_res?;
         let (search_scene, search_xcf_raw_bytes, search_encode_us) = search_res?;
         (
@@ -4359,67 +4410,76 @@ fn vectorize_single_layout_bundle_inner(
             strings: Vec<u8>,
         }
 
-        let ((tiles_res, lod0_prep_res, tiles_lod0_us), search_res) = parallel::par_join(
-            effective_threads,
-            move || {
-                let st = StageTimer::start();
-                let (tiles_res, lod0_prep_res) = parallel::par_join(
-                    effective_threads,
-                    move || {
-                        encode_progressive_tile_buckets(
-                            head,
-                            grid_order,
-                            tile_buckets,
-                            effective_threads,
-                        )
-                    },
-                    move || -> Result<Lod0Prepared, VectorizeError> {
-                        sort_lines_and_tris_with_threads(
-                            &mut lod0_lines,
-                            &mut lod0_tris,
-                            effective_threads,
-                        );
-                        let mut primary_texts = Vec::with_capacity(lod0_text_items.len());
-                        for txt in lod0_text_items {
-                            let (text_off, text_len) = pool
-                                .push(&txt.text)
-                                .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-                            let (font_off, font_len) = pool
-                                .push(&txt.font)
-                                .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-                            primary_texts.push(XcfTextRecord {
-                                anchor_rte: txt.anchor_rte,
-                                basis_u: txt.basis_u,
-                                basis_v: txt.basis_v,
-                                rgba: txt.rgba,
-                                layer_id: txt.layer_id,
-                                viewport_id: txt.viewport_id,
-                                decor_flags: txt.decor_flags,
-                                order_and_flags: txt.order_and_flags,
-                                text_off,
-                                text_len,
-                                font_off,
-                                font_len,
-                                entity_idx: txt.entity_idx,
-                            });
-                        }
-                        Ok(Lod0Prepared {
-                            lines: lod0_lines,
-                            tris: lod0_tris,
-                            texts: primary_texts,
-                            strings: pool.into_bytes(),
-                        })
-                    },
-                );
-                (tiles_res, lod0_prep_res, st.elapsed_us())
-            },
-            || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
-                let st = StageTimer::start();
-                let (sc, bytes) =
-                    build_search_index_scene(head, origin, search_runs_ref, &entity_remap)?;
-                Ok((sc, bytes, st.elapsed_us()))
-            },
-        );
+        let build_tiles_and_lod0 = move || {
+            let st = StageTimer::start();
+            let (tiles_res, lod0_prep_res) = parallel::par_join(
+                effective_threads,
+                move || {
+                    encode_progressive_tile_buckets(
+                        head,
+                        grid_order,
+                        tile_buckets,
+                        effective_threads,
+                    )
+                },
+                move || -> Result<Lod0Prepared, VectorizeError> {
+                    sort_lines_and_tris_with_threads(
+                        &mut lod0_lines,
+                        &mut lod0_tris,
+                        effective_threads,
+                    );
+                    let mut primary_texts = Vec::with_capacity(lod0_text_items.len());
+                    for txt in lod0_text_items {
+                        let (text_off, text_len) = pool
+                            .push(&txt.text)
+                            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                        let (font_off, font_len) = pool
+                            .push(&txt.font)
+                            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                        primary_texts.push(XcfTextRecord {
+                            anchor_rte: txt.anchor_rte,
+                            basis_u: txt.basis_u,
+                            basis_v: txt.basis_v,
+                            rgba: txt.rgba,
+                            layer_id: txt.layer_id,
+                            viewport_id: txt.viewport_id,
+                            decor_flags: txt.decor_flags,
+                            order_and_flags: txt.order_and_flags,
+                            text_off,
+                            text_len,
+                            font_off,
+                            font_len,
+                            entity_idx: txt.entity_idx,
+                        });
+                    }
+                    Ok(Lod0Prepared {
+                        lines: lod0_lines,
+                        tris: lod0_tris,
+                        texts: primary_texts,
+                        strings: pool.into_bytes(),
+                    })
+                },
+            );
+            (tiles_res, lod0_prep_res, st.elapsed_us())
+        };
+
+        let ((tiles_res, lod0_prep_res, tiles_lod0_us), search_res) = if include_search {
+            parallel::par_join(
+                effective_threads,
+                build_tiles_and_lod0,
+                || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
+                    let st = StageTimer::start();
+                    let (sc, bytes) =
+                        build_search_index_scene(head, origin, search_runs_ref, &entity_remap)?;
+                    Ok((sc, bytes, st.elapsed_us()))
+                },
+            )
+        } else {
+            (
+                build_tiles_and_lod0(),
+                Ok((XcfScene::empty_model(), Vec::new(), 0)),
+            )
+        };
 
         let (primary_tile_entries, tiles) = tiles_res?;
         let Lod0Prepared {
@@ -6818,7 +6878,7 @@ fn emit_entity(
             };
             // Per DXF/DWG spec, TEXT group 41 (`width_factor`) and 51 (`oblique_rad`) are final
             // entity-level overrides (never multiplied by or added to `STYLE` defaults).
-            let routed = route_single_line_text_with_profile(
+            let routed = route_single_line_text_with_profile_search(
                 ctx.fonts,
                 raw_text,
                 style_font,
@@ -6832,6 +6892,7 @@ fn emit_entity(
                 *oblique_rad,
                 *horiz_align,
                 *vert_align,
+                out.collect_search,
             );
             let eff_local_rot = if (*horiz_align == 3 || *horiz_align == 5)
                 && ((align_pt[0] - ins_pt[0]).hypot(align_pt[1] - ins_pt[1]) > 1.0e-6)
@@ -6914,7 +6975,7 @@ fn emit_entity(
                 .copied()
                 .unwrap_or_default();
             let rot = x_axis_dir[1].atan2(x_axis_dir[0]);
-            let routed = route_mtext_with_profile(
+            let routed = route_mtext_with_profile_search(
                 ctx.fonts,
                 raw_text,
                 &style_input,
@@ -6926,6 +6987,7 @@ fn emit_entity(
                 ts.map(|s| s.width_factor).unwrap_or(1.0),
                 ts.map(|s| s.oblique_rad).unwrap_or(0.0),
                 *attachment,
+                out.collect_search,
             );
             with_entity_plane(out, wcs_const_z_plane(ins_pt[2]), deferred_proj, |out| {
                 emit_routed_text(
@@ -7232,7 +7294,7 @@ fn emit_entity(
                         codepage_enc: Some(codepage_enc),
                     };
                     let ins2 = [ole_txt.ins_pt[0], ole_txt.ins_pt[1]];
-                    let routed = route_literal_single_line_text_with_profile(
+                    let routed = route_literal_single_line_text_with_profile_search(
                         ctx.fonts,
                         &ole_txt.text,
                         &style_input,
@@ -7244,6 +7306,7 @@ fn emit_entity(
                         0.0,
                         ole_txt.horiz_align,
                         ole_txt.vert_align,
+                        out.collect_search,
                     );
                     let txt_style = ResolvedStyle {
                         rgba: ole_txt.rgba,
@@ -8415,7 +8478,7 @@ where
             }
         }
 
-        let routed = route_single_line_text_for_style_with_ttf(
+        let routed = route_single_line_text_for_style_with_ttf_search(
             ctx.fonts,
             label_text,
             style_font,
@@ -8429,6 +8492,7 @@ where
             oblique_rad,
             0,
             0,
+            out.collect_search,
         );
         for s in &routed.shx_strokes {
             out.push_line(RawLinePrim {
@@ -10166,6 +10230,10 @@ fn emit_routed_text(
             },
             out,
         )?;
+    }
+
+    if !out.collect_search {
+        return Ok(());
     }
 
     for srun in &routed.search_runs {
