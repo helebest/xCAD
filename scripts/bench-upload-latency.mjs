@@ -49,6 +49,27 @@ export const SUBFRAME_KIND_SEARCH_INDEX = 2;
 export const INITIAL_RANGE_PROBE_BYTES = 65536;
 export const DEFAULT_POLL_INTERVAL_MS = 50;
 export const DEFAULT_POLL_TIMEOUT_MS = 300_000;
+export const CLEANUP_TIMEOUT_MS = 5_000;
+
+function createDeadlineSignal(deadlineMs, contextLabel) {
+  const remaining = deadlineMs - performance.now();
+  if (remaining <= 0) {
+    throw new Error(`Timed out waiting for ${contextLabel}`);
+  }
+  return AbortSignal.timeout(Math.max(1, Math.ceil(remaining)));
+}
+
+function assertUniqueFileNames(names, contextLabel) {
+  const seen = new Set();
+  for (const name of names) {
+    if (seen.has(name)) {
+      throw new Error(
+        `Duplicate fileName "${name}" in ${contextLabel}; benchmark inputs must have distinct file names`,
+      );
+    }
+    seen.add(name);
+  }
+}
 
 function roundMs(value) {
   return Number(value.toFixed(3));
@@ -123,14 +144,30 @@ export function parseServerTiming(headerValue) {
 }
 
 /**
+ * Parses `Content-Range: bytes <start>-<end>/<total|*>` into `{ start, end, total }` or `null`.
+ */
+export function parseContentRange(headerValue) {
+  if (!headerValue || typeof headerValue !== 'string') return null;
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(headerValue.trim());
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = match[3] === '*' ? null : Number(match[3]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+    return null;
+  }
+  if (total !== null && (!Number.isSafeInteger(total) || total <= end)) {
+    return null;
+  }
+  return { start, end, total };
+}
+
+/**
  * Parses `Content-Range: bytes <start>-<end>/<total>` and returns `<total>` or `null`.
  */
 export function parseContentRangeTotalLength(headerValue) {
-  if (!headerValue || typeof headerValue !== 'string') return null;
-  const match = /^bytes\s+\d+-\d+\/(\d+)$/i.exec(headerValue.trim());
-  if (!match) return null;
-  const total = Number(match[1]);
-  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+  const parsed = parseContentRange(headerValue);
+  return parsed ? parsed.total : null;
 }
 
 /**
@@ -318,7 +355,7 @@ function verifySubframeWireChecksum(bytes, expectedEtagXxh3Hex, label) {
   }
 }
 
-async function fetchRangeChunk(url, offset, length, baseHeaders = {}) {
+async function fetchRangeChunk(url, offset, length, baseHeaders = {}, getSignal = null) {
   if (length <= 0) {
     return {
       status: 206,
@@ -336,15 +373,28 @@ async function fetchRangeChunk(url, offset, length, baseHeaders = {}) {
       ...baseHeaders,
       Range: rangeHeader,
     },
+    signal: typeof getSignal === 'function' ? getSignal() : undefined,
   });
   if (resp.status === 206) {
+    const cr = parseContentRange(resp.headers.get('content-range'));
+    if (!cr || cr.start !== offset) {
+      throw new Error(
+        `Invalid or mismatched Content-Range (${resp.headers.get('content-range') ?? 'missing'}) for ${url} (${rangeHeader})`,
+      );
+    }
     const buf = new Uint8Array(await resp.arrayBuffer());
+    const declaredSpan = cr.end - cr.start + 1;
+    if (buf.byteLength !== declaredSpan || buf.byteLength !== length) {
+      throw new Error(
+        `Incomplete 206 Range body for ${url} (${rangeHeader}): expected ${length} bytes (Content-Range span ${declaredSpan}), got ${buf.byteLength}`,
+      );
+    }
     return {
       status: 206,
       rangeHeader,
       bytes: buf,
       transferredBytes: buf.byteLength,
-      totalLength: parseContentRangeTotalLength(resp.headers.get('content-range')),
+      totalLength: cr.total,
     };
   }
   if (resp.status === 200) {
@@ -375,9 +425,11 @@ async function fetchRangeChunk(url, offset, length, baseHeaders = {}) {
  *  - If `ProgressiveArchive`: ensures `TAG_SUBF` directory is loaded, locates `SUBFRAME_KIND_LOD0`,
  *    and when `LOD0` extends past the initial probe, issues Request 2 for the exact `LOD0` byte
  *    range (`206 Partial Content`) without downloading trailing tiles.
+ *  - If server ignores `Range` and responds `200 OK` on a `ProgressiveArchive`: streams incrementally
+ *    only through `TAG_SUBF` + `LOD0` and cancels the remaining trailing-tile stream immediately.
  *  - If `Compact` (or single-frame) and total length > probe size: fetches remaining bytes.
  */
-export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
+export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}, getSignal = null) {
   const requests = [];
   let transferredBytes = 0;
 
@@ -388,13 +440,30 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
       ...baseHeaders,
       Range: probeRange,
     },
+    signal: typeof getSignal === 'function' ? getSignal() : undefined,
   });
 
   if (probeResp.status === 206) {
+    const probeCr = parseContentRange(probeResp.headers.get('content-range'));
+    if (!probeCr || probeCr.start !== 0) {
+      throw new Error(
+        `Invalid or mismatched probe Content-Range (${probeResp.headers.get('content-range') ?? 'missing'}) for ${url}`,
+      );
+    }
     let prefix = new Uint8Array(await probeResp.arrayBuffer());
+    const expectedProbeSpan = probeCr.end - probeCr.start + 1;
+    const expectedProbeLen =
+      probeCr.total !== null
+        ? Math.min(INITIAL_RANGE_PROBE_BYTES, probeCr.total)
+        : expectedProbeSpan;
+    if (prefix.byteLength !== expectedProbeSpan || prefix.byteLength !== expectedProbeLen) {
+      throw new Error(
+        `Incomplete 206 probe body for ${url}: expected ${expectedProbeLen} bytes, got ${prefix.byteLength}`,
+      );
+    }
     transferredBytes += prefix.byteLength;
     requests.push({ range: probeRange, status: 206, byteLen: prefix.byteLength });
-    const totalLength = parseContentRangeTotalLength(probeResp.headers.get('content-range'));
+    const totalLength = probeCr.total;
     const inspection = inspectXcfHeader(prefix);
 
     if (inspection.mode === XCF_MODE_PROGRESSIVE_ARCHIVE) {
@@ -405,6 +474,7 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
           prefix.byteLength,
           reqSubf - prefix.byteLength,
           baseHeaders,
+          getSignal,
         );
         transferredBytes += extra.transferredBytes;
         requests.push({
@@ -426,7 +496,13 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
       if (prefix.byteLength >= lod0End) {
         lod0Bytes = prefix.subarray(lod0.fileOffset, lod0End);
       } else {
-        const lod0Fetch = await fetchRangeChunk(url, lod0.fileOffset, lod0.byteLen, baseHeaders);
+        const lod0Fetch = await fetchRangeChunk(
+          url,
+          lod0.fileOffset,
+          lod0.byteLen,
+          baseHeaders,
+          getSignal,
+        );
         transferredBytes += lod0Fetch.transferredBytes;
         requests.push({
           range: lod0Fetch.rangeHeader,
@@ -434,6 +510,11 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
           byteLen: lod0Fetch.transferredBytes,
         });
         lod0Bytes = lod0Fetch.bytes;
+      }
+      if (lod0Bytes.byteLength !== lod0.byteLen) {
+        throw new Error(
+          `Incomplete Archive Lod0 bytes (${lod0Bytes.byteLength} !== ${lod0.byteLen}) at ${url}`,
+        );
       }
       verifySubframeWireChecksum(lod0Bytes, lod0.etagXxh3Hex, 'Archive Lod0');
 
@@ -456,6 +537,7 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
         prefix.byteLength,
         totalLength - prefix.byteLength,
         baseHeaders,
+        getSignal,
       );
       transferredBytes += tail.transferredBytes;
       requests.push({
@@ -465,7 +547,11 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
       });
       prefix = concatUint8Arrays(prefix, tail.bytes);
     } else if (totalLength === null) {
-      const fullResp = await fetch(url, { method: 'GET', headers: baseHeaders });
+      const fullResp = await fetch(url, {
+        method: 'GET',
+        headers: baseHeaders,
+        signal: typeof getSignal === 'function' ? getSignal() : undefined,
+      });
       if (!fullResp.ok) {
         throw new Error(`Failed full fallback fetch for ${url}: HTTP ${fullResp.status}`);
       }
@@ -488,37 +574,145 @@ export async function fetchFirstScreenRangeXcf(url, baseHeaders = {}) {
   }
 
   if (probeResp.status === 200) {
-    const fullBytes = new Uint8Array(await probeResp.arrayBuffer());
-    transferredBytes += fullBytes.byteLength;
-    requests.push({ range: probeRange, status: 200, byteLen: fullBytes.byteLength });
-    const inspection = inspectXcfHeader(fullBytes);
-    let lod0ByteLen = fullBytes.byteLength;
-    let tileCountFromSubf = 0;
-    let hasSearchSubframe = false;
+    const contentLenHeader = Number(probeResp.headers.get('content-length'));
+    const declaredTotalLen =
+      Number.isSafeInteger(contentLenHeader) && contentLenHeader > 0 ? contentLenHeader : null;
 
-    if (inspection.mode === XCF_MODE_PROGRESSIVE_ARCHIVE) {
-      const directory = parseProgressiveArchiveDirectory(fullBytes);
-      if (!directory.lod0) {
-        throw new Error(`ProgressiveArchive at ${url} is missing a SUBFRAME_KIND_LOD0 entry`);
+    if (!probeResp.body) {
+      const fullBytes = new Uint8Array(await probeResp.arrayBuffer());
+      transferredBytes += fullBytes.byteLength;
+      requests.push({ range: probeRange, status: 200, byteLen: fullBytes.byteLength });
+      const inspection = inspectXcfHeader(fullBytes);
+      let lod0ByteLen = fullBytes.byteLength;
+      let tileCountFromSubf = 0;
+      let hasSearchSubframe = false;
+      if (inspection.mode === XCF_MODE_PROGRESSIVE_ARCHIVE) {
+        const directory = parseProgressiveArchiveDirectory(fullBytes);
+        if (!directory.lod0) {
+          throw new Error(`ProgressiveArchive at ${url} is missing a SUBFRAME_KIND_LOD0 entry`);
+        }
+        const lod0 = directory.lod0;
+        const lod0End = lod0.fileOffset + lod0.byteLen;
+        if (lod0End > fullBytes.byteLength) {
+          throw new Error(
+            `Truncated HTTP 200 ProgressiveArchive at ${url}: LOD0 end ${lod0End} exceeds body ${fullBytes.byteLength}`,
+          );
+        }
+        const lod0Bytes = fullBytes.subarray(lod0.fileOffset, lod0End);
+        verifySubframeWireChecksum(lod0Bytes, lod0.etagXxh3Hex, 'Archive Lod0');
+        lod0ByteLen = lod0Bytes.byteLength;
+        tileCountFromSubf = directory.tiles.length;
+        hasSearchSubframe = directory.searchIndex !== null;
       }
-      const lod0 = directory.lod0;
-      const lod0Bytes = fullBytes.subarray(lod0.fileOffset, lod0.fileOffset + lod0.byteLen);
-      verifySubframeWireChecksum(lod0Bytes, lod0.etagXxh3Hex, 'Archive Lod0');
-      lod0ByteLen = lod0Bytes.byteLength;
-      tileCountFromSubf = directory.tiles.length;
-      hasSearchSubframe = directory.searchIndex !== null;
+      return {
+        xcfModeCode: inspection.mode,
+        xcfMode: xcfModeToLabel(inspection.mode),
+        archiveTotalByteLen: declaredTotalLen ?? fullBytes.byteLength,
+        firstScreenTransferredBytes: transferredBytes,
+        lod0ByteLen,
+        tileCountFromSubf,
+        hasSearchSubframe,
+        requests,
+      };
     }
 
-    return {
-      xcfModeCode: inspection.mode,
-      xcfMode: xcfModeToLabel(inspection.mode),
-      archiveTotalByteLen: fullBytes.byteLength,
-      firstScreenTransferredBytes: transferredBytes,
-      lod0ByteLen,
-      tileCountFromSubf,
-      hasSearchSubframe,
-      requests,
+    // Incremental HTTP 200 stream reader: stops & cancels right after LOD0 for ProgressiveArchive
+    const reader = probeResp.body.getReader();
+    const chunks = [];
+    let receivedLen = 0;
+    let streamDone = false;
+
+    const readAtLeast = async (minBytes) => {
+      while (!streamDone && receivedLen < minBytes) {
+        const { done, value } = await reader.read();
+        if (done) {
+          streamDone = true;
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          receivedLen += value.byteLength;
+        }
+      }
     };
+
+    const flattenBuffered = () => {
+      const out = new Uint8Array(receivedLen);
+      let off = 0;
+      for (const ch of chunks) {
+        out.set(ch, off);
+        off += ch.byteLength;
+      }
+      chunks.length = 0;
+      chunks.push(out);
+      return out;
+    };
+
+    try {
+      await readAtLeast(XCF_HEADER_BYTES + XCF_CHUNK_HEADER_BYTES);
+      let buffered = flattenBuffered();
+      const inspection = inspectXcfHeader(buffered);
+
+      if (inspection.mode === XCF_MODE_PROGRESSIVE_ARCHIVE) {
+        const reqSubf = inspection.subfRequiredBytes ?? XCF_HEADER_BYTES + XCF_CHUNK_HEADER_BYTES;
+        if (receivedLen < reqSubf) {
+          await readAtLeast(reqSubf);
+          buffered = flattenBuffered();
+        }
+        const directory = parseProgressiveArchiveDirectory(buffered);
+        if (!directory.lod0) {
+          throw new Error(`ProgressiveArchive at ${url} is missing a SUBFRAME_KIND_LOD0 entry`);
+        }
+        const lod0 = directory.lod0;
+        const lod0End = lod0.fileOffset + lod0.byteLen;
+        if (receivedLen < lod0End) {
+          await readAtLeast(lod0End);
+          buffered = flattenBuffered();
+        }
+        if (buffered.byteLength < lod0End) {
+          throw new Error(
+            `Truncated HTTP 200 ProgressiveArchive stream at ${url}: LOD0 end ${lod0End} exceeds stream length ${buffered.byteLength}`,
+          );
+        }
+        transferredBytes += buffered.byteLength;
+        requests.push({ range: probeRange, status: 200, byteLen: buffered.byteLength });
+        await reader.cancel().catch(() => {});
+        const lod0Bytes = buffered.subarray(lod0.fileOffset, lod0End);
+        verifySubframeWireChecksum(lod0Bytes, lod0.etagXxh3Hex, 'Archive Lod0');
+        let inferredArchiveLen = buffered.byteLength;
+        for (const sf of directory.subframes) {
+          inferredArchiveLen = Math.max(inferredArchiveLen, sf.fileOffset + sf.byteLen);
+        }
+        return {
+          xcfModeCode: inspection.mode,
+          xcfMode: xcfModeToLabel(inspection.mode),
+          archiveTotalByteLen: declaredTotalLen ?? inferredArchiveLen,
+          firstScreenTransferredBytes: transferredBytes,
+          lod0ByteLen: lod0Bytes.byteLength,
+          tileCountFromSubf: directory.tiles.length,
+          hasSearchSubframe: directory.searchIndex !== null,
+          requests,
+        };
+      }
+
+      // Compact / single-frame: read remaining body to EOF
+      await readAtLeast(Number.MAX_SAFE_INTEGER);
+      const fullBytes = flattenBuffered();
+      transferredBytes += fullBytes.byteLength;
+      requests.push({ range: probeRange, status: 200, byteLen: fullBytes.byteLength });
+      return {
+        xcfModeCode: inspection.mode,
+        xcfMode: xcfModeToLabel(inspection.mode),
+        archiveTotalByteLen: declaredTotalLen ?? fullBytes.byteLength,
+        firstScreenTransferredBytes: transferredBytes,
+        lod0ByteLen: fullBytes.byteLength,
+        tileCountFromSubf: 0,
+        hasSearchSubframe: false,
+        requests,
+      };
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   const errBody = await probeResp.text().catch(() => '');
@@ -532,11 +726,12 @@ function authHeadersFromEnv() {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function resetMockHost(mockHostOrigin) {
+async function resetMockHost(mockHostOrigin, signal) {
   const resp = await fetch(`${normalizeOrigin(mockHostOrigin)}/biz-api/config`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reset: true }),
+    signal,
   });
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
@@ -653,7 +848,7 @@ export async function benchmarkIntegrated({
   const headers = authHeadersFromEnv();
   const notifyUrl = `${mockOrigin}/biz-api/webhook/xcad`;
 
-  await resetMockHost(mockOrigin);
+  await resetMockHost(mockOrigin, AbortSignal.timeout(Math.min(pollTimeoutMs, CLEANUP_TIMEOUT_MS)));
 
   try {
     const form = new FormData();
@@ -663,10 +858,12 @@ export async function benchmarkIntegrated({
     form.append('notifyUrl', notifyUrl);
 
     const t0 = performance.now();
+    const deadline = t0 + pollTimeoutMs;
     const enqueueResp = await fetch(`${origin}/openapi/v1/conversions`, {
       method: 'POST',
       headers,
       body: form,
+      signal: createDeadlineSignal(deadline, `integrated conversion enqueue (${fileName})`),
     });
     if (!enqueueResp.ok) {
       const body = await enqueueResp.text().catch(() => '');
@@ -681,7 +878,6 @@ export async function benchmarkIntegrated({
       throw new Error(`Integrated conversion response missing jobId for ${fileName}`);
     }
 
-    const deadline = t0 + pollTimeoutMs;
     let finalJob = queuedJob;
     let mockDrawing = null;
 
@@ -689,7 +885,11 @@ export async function benchmarkIntegrated({
       if (finalJob.status !== 'succeeded') {
         const jobResp = await fetch(
           `${origin}/openapi/v1/conversions/${encodeURIComponent(jobId)}`,
-          { method: 'GET', headers },
+          {
+            method: 'GET',
+            headers,
+            signal: createDeadlineSignal(deadline, `conversion job status ${jobId}`),
+          },
         );
         if (!jobResp.ok) {
           const body = await jobResp.text().catch(() => '');
@@ -705,7 +905,10 @@ export async function benchmarkIntegrated({
         }
       }
 
-      const drawingsResp = await fetch(`${mockOrigin}/biz-api/drawings`, { method: 'GET' });
+      const drawingsResp = await fetch(`${mockOrigin}/biz-api/drawings`, {
+        method: 'GET',
+        signal: createDeadlineSignal(deadline, `mock host webhook poll (${jobId})`),
+      });
       if (!drawingsResp.ok) {
         const body = await drawingsResp.text().catch(() => '');
         throw new Error(
@@ -720,12 +923,13 @@ export async function benchmarkIntegrated({
         break;
       }
 
-      if (performance.now() >= deadline) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
         throw new Error(
           `Timed out after ${pollTimeoutMs} ms waiting for conversion job ${jobId} (status=${finalJob.status}, webhookReceived=${Boolean(mockDrawing)})`,
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));
     }
 
     const tWebhookReady = performance.now();
@@ -741,7 +945,9 @@ export async function benchmarkIntegrated({
 
     const layoutFileUrl = resolveEndpointUrl(mockOrigin, primaryMockLayout.fileUrl);
     const tRangeStart = performance.now();
-    const rangeResult = await fetchFirstScreenRangeXcf(layoutFileUrl);
+    const rangeResult = await fetchFirstScreenRangeXcf(layoutFileUrl, {}, () =>
+      createDeadlineSignal(deadline, `Range LOD0 fetch (${fileName})`),
+    );
     const tRangeDone = performance.now();
 
     const serverJobRunningMs =
@@ -771,7 +977,7 @@ export async function benchmarkIntegrated({
     };
   } finally {
     try {
-      await resetMockHost(mockOrigin);
+      await resetMockHost(mockOrigin, AbortSignal.timeout(CLEANUP_TIMEOUT_MS));
     } catch (err) {
       console.error(
         '[bench-upload-latency] warning: mock host reset cleanup failed:',
@@ -793,6 +999,10 @@ export async function runBenchmarkSuite({
 }) {
   const normXcad = normalizeOrigin(xcadOrigin);
   const normMock = normalizeOrigin(mockHostOrigin);
+  assertUniqueFileNames(
+    files.map((rawFile) => path.basename(path.resolve(rawFile))),
+    'benchmark suite input files',
+  );
   const results = [];
 
   for (const rawFile of files) {
@@ -919,14 +1129,25 @@ function printBenchmarkSummary(report) {
  * Generates a Markdown comparison report matching files by `fileName` across two benchmark JSON reports.
  */
 export function buildComparisonMarkdown(beforeReport, afterReport) {
+  const beforeResults = Array.isArray(beforeReport?.results) ? beforeReport.results : [];
+  const afterResults = Array.isArray(afterReport?.results) ? afterReport.results : [];
+  assertUniqueFileNames(
+    beforeResults.map((item) => item.fileName),
+    `before report (${beforeReport?.label || 'before'})`,
+  );
+  assertUniqueFileNames(
+    afterResults.map((item) => item.fileName),
+    `after report (${afterReport?.label || 'after'})`,
+  );
+
   const afterByName = new Map();
-  for (const item of afterReport.results || []) {
+  for (const item of afterResults) {
     afterByName.set(item.fileName, item);
   }
 
   const matched = [];
   const unmatchedBefore = [];
-  for (const b of beforeReport.results || []) {
+  for (const b of beforeResults) {
     const a = afterByName.get(b.fileName);
     if (a) {
       matched.push({ fileName: b.fileName, before: b, after: a });
@@ -1647,6 +1868,88 @@ export async function runSelfTest() {
     assert.ok(md.includes('80.0%'), 'expected 80.0% Integrated latency reduction');
     assert.ok(md.includes('Standalone: Server parse'), 'markdown must include Server-Timing parse row');
     assert.ok(md.includes('Integrated: Server Job Running'), 'markdown must include server job row');
+
+    // Case 5: Reject duplicate fileName entries in runBenchmarkSuite & buildComparisonMarkdown
+    await assert.rejects(
+      () =>
+        runBenchmarkSuite({
+          files: [cadFixturePath, cadFixturePath],
+          xcadOrigin: xcadBound.origin,
+          mockHostOrigin: mockBound.origin,
+          quiet: true,
+        }),
+      /Duplicate fileName/,
+    );
+    assert.throws(
+      () =>
+        buildComparisonMarkdown(
+          { results: [{ fileName: 'dup.dwg' }, { fileName: 'dup.dwg' }] },
+          syntheticAfter,
+        ),
+      /Duplicate fileName/,
+    );
+
+    // Case 6: Reject truncated 206 LOD0 Range responses & stream HTTP 200 ProgressiveArchive incrementally
+    const customServer = http.createServer(async (req, res) => {
+      if (req.url === '/trunc-206.xcf') {
+        const hdrOnly = progArchiveLargeLod0.archive.subarray(
+          progArchiveLargeLod0.lod0Entry.fileOffset,
+          progArchiveLargeLod0.lod0Entry.fileOffset + XCF_HEADER_BYTES,
+        );
+        if ((req.headers.range || '').startsWith('bytes=0-')) {
+          const probe = progArchiveLargeLod0.archive.subarray(0, INITIAL_RANGE_PROBE_BYTES);
+          res.writeHead(206, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Range': `bytes 0-${probe.byteLength - 1}/${progArchiveLargeLod0.archive.byteLength}`,
+            'Content-Length': probe.byteLength,
+          });
+          res.end(probe);
+          return;
+        }
+        res.writeHead(206, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Range': `bytes ${progArchiveLargeLod0.lod0Entry.fileOffset}-${progArchiveLargeLod0.lod0Entry.fileOffset + progArchiveLargeLod0.lod0Entry.byteLen - 1}/${progArchiveLargeLod0.archive.byteLength}`,
+          'Content-Length': hdrOnly.byteLength,
+        });
+        res.end(hdrOnly);
+        return;
+      }
+      if (req.url === '/stream-200.xcf') {
+        const lod0EndByte =
+          progArchiveLargeLod0.lod0Entry.fileOffset + progArchiveLargeLod0.lod0Entry.byteLen;
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': progArchiveLargeLod0.archive.byteLength,
+        });
+        res.write(progArchiveLargeLod0.archive.subarray(0, lod0EndByte));
+        // Trailing tiles delayed indefinitely until client cancels stream on LOD0 completion
+        req.on('close', () => {
+          if (!res.writableEnded) res.end();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const customBound = await new Promise((resolve) => {
+      customServer.listen(0, '127.0.0.1', () => {
+        const addr = customServer.address();
+        resolve({ origin: `http://127.0.0.1:${addr.port}` });
+      });
+    });
+    try {
+      await assert.rejects(
+        () => fetchFirstScreenRangeXcf(`${customBound.origin}/trunc-206.xcf`),
+        /Incomplete 206 Range body/,
+      );
+      const streamed200 = await fetchFirstScreenRangeXcf(`${customBound.origin}/stream-200.xcf`);
+      const expectedLod0End =
+        progArchiveLargeLod0.lod0Entry.fileOffset + progArchiveLargeLod0.lod0Entry.byteLen;
+      assert.equal(streamed200.firstScreenTransferredBytes, expectedLod0End);
+      assert.equal(streamed200.archiveTotalByteLen, progArchiveLargeLod0.archive.byteLength);
+      assert.ok(streamed200.firstScreenTransferredBytes < streamed200.archiveTotalByteLen);
+    } finally {
+      await closeServer(customServer);
+    }
 
     const elapsedMs = roundMs(performance.now() - startedAt);
     console.log(
