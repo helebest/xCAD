@@ -72,6 +72,100 @@ function resolveEsbuild() {
  * during standalone UMD/Worker bundling so zero `import.meta` references remain, and
  * minifies inline GLSL/CSS template literals at build time so source stays human-readable.
  */
+// Standard immutable Khronos WebGL2 / OpenGL ES 3.0 numeric constants for UMD inlining.
+const WEBGL2_SPEC_CONSTANTS = {
+  POINTS: 0x0000,
+  LINES: 0x0001,
+  TRIANGLES: 0x0004,
+  TRIANGLE_FAN: 0x0006,
+  ZERO: 0x0000,
+  ONE: 0x0001,
+  SRC_ALPHA: 0x0302,
+  ONE_MINUS_SRC_ALPHA: 0x0303,
+  NEVER: 0x0200,
+  LESS: 0x0201,
+  EQUAL: 0x0202,
+  LEQUAL: 0x0203,
+  GREATER: 0x0204,
+  NOTEQUAL: 0x0205,
+  GEQUAL: 0x0206,
+  ALWAYS: 0x0207,
+  KEEP: 0x1e00,
+  REPLACE: 0x1e01,
+  INCR: 0x1e02,
+  DECR: 0x1e03,
+  INVERT: 0x150a,
+  DEPTH_BUFFER_BIT: 0x0100,
+  STENCIL_BUFFER_BIT: 0x0400,
+  COLOR_BUFFER_BIT: 0x4000,
+  BLEND: 0x0be2,
+  DEPTH_TEST: 0x0b71,
+  STENCIL_TEST: 0x0b90,
+  SCISSOR_TEST: 0x0c11,
+  UNPACK_ALIGNMENT: 0x0cf5,
+  TEXTURE_2D: 0x0de1,
+  TEXTURE_2D_ARRAY: 0x8c1a,
+  TEXTURE0: 0x84c0,
+  NEAREST: 0x2600,
+  LINEAR: 0x2601,
+  CLAMP_TO_EDGE: 0x812f,
+  TEXTURE_MAG_FILTER: 0x2800,
+  TEXTURE_MIN_FILTER: 0x2801,
+  TEXTURE_WRAP_S: 0x2802,
+  TEXTURE_WRAP_T: 0x2803,
+  UNSIGNED_BYTE: 0x1401,
+  UNSIGNED_SHORT: 0x1403,
+  UNSIGNED_INT: 0x1405,
+  FLOAT: 0x1406,
+  RED: 0x1903,
+  RGBA: 0x1908,
+  R8: 0x8229,
+  RGBA8: 0x8058,
+  DEPTH24_STENCIL8: 0x88f0,
+  ARRAY_BUFFER: 0x8892,
+  ELEMENT_ARRAY_BUFFER: 0x8893,
+  UNIFORM_BUFFER: 0x8a11,
+  STATIC_DRAW: 0x88e4,
+  DYNAMIC_DRAW: 0x88e8,
+  FRAGMENT_SHADER: 0x8b30,
+  VERTEX_SHADER: 0x8b31,
+  COMPILE_STATUS: 0x8b81,
+  LINK_STATUS: 0x8b82,
+  FRAMEBUFFER: 0x8d40,
+  RENDERBUFFER: 0x8d41,
+  READ_FRAMEBUFFER: 0x8ca8,
+  DRAW_FRAMEBUFFER: 0x8ca9,
+  COLOR_ATTACHMENT0: 0x8ce0,
+  DEPTH_STENCIL_ATTACHMENT: 0x821a,
+  FRAMEBUFFER_COMPLETE: 0x8cd5,
+  MAX_SAMPLES: 0x8d57,
+  MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+  MAX_RENDERBUFFER_SIZE: 0x84e8,
+  INVALID_INDEX: 0xffffffff,
+};
+
+const WEBGL2_CONST_RE = new RegExp(
+  `(?<!\\.)\\b(?:this\\.(?:_ctx\\.)?gl|this\\._gl|gl)\\.(${Object.keys(WEBGL2_SPEC_CONSTANTS).join('|')})\\b`,
+  'g',
+);
+
+const GLSL_INTERNAL_RENAMES = [
+  ['isLayerVisible', '_lv'],
+  ['drawOrderToNdcZ', '_dz'],
+  ['relativeLuminance', '_rl'],
+  ['resolveAci7Color', '_ra'],
+  ['resolveSceneColor', '_rs'],
+  ['DELTA_L_MIN', '_dl'],
+];
+
+function stripTsComments(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\\])\/\/[^\n]*/g, '$1');
+}
+
+function inlineWebgl2Constants(src) {
+  return src.replace(WEBGL2_CONST_RE, (_m, name) => String(WEBGL2_SPEC_CONSTANTS[name]));
+}
+
 function minifyGlslLiteral(body) {
   const out = [];
   for (const rawLine of body
@@ -91,7 +185,11 @@ function minifyGlslLiteral(body) {
       );
     }
   }
-  return out.join('');
+  let glsl = out.join('');
+  for (const [from, to] of GLSL_INTERNAL_RENAMES) {
+    glsl = glsl.replace(new RegExp(`\\b${from}\\b`, 'g'), to);
+  }
+  return glsl;
 }
 
 function minifyCssRuleLine(body) {
@@ -105,28 +203,37 @@ function minifyCssRuleLine(body) {
 }
 
 function prefixSafePrivateMembers(tsSource) {
+  const codeNoComments = stripTsComments(tsSource);
   const privateNames = new Set();
-  const declRe = /^\s*private\s+(?:readonly\s+|async\s+)*([a-z][A-Za-z0-9_]*)\b/gm;
-  for (const m of tsSource.matchAll(declRe)) {
+  const declRe = /^\s*private\s+(?:(?:readonly|async|static)\s+)*([a-z][A-Za-z0-9_]*)\b/gm;
+  for (const m of codeNoComments.matchAll(declRe)) {
     const name = m[1];
-    if (name && name !== 'constructor' && name.length >= 4 && !name.startsWith('_')) {
+    if (
+      name &&
+      name !== 'constructor' &&
+      name !== 'readonly' &&
+      name !== 'async' &&
+      name !== 'static' &&
+      name.length >= 4 &&
+      !name.startsWith('_')
+    ) {
       privateNames.add(name);
     }
   }
   let out = tsSource;
   for (const name of privateNames) {
-    // Mathematically airtight guard: every `\bname\b` token in the file must be either
-    // the single `private ... name` declaration (1) or `this.name` (K).
-    const allWordMatches = out.match(new RegExp(`\\b${name}\\b`, 'g'))?.length ?? 0;
-    const thisDotMatches = out.match(new RegExp(`\\bthis\\.${name}\\b`, 'g'))?.length ?? 0;
+    const clean = stripTsComments(out);
     const declMatches =
-      out.match(new RegExp(`^\\s*private\\s+(?:readonly\\s+|async\\s+)*${name}\\b`, 'gm'))?.length ??
-      0;
-    if (declMatches !== 1 || thisDotMatches < 1 || allWordMatches !== 1 + thisDotMatches) {
+      clean.match(new RegExp(`^\\s*private\\s+(?:(?:readonly|async|static)\\s+)*${name}\\b`, 'gm'))
+        ?.length ?? 0;
+    const thisDotMatches = clean.match(new RegExp(`\\bthis\\.${name}\\b`, 'g'))?.length ?? 0;
+    const anyDotMatches = clean.match(new RegExp(`\\.${name}\\b`, 'g'))?.length ?? 0;
+    // Safe when declared once as `private ... name` and EVERY `.name` access in the file is `this.name`.
+    if (declMatches !== 1 || thisDotMatches < 1 || anyDotMatches !== thisDotMatches) {
       continue;
     }
     const declReplace = new RegExp(
-      `(^\\s*private\\s+(?:readonly\\s+|async\\s+)*)${name}\\b`,
+      `(^\\s*private\\s+(?:(?:readonly|async|static)\\s+)*)${name}\\b`,
       'gm',
     );
     const thisReplace = new RegExp(`\\bthis\\.${name}\\b`, 'g');
@@ -142,23 +249,63 @@ function createStripWasmImportMetaPlugin() {
       build.onLoad(
         {
           filter:
-            /[\\/](?:xcad-sdk|xcad-wasm-worker)[\\/]src[\\/](?:index|worker|search-index|viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader|measurement|compare-overlay|camera|ucs-icon|resource-pool|watermark|embed-bridge|markup[\\/]manager|collab[\\/]collab-client|standalone[\\/](?:hud|annotation-popovers|annotations-engine|xcad-sdk|tips))\.ts$/,
+            /[\\/](?:xcad-sdk|xcad-wasm-worker)[\\/]src[\\/](?:index|worker|search-index|viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader|measurement|compare-overlay|camera|ucs-icon|resource-pool|watermark|capture|embed-bridge|markup[\\/](?:manager|ent0-table|params)|collab[\\/]collab-client|standalone[\\/](?:hud|annotation-popovers|annotations-engine|xcad-sdk|tips))\.ts$/,
         },
         async (args) => {
-          const raw = await fs.promises.readFile(args.path, 'utf8');
+          let raw = await fs.promises.readFile(args.path, 'utf8');
+          if (args.path.endsWith(path.join('xcad-wasm-worker', 'src', 'index.ts'))) {
+            // Strip Node.js-only `fs`/`import.meta` fallback paths that are dead in browser UMD bundles.
+            raw = raw
+              .replace(
+                /async function resolveNodeWasmBytes[\s\S]*?\n\}\r?\n/,
+                'async function resolveNodeWasmBytes(): Promise<Uint8Array<ArrayBuffer>> { throw new Error("node"); }\n',
+              )
+              .replace(
+                /new URL\(['"]\.\.\/pkg\/xcad_core_bg\.wasm['"],\s*import\.meta\.url\)/g,
+                'new URL("http://localhost")',
+              );
+          }
+          if (/[\\/](?:renderer|gpu-context|glyph-atlas)\.ts$/.test(args.path)) {
+            raw = inlineWebgl2Constants(raw);
+          }
           return { contents: prefixSafePrivateMembers(raw), loader: 'ts' };
         },
       );
       build.onLoad({ filter: /xcad_core\.js$/ }, async (args) => {
         const raw = await fs.promises.readFile(args.path, 'utf8');
-        const patched = raw.replace(
-          /new URL\(\s*['"]xcad_core_bg\.wasm['"]\s*,\s*import\.meta\.url\s*\)/g,
-          'undefined',
-        );
+        const patched = raw
+          .replace(
+            /new URL\(\s*['"]xcad_core_bg\.wasm['"]\s*,\s*import\.meta\.url\s*\)/g,
+            'undefined',
+          )
+          .replace(
+            /if \(Symbol\.dispose\) \w+\.prototype\[Symbol\.dispose\] = \w+\.prototype\.free;/g,
+            '',
+          )
+          .replace(
+            /const (\w+Finalization) = \(typeof FinalizationRegistry === 'undefined'\)\s*\?\s*\{ register: \(\) => \{\}, unregister: \(\) => \{\} \}\s*:\s*new FinalizationRegistry\(([^\n]+)\);/g,
+            'const $1 = /*#__PURE__*/(() => typeof FinalizationRegistry === "undefined" ? { register() {}, unregister() {} } : new FinalizationRegistry($2))();',
+          )
+          .replace(
+            /async function __wbg_load\(module, imports\) \{[\s\S]*?\n\}\r?\n\r?\nfunction initSync/,
+            'async function __wbg_load(module, imports) { const instance = await WebAssembly.instantiate(module, imports); return instance instanceof WebAssembly.Instance ? { instance, module } : instance; }\nfunction initSync',
+          )
+          .replace(/\bthis\.__wbg_ptr\b/g, 'this._w')
+          .replace(/\bwasm\.__wbindgen_add_to_stack_pointer\b/g, '_wsp')
+          .replace(/\bwasm\.__wbindgen_export2\b/g, '_wx2')
+          .replace(/\bwasm\.__wbindgen_export\b/g, '_wx1')
+          .replace(
+            'let wasmModule, wasmInstance, wasm;',
+            'let wasmModule, wasmInstance, wasm, _wsp, _wx1, _wx2;',
+          )
+          .replace(
+            'wasm = instance.exports;',
+            'wasm = instance.exports; _wsp = wasm.__wbindgen_add_to_stack_pointer; _wx1 = wasm.__wbindgen_export; _wx2 = wasm.__wbindgen_export2;',
+          );
         return { contents: patched, loader: 'js' };
       });
       build.onLoad({ filter: /[\\/]shaders\.ts$/ }, async (args) => {
-        const raw = await fs.promises.readFile(args.path, 'utf8');
+        const raw = stripTsComments(await fs.promises.readFile(args.path, 'utf8'));
         const patched = raw.replace(/`([^`]*)`/g, (match, body) => {
           if (body.includes('#version')) {
             return `\`${minifyGlslLiteral(body)}\``;
@@ -180,9 +327,14 @@ function createStripWasmImportMetaPlugin() {
         );
         if (!rules.length) return { contents: raw, loader: 'ts' };
         const css = rules.join('\n');
-        const expr = !css.includes('$')
-          ? `${JSON.stringify(css.replaceAll('.xcad-sdk-stage .xcad-sdk-', '$'))}.replaceAll('$','.xcad-sdk-stage .xcad-sdk-')`
-          : JSON.stringify(css);
+        let expr;
+        if (!css.includes('$') && !css.includes('~')) {
+          expr = `${JSON.stringify(css.replaceAll('.xcad-sdk-stage .xcad-sdk-', '$').replaceAll('.xcad-sdk-stage', '~'))}.replaceAll('$','.xcad-sdk-stage .xcad-sdk-').replaceAll('~','.xcad-sdk-stage')`;
+        } else if (!css.includes('$')) {
+          expr = `${JSON.stringify(css.replaceAll('.xcad-sdk-stage .xcad-sdk-', '$'))}.replaceAll('$','.xcad-sdk-stage .xcad-sdk-')`;
+        } else {
+          expr = JSON.stringify(css);
+        }
         const patched = raw.replace(
           /export const XCAD_SDK_SCOPED_CSS = \[[\s\S]*?\]\.join\('\\n'\);/,
           () => `export const XCAD_SDK_SCOPED_CSS = ${expr};`,
@@ -363,12 +515,14 @@ export async function buildStandaloneSdk() {
       __XCAD_INLINE_WORKER_CODE__: '""',
     },
   });
-  const workerCode = workerResult.outputFiles[0].text;
+  const workerCode = workerResult.outputFiles[0].text.trim();
   if (/\bimport\.meta\b/.test(workerCode)) {
     throw new Error('[build-standalone-sdk] FAIL: residual import.meta reference found in worker bundle');
   }
 
-  // 2. Bundle Main Standalone XCadSDK with inlined WASM Base64 + inlined Worker IIFE string.
+  // 2. Bundle Main Standalone XCadSDK with hoisted WASM Base64 (keeps JS contiguous for gzip's
+  //    32 KiB LZ77 sliding window) and unescaped inline Worker IIFE wrapper.
+  const WORKER_MARKER = '__XCAD_INLINE_WORKER_CODE_MARKER__';
   const mainResult = await esbuild.build({
     entryPoints: [UMD_ENTRY],
     bundle: true,
@@ -387,11 +541,20 @@ export async function buildStandaloneSdk() {
     plugins: [stripPlugin],
     define: {
       __XCAD_UMD_STANDALONE__: 'true',
-      __XCAD_INLINE_WASM_BASE64__: JSON.stringify(wasmBase64),
-      __XCAD_INLINE_WORKER_CODE__: JSON.stringify(workerCode),
+      __XCAD_INLINE_WASM_BASE64__: '__XCAD_WASM_B64__',
+      __XCAD_INLINE_WORKER_CODE__: JSON.stringify(WORKER_MARKER),
     },
   });
-  const mainIife = mainResult.outputFiles[0].text;
+  const markerLiteral = JSON.stringify(WORKER_MARKER);
+  if (!mainResult.outputFiles[0].text.includes(markerLiteral)) {
+    throw new Error('[build-standalone-sdk] FAIL: inline worker marker missing from main bundle');
+  }
+  const mainIife =
+    `var __XCAD_WASM_B64__=${JSON.stringify(wasmBase64)};\n` +
+    mainResult.outputFiles[0].text.replace(
+      markerLiteral,
+      () => `("("+(function(){${workerCode}})+")()")`,
+    );
   const umdCode = wrapIdempotentUmd(mainIife);
 
   const stats = verifyStandaloneUmdBundle(umdCode);

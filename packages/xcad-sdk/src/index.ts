@@ -885,6 +885,7 @@ export class XCadClient {
     signal?: AbortSignal,
     maxRetries = 20,
     useProgressiveBackoff = false,
+    onDownloadProgress?: (loadedBytes: number, totalBytes: number | null) => void,
   ): Promise<ArrayBuffer> {
     this.assertActive();
     if (signal?.aborted) throw createAbortError();
@@ -921,7 +922,47 @@ export class XCadClient {
       if (!response.ok) {
         throw new Error(await readApiErrorMessage(response, `Failed to download ${label}`));
       }
-      return response.arrayBuffer();
+      if (!onDownloadProgress) {
+        return response.arrayBuffer();
+      }
+      const enc = response.headers?.get?.('Content-Encoding')?.trim().toLowerCase() ?? '';
+      const rawLen = !enc || enc === 'identity' ? (response.headers?.get?.('Content-Length') ?? null) : null;
+      const parsedLen = rawLen !== null && /^\s*\d+\s*$/.test(rawLen) ? Number(rawLen.trim()) : Number.NaN;
+      const totalBytes = Number.isSafeInteger(parsedLen) && parsedLen > 0 ? parsedLen : null;
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let loadedBytes = 0;
+        try {
+          while (true) {
+            if (signal?.aborted) {
+              void reader.cancel().catch(() => {});
+              throw createAbortError();
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              chunks.push(value);
+              loadedBytes += value.byteLength;
+              onDownloadProgress(loadedBytes, totalBytes);
+            }
+          }
+        } catch (err) {
+          void reader.cancel().catch(() => {});
+          if (signal?.aborted) throw createAbortError();
+          throw err;
+        }
+        const merged = new Uint8Array(loadedBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        return merged.buffer;
+      }
+      const buf = await response.arrayBuffer();
+      onDownloadProgress(buf.byteLength, totalBytes ?? buf.byteLength);
+      return buf;
     }
     throw new Error(`${label} is still in progress (HTTP 202)`);
   }
@@ -934,6 +975,7 @@ export class XCadClient {
     xcfUrl: string,
     maxRetries = 20,
     signal?: AbortSignal,
+    onDownloadProgress?: (loadedBytes: number, totalBytes: number | null) => void,
   ): Promise<ArrayBuffer> {
     return this.fetchXcfBinaryWith202Backoff(
       xcfUrl,
@@ -941,6 +983,7 @@ export class XCadClient {
       signal,
       maxRetries,
       false,
+      onDownloadProgress,
     );
   }
 
