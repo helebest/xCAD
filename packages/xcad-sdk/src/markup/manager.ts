@@ -27,7 +27,6 @@ import {
   type MarkupKind,
   type MarkupStyle,
   type MarkupTessellationResult,
-  type ReviewerRole,
 } from './types.js';
 
 export {
@@ -55,7 +54,7 @@ export interface CreateLocalAnnotationInput {
   attachments?: AnnotationAttachment[];
   authorSub?: string;
   authorName?: string;
-  authorRole?: ReviewerRole;
+  authorRole?: string;
   nowMs?: number;
 }
 
@@ -85,8 +84,8 @@ export function createLocalAnnotation(input: CreateLocalAnnotationInput): Annota
     severity: 'minor',
     assignee: '',
     authorSub: input.authorSub ?? 'local-reviewer',
-    authorName: input.authorName ?? '审图员',
-    authorRole: input.authorRole ?? 'reviewer',
+    authorName: input.authorName ?? '演示用户',
+    authorRole: input.authorRole ?? '',
     snapshotHashHex: null,
     itemRev: 1,
     createdAtMs: now,

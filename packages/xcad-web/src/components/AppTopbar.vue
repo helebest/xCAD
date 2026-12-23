@@ -7,7 +7,7 @@ import {
   RiSplitCellsHorizontal,
   RiStackLine,
 } from '@remixicon/vue';
-import type { CollabConnectionState, ReviewerRole } from '@xcad/sdk';
+import type { CollabConnectionState } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import MiddleEllipsisText from './MiddleEllipsisText.vue';
 import ReviewerIdentityCapsule from './ReviewerIdentityCapsule.vue';
@@ -33,10 +33,12 @@ const props = withDefaults(
     enableLegacyRevisionMenu?: boolean;
     authMode: 'open' | 'bearer' | string;
     userName: string;
-    userRole: ReviewerRole;
+    roleLabel?: string | null;
     userSub: string;
     peerCount: number;
     connectionState: CollabConnectionState;
+    canUploadDrawing?: boolean;
+    canExportDrawing?: boolean;
   }>(),
   {
     activeDrawingTitle: null,
@@ -50,6 +52,9 @@ const props = withDefaults(
     showWorkbenchTools: true,
     enableLegacyCompare: false,
     enableLegacyRevisionMenu: false,
+    roleLabel: null,
+    canUploadDrawing: true,
+    canExportDrawing: true,
   },
 );
 
@@ -61,7 +66,7 @@ const emit = defineEmits<{
   openPrint: [];
   openSettings: [];
   addDrawing: [];
-  updateIdentity: [payload: { userName: string; userRole: ReviewerRole }];
+  updateIdentity: [payload: { userName: string }];
 }>();
 
 const topbarRef = ref<HTMLElement | null>(null);
@@ -299,6 +304,7 @@ onUnmounted(() => {
             </Button>
 
             <Button
+              v-if="canExportDrawing"
               variant="outline"
               active-tone="neutral"
               size="md"
@@ -332,6 +338,7 @@ onUnmounted(() => {
 
       <template v-else>
         <Button
+          v-if="canUploadDrawing"
           variant="primary"
           size="md"
           class="h-8 min-h-8 px-3 py-0 rounded-sm leading-none"
@@ -361,7 +368,7 @@ onUnmounted(() => {
       <ReviewerIdentityCapsule
         :auth-mode="authMode"
         :user-name="userName"
-        :user-role="userRole"
+        :role-label="roleLabel ?? null"
         :user-sub="userSub"
         :peer-count="peerCount"
         :connection-state="connectionState"

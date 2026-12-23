@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_server::{
-    auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, UserRole},
+    auth::{
+        issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, Capability, CapabilitySet,
+    },
     build_app_router_with_config, ServerConfig,
 };
 
@@ -103,7 +105,8 @@ async fn openapi_delete_annotation_enforces_bearer_scope_ownership_and_soft_dele
         &BearerV2Claims {
             sub: "admin-1".to_string(),
             display_name: "Host Admin".to_string(),
-            role: UserRole::Admin,
+            role_label: None,
+            capabilities: CapabilitySet::ALL.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -144,7 +147,12 @@ async fn openapi_delete_annotation_enforces_bearer_scope_ownership_and_soft_dele
         &BearerV2Claims {
             sub: "designer-a".to_string(),
             display_name: "Designer A".to_string(),
-            role: UserRole::Designer,
+            role_label: Some("设计方".to_string()),
+            capabilities: vec![
+                Capability::DrawingRead,
+                Capability::AnnotationCreate,
+                Capability::AnnotationReply,
+            ],
             watermark_enforced: false,
             doc_scope: Some(doc_a.clone()),
         },
@@ -156,7 +164,12 @@ async fn openapi_delete_annotation_enforces_bearer_scope_ownership_and_soft_dele
         &BearerV2Claims {
             sub: "designer-b".to_string(),
             display_name: "Designer B".to_string(),
-            role: UserRole::Designer,
+            role_label: Some("设计方".to_string()),
+            capabilities: vec![
+                Capability::DrawingRead,
+                Capability::AnnotationCreate,
+                Capability::AnnotationReply,
+            ],
             watermark_enforced: false,
             doc_scope: Some(doc_a.clone()),
         },
@@ -168,7 +181,8 @@ async fn openapi_delete_annotation_enforces_bearer_scope_ownership_and_soft_dele
         &BearerV2Claims {
             sub: "viewer-a".to_string(),
             display_name: "Viewer A".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: false,
             doc_scope: Some(doc_a.clone()),
         },
@@ -180,7 +194,8 @@ async fn openapi_delete_annotation_enforces_bearer_scope_ownership_and_soft_dele
         &BearerV2Claims {
             sub: "admin-b".to_string(),
             display_name: "Scoped Admin B".to_string(),
-            role: UserRole::Admin,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: Some(doc_b.clone()),
         },

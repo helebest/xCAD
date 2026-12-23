@@ -10,7 +10,6 @@ import {
   type MarkupKind,
   type MarkupStatus,
   type MarkupStyle,
-  type ReviewerRole,
 } from './types.js';
 
 export function deserializeAnnotationReplyDto(
@@ -23,9 +22,7 @@ export function deserializeAnnotationReplyDto(
     annotationId: String(rep['annotationId'] ?? fallbackAnnotationId),
     authorSub: String(rep['authorSub'] ?? ''),
     authorName: String(rep['authorName'] ?? ''),
-    authorRole: (typeof rep['authorRole'] === 'string'
-      ? rep['authorRole']
-      : 'reviewer') as ReviewerRole,
+    authorRole: typeof rep['authorRole'] === 'string' ? rep['authorRole'] : '',
     body: String(rep['body'] ?? ''),
     statusTransition:
       typeof rep['statusTransition'] === 'string'
@@ -102,9 +99,7 @@ export function deserializeAnnotationDto(raw: unknown): AnnotationItem {
     assignee: String(r['assignee'] ?? ''),
     authorSub: String(r['authorSub'] ?? ''),
     authorName: String(r['authorName'] ?? ''),
-    authorRole: (typeof r['authorRole'] === 'string'
-      ? r['authorRole']
-      : 'reviewer') as ReviewerRole,
+    authorRole: typeof r['authorRole'] === 'string' ? r['authorRole'] : '',
     snapshotHashHex: typeof r['snapshotHashHex'] === 'string' ? r['snapshotHashHex'] : null,
     itemRev: Number(r['itemRev'] ?? 1),
     createdAtMs: Number(r['createdAtMs'] ?? 0),

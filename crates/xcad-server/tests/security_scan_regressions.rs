@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use xcad_server::{
-    auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, UserRole},
+    auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, CapabilitySet},
     build_app_router_with_config, build_app_router_with_state,
     converter::SandboxVectorizerConverter,
     ssrf::{post_json_webhook, SsrfError, SsrfPolicy},
@@ -141,10 +141,17 @@ async fn finding1_cors_denies_arbitrary_origins_blocks_csrf_and_prevents_admin_s
             .is_none(),
         "disallowed origin must never receive Access-Control-Allow-Origin on GET /api/v1/session"
     );
-    // Even in explicit open mode, X-XCad-User-Role: admin MUST NOT grant Admin role.
+    // Even in explicit open mode, X-XCad-User-Role: admin MUST NOT grant system:admin.
     let session_json: Value =
         serde_json::from_slice(&to_bytes(evil_get.into_body(), 64 * 1024).await.unwrap()).unwrap();
-    assert_eq!(session_json["user"]["role"], "reviewer");
+    let caps: Vec<&str> = session_json["user"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(caps.len(), 8);
+    assert!(!caps.contains(&"system:admin"));
 
     // 2. Cross-origin state-changing simple POST from evil.example MUST be rejected with 403 before handler!
     let boundary = "csrf_bnd_01";
@@ -264,7 +271,8 @@ async fn finding2_default_ssrf_policy_blocks_private_and_loopback_notify_urls() 
         &BearerV2Claims {
             sub: "u-rev".to_string(),
             display_name: "Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -808,7 +816,8 @@ async fn carbon4_head_on_openapi_and_signed_artifacts_and_scoped_wildcard_cors()
         &BearerV2Claims {
             sub: "u-rev".to_string(),
             display_name: "Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -1176,7 +1185,8 @@ async fn carbon_r2_bearer_loopback_behind_tls_reverse_proxy_works_with_and_witho
         &BearerV2Claims {
             sub: "u-rev".to_string(),
             display_name: "Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },

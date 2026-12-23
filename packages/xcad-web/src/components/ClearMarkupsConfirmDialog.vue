@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { RiCloseLine, RiErrorWarningLine } from '@remixicon/vue';
-import type { ReviewerRole } from '@xcad/sdk';
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { Button } from './ui/button';
 
-const props = defineProps<{
-  open: boolean;
-  layoutName: string;
-  markupCount: number;
-  reviewerRole: ReviewerRole;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    layoutName: string;
+    markupCount: number;
+    canManageAnnotation?: boolean;
+  }>(),
+  {
+    canManageAnnotation: true,
+  },
+);
 
 const emit = defineEmits<{
   cancel: [];
@@ -19,9 +23,7 @@ const emit = defineEmits<{
 const dialogRef = ref<HTMLDialogElement | null>(null);
 const cancelButtonRef = ref<HTMLButtonElement | null>(null);
 
-const canClearByRole = computed(
-  () => props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin',
-);
+const canClearByCapability = computed(() => props.canManageAnnotation !== false);
 
 function syncOpen(shouldOpen: boolean): void {
   const dialog = dialogRef.value;
@@ -51,7 +53,7 @@ function handleNativeClose(): void {
   const choice = dialog.returnValue;
   // Reset returnValue per modern-web-guidance `dialog` so stale choices never leak across opens.
   dialog.returnValue = '';
-  if (choice === 'confirm' && canClearByRole.value) {
+  if (choice === 'confirm' && canClearByCapability.value) {
     emit('confirm');
   } else if (props.open) {
     emit('cancel');
@@ -108,11 +110,11 @@ onMounted(() => {
       </p>
 
       <p
-        v-if="!canClearByRole"
+        v-if="!canClearByCapability"
         class="m-0 px-2.5 py-2 rounded-sm border border-border bg-surface-hover text-control text-status-warning"
         data-testid="clear-markups-role-warning"
       >
-        当前角色为「{{ reviewerRole === 'designer' ? '设计师' : '只读访客' }}」，仅审图员或管理员可执行一键清空。
+        当前会话缺少批注管理权限（annotation:manage），无法执行一键清空。
       </p>
     </div>
 
@@ -135,7 +137,7 @@ onMounted(() => {
         value="confirm"
         variant="danger"
         size="md"
-        :disabled="!canClearByRole || markupCount === 0"
+        :disabled="!canClearByCapability || markupCount === 0"
         data-testid="btn-confirm-clear-markups"
       >
         确认清空

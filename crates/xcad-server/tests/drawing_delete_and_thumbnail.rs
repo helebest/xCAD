@@ -8,7 +8,9 @@ use std::io::Cursor;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_server::{
-    auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, UserRole},
+    auth::{
+        issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, Capability, CapabilitySet,
+    },
     build_app_router_with_config, ServerConfig,
 };
 
@@ -330,7 +332,8 @@ async fn delete_and_thumbnail_enforce_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "rev-1".to_string(),
             display_name: "Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -342,7 +345,8 @@ async fn delete_and_thumbnail_enforce_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "view-1".to_string(),
             display_name: "Viewer".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -383,7 +387,8 @@ async fn delete_and_thumbnail_enforce_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "scoped-1".to_string(),
             display_name: "Scoped Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: Some(doc_a.clone()),
         },
@@ -871,7 +876,8 @@ async fn delete_revision_enforces_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "rev-1".to_string(),
             display_name: "Reviewer".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -883,7 +889,8 @@ async fn delete_revision_enforces_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "view-1".to_string(),
             display_name: "Viewer".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -921,7 +928,8 @@ async fn delete_revision_enforces_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "scoped-other".to_string(),
             display_name: "Other Scope".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: Some("doc-other".to_string()),
         },
@@ -933,7 +941,8 @@ async fn delete_revision_enforces_bearer_auth_roles_and_doc_scope() {
         &BearerV2Claims {
             sub: "scoped-a".to_string(),
             display_name: "Same Scope".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: Some(doc_a.clone()),
         },

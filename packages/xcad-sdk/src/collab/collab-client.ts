@@ -6,7 +6,6 @@ import type {
   AnnotationItem,
   AnnotationReplyItem,
   MarkupGeometry,
-  ReviewerRole,
 } from '../markup/types.js';
 
 export const COLLAB_THROTTLE_MS = 33; // ~30 Hz
@@ -28,14 +27,13 @@ export interface CollabWebSocketLike {
 export interface CollabUserOverride {
   sub?: string;
   displayName?: string;
-  role?: ReviewerRole;
 }
 
 export interface CollabPresenceUser {
   clientId: string;
   sub: string;
   displayName: string;
-  role: ReviewerRole;
+  roleLabel: string | null;
 }
 
 export interface CollabCursorEvent {
@@ -191,11 +189,12 @@ function parsePresenceUser(raw: unknown): CollabPresenceUser | null {
   const r = raw as Record<string, unknown>;
   const clientId = typeof r['clientId'] === 'string' ? r['clientId'] : '';
   if (!clientId) return null;
+  const rawLabel = typeof r['roleLabel'] === 'string' ? r['roleLabel'].trim() : '';
   return {
     clientId,
     sub: typeof r['sub'] === 'string' ? r['sub'] : '',
-    displayName: typeof r['displayName'] === 'string' ? r['displayName'] : '审图员',
-    role: (typeof r['role'] === 'string' ? r['role'] : 'reviewer') as ReviewerRole,
+    displayName: typeof r['displayName'] === 'string' ? r['displayName'] : '演示用户',
+    roleLabel: rawLabel.length > 0 ? rawLabel : null,
   };
 }
 
@@ -487,7 +486,6 @@ export class CollabRoomClient {
         const userPayload: Record<string, string> = {};
         if (this.user.sub) userPayload['sub'] = this.user.sub;
         if (this.user.displayName) userPayload['displayName'] = this.user.displayName;
-        if (this.user.role) userPayload['role'] = this.user.role;
         if (Object.keys(userPayload).length > 0) {
           hello['user'] = userPayload;
         }
@@ -606,8 +604,8 @@ export class CollabRoomClient {
           this.peers.get(cid) ?? {
             clientId: cid,
             sub: '',
-            displayName: '审图员',
-            role: 'reviewer',
+            displayName: '演示用户',
+            roleLabel: null,
           };
         this.options.onCursorMove?.({
           clientId: cid,
@@ -627,8 +625,8 @@ export class CollabRoomClient {
           this.peers.get(cid) ?? {
             clientId: cid,
             sub: '',
-            displayName: '审图员',
-            role: 'reviewer',
+            displayName: '演示用户',
+            roleLabel: null,
           };
         const geomObj =
           msg['geometry'] && typeof msg['geometry'] === 'object'

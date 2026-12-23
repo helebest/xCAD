@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_server::{
-    auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, UserRole},
+    auth::{
+        issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, Capability, CapabilitySet,
+    },
     build_app_router_with_config, ServerConfig,
 };
 
@@ -99,7 +101,8 @@ async fn openapi_drawings_pagination_layouts_annotations_status_and_session_toke
         &BearerV2Claims {
             sub: "admin-1".to_string(),
             display_name: "Host Admin".to_string(),
-            role: UserRole::Admin,
+            role_label: Some("系统管理员".to_string()),
+            capabilities: CapabilitySet::ALL.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -220,7 +223,7 @@ async fn openapi_drawings_pagination_layouts_annotations_status_and_session_toke
     assert!((bbox[2].as_f64().unwrap() - 250.0).abs() < 1e-3);
     assert!((bbox[3].as_f64().unwrap() - 50.0).abs() < 1e-3);
 
-    // 5. Issue a short-lived host session token scoped strictly to `target_doc` with role=designer.
+    // 5. Issue a short-lived host session token scoped strictly to `target_doc` with designer-like capabilities.
     let tok_resp = app
         .clone()
         .oneshot(
@@ -233,7 +236,8 @@ async fn openapi_drawings_pagination_layouts_annotations_status_and_session_toke
                     json!({
                         "sub": "host-designer-1",
                         "displayName": "张设计师",
-                        "role": "designer",
+                        "roleLabel": "结构专业设计",
+                        "capabilities": ["drawing:read", "annotation:create", "annotation:reply"],
                         "docScope": target_doc,
                         "watermarkEnforced": false,
                         "ttlSecs": 600
@@ -251,6 +255,11 @@ async fn openapi_drawings_pagination_layouts_annotations_status_and_session_toke
     // Server watermark_force=true MUST force watermarkEnforced=true on issued token!
     assert_eq!(tok_json["watermarkEnforced"], true);
     assert_eq!(tok_json["docScope"], target_doc.as_str());
+    assert_eq!(tok_json["roleLabel"], "结构专业设计");
+    assert_eq!(
+        tok_json["capabilities"],
+        json!(["drawing:read", "annotation:create", "annotation:reply"])
+    );
 
     // Scoped designer token cannot access doc_ids[1] (403) and cannot mint new tokens (403).
     let cross_doc = app
@@ -275,7 +284,8 @@ async fn openapi_drawings_pagination_layouts_annotations_status_and_session_toke
                 .header(header::AUTHORIZATION, format!("Bearer {designer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "sub": "x", "displayName": "X", "role": "viewer" }).to_string(),
+                    json!({ "sub": "x", "displayName": "X", "capabilities": ["drawing:read"] })
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -450,7 +460,8 @@ async fn openapi_snapshot_read_and_invalid_cursor_or_open_token_guards() {
                 .uri("/openapi/v1/sessions/token")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "sub": "u1", "displayName": "U1", "role": "viewer" }).to_string(),
+                    json!({ "sub": "u1", "displayName": "U1", "capabilities": ["drawing:read"] })
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -570,13 +581,14 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
 
     let now = now_unix_secs();
 
-    // 1. Unscoped Reviewer MUST receive 403 Forbidden on POST /openapi/v1/sessions/token.
+    // 1. Unscoped non-admin caller (even with ALL 8 workbench capabilities) MUST receive 403 Forbidden.
     let reviewer_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "reviewer-1".to_string(),
             display_name: "Reviewer One".to_string(),
-            role: UserRole::Reviewer,
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: None,
         },
@@ -592,7 +604,8 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
                 .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({ "sub": "victim-reviewer", "role": "reviewer" }).to_string(),
+                    json!({ "sub": "victim-reviewer", "capabilities": ["drawing:read"] })
+                        .to_string(),
                 ))
                 .unwrap(),
         )
@@ -600,23 +613,74 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
         .unwrap();
     assert_eq!(rev_mint.status(), StatusCode::FORBIDDEN);
 
-    // 2. Admin with watermark_enforced=true & short remaining exp (now + 120) minting with ttlSeconds=600:
+    // 2. system:admin with watermark_enforced=true & short remaining exp (now + 120) minting with ttlSeconds=600:
     //    - Must inherit watermarkEnforced=true even though body sets watermarkEnforced=false and server watermark_force=false.
     //    - Must cap child exp_unix_secs at parent's exp (now + 120) and report effective ttlSecs <= 120.
     //    - Must honor `ttlSeconds` alias.
+    //    - Must reject privilege escalation (minting `system:admin` or any capability caller doesn't hold).
     let parent_exp = now + 120;
     let admin_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "admin-wm".to_string(),
             display_name: "Admin Locked".to_string(),
-            role: UserRole::Admin,
+            role_label: None,
+            capabilities: vec![
+                Capability::SystemAdmin,
+                Capability::DrawingRead,
+                Capability::AnnotationReply,
+            ],
             watermark_enforced: true,
             doc_scope: None,
         },
         parent_exp,
     )
     .unwrap();
+    // 2a. Privilege escalation: minting `system:admin` -> 403 Forbidden!
+    let esc_admin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/sessions/token")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "sub": "child-admin",
+                        "capabilities": ["drawing:read", "system:admin"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_admin.status(), StatusCode::FORBIDDEN);
+
+    // 2b. Privilege escalation: minting `drawing:delete` not held by caller -> 403 Forbidden!
+    let esc_cap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/sessions/token")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "sub": "child-deleter",
+                        "capabilities": ["drawing:read", "drawing:delete"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_cap.status(), StatusCode::FORBIDDEN);
+
+    // 2c. Valid subset mint succeeds with watermark inheritance & exp cap!
     let child_resp = app
         .clone()
         .oneshot(
@@ -628,7 +692,7 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
                 .body(Body::from(
                     json!({
                         "sub": "child-viewer-1",
-                        "role": "viewer",
+                        "capabilities": ["drawing:read"],
                         "watermarkEnforced": false,
                         "ttlSeconds": 600
                     })
@@ -643,6 +707,7 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
         serde_json::from_slice(&to_bytes(child_resp.into_body(), 64 * 1024).await.unwrap())
             .unwrap();
     assert_eq!(child_json["watermarkEnforced"], true);
+    assert_eq!(child_json["capabilities"], json!(["drawing:read"]));
     let child_exp = child_json["expiresAtUnixSecs"].as_u64().unwrap();
     assert!(child_exp <= parent_exp);
     assert!(child_json["ttlSecs"].as_u64().unwrap() <= 120);
@@ -665,7 +730,7 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
                     .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        json!({ "sub": bad_sub, "role": "viewer" }).to_string(),
+                        json!({ "sub": bad_sub, "capabilities": ["drawing:read"] }).to_string(),
                     ))
                     .unwrap(),
             )

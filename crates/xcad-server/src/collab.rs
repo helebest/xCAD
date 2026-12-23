@@ -1,6 +1,6 @@
 use crate::auth::{
     extract_bearer_token, resolve_open_identity, sanitize_display_name, verify_bearer_claims,
-    AuthMode, SessionIdentity, UserRole,
+    AuthMode, Capability, SessionIdentity,
 };
 use crate::{is_request_origin_allowed, now_epoch_ms, AppState};
 use axum::{
@@ -35,7 +35,7 @@ pub struct PresenceUser {
     pub client_id: String,
     pub sub: String,
     pub display_name: String,
-    pub role: String,
+    pub role_label: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -242,7 +242,6 @@ impl Drop for RoomMembershipGuard {
 struct HelloUserOverride {
     sub: Option<String>,
     display_name: Option<String>,
-    role: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,11 +409,15 @@ fn authenticate_ws_hello(
                     return Err("forbidden_doc_scope");
                 }
             }
+            if !claims.capabilities.has(Capability::DrawingRead) {
+                return Err("forbidden_capability");
+            }
             Ok(SessionIdentity {
                 auth_mode: "bearer",
                 sub: claims.sub,
                 display_name: claims.display_name,
-                role: claims.role,
+                role_label: claims.role_label,
+                capabilities: claims.capabilities,
                 watermark_enforced: state.watermark_force || claims.watermark_enforced,
                 doc_scope: claims.doc_scope,
                 exp_unix_secs: Some(claims.exp_unix_secs),
@@ -433,11 +436,6 @@ fn authenticate_ws_hello(
                     let clean = sanitize_display_name(name);
                     if !clean.is_empty() {
                         id.display_name = clean;
-                    }
-                }
-                if let Some(ref r) = u.role {
-                    if let Some(parsed_role) = UserRole::parse_open_mode_role(r) {
-                        id.role = parsed_role;
                     }
                 }
             }
@@ -493,7 +491,7 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
         client_id: client_id.clone(),
         sub: identity.sub.clone(),
         display_name: identity.display_name.clone(),
-        role: identity.role.as_str().to_string(),
+        role_label: identity.role_label.clone(),
     };
 
     let (tx, mut rx, norm_layout, users) =
@@ -619,7 +617,10 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
                                         }
                                     }
                                     "grip.drag" => {
-                                        if !identity.can_write() {
+                                        if !(identity.can_create_annotation()
+                                            || identity.can_reply_annotation()
+                                            || identity.can_manage_annotation())
+                                        {
                                             continue;
                                         }
                                         let annotation_id = val

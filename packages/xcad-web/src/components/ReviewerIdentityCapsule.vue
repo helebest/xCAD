@@ -1,43 +1,40 @@
 <script setup lang="ts">
-import { RiCheckLine, RiGroupLine, RiLockLine } from '@remixicon/vue';
-import type { CollabConnectionState, ReviewerRole } from '@xcad/sdk';
+import { RiGroupLine, RiLockLine } from '@remixicon/vue';
+import type { CollabConnectionState } from '@xcad/sdk';
 import { computed, ref, watch } from 'vue';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Popover } from './ui/popover';
 
-const ROLE_OPTIONS: readonly { value: ReviewerRole; label: string }[] = [
-  { value: 'reviewer', label: '校审人' },
-  { value: 'designer', label: '设计师' },
-  { value: 'admin', label: '管理员' },
-  { value: 'viewer', label: '只读访客' },
-];
-
-const props = defineProps<{
-  authMode: 'open' | 'bearer' | string;
-  userName: string;
-  userRole: ReviewerRole;
-  userSub: string;
-  peerCount: number;
-  connectionState: CollabConnectionState;
-}>();
+const props = withDefaults(
+  defineProps<{
+    authMode: 'open' | 'bearer' | string;
+    userName: string;
+    roleLabel?: string | null;
+    userSub: string;
+    peerCount: number;
+    connectionState: CollabConnectionState;
+  }>(),
+  {
+    roleLabel: null,
+  },
+);
 
 const emit = defineEmits<{
-  updateIdentity: [payload: { userName: string; userRole: ReviewerRole }];
+  updateIdentity: [payload: { userName: string }];
 }>();
 
 const open = ref(false);
 const draftName = ref(props.userName);
-const draftRole = ref<ReviewerRole>(props.userRole);
-const roleGroupRef = ref<HTMLElement | null>(null);
 
 const isBearerLocked = computed(() => props.authMode === 'bearer');
 
-const avatarInitial = computed(() => Array.from(props.userName.trim())[0]?.toUpperCase() || '审');
+const avatarInitial = computed(() => Array.from(props.userName.trim())[0]?.toUpperCase() || '演');
 
-const roleLabel = computed(() => {
-  return ROLE_OPTIONS.find((r) => r.value === props.userRole)?.label ?? props.userRole;
+const trimmedRoleLabel = computed(() => {
+  const raw = props.roleLabel?.trim() ?? '';
+  return raw.length > 0 ? raw : null;
 });
 
 const connectionDotClass = computed(() => {
@@ -64,11 +61,12 @@ const popoverConnectionBadgeText = computed(() => {
   return '未连接';
 });
 
-const triggerAriaLabel = computed(() =>
-  isBearerLocked.value
-    ? `已签名锁定身份：${props.userName}（${roleLabel.value}），协同${connectionStateLabel.value}`
-    : `审图人员身份设置：${props.userName}（${roleLabel.value}），协同${connectionStateLabel.value}`,
-);
+const triggerAriaLabel = computed(() => {
+  const labelSuffix = trimmedRoleLabel.value ? `（${trimmedRoleLabel.value}）` : '';
+  return isBearerLocked.value
+    ? `已签名锁定身份：${props.userName}${labelSuffix}，协同${connectionStateLabel.value}`
+    : `审图人员身份设置：${props.userName}${labelSuffix}，协同${connectionStateLabel.value}`;
+});
 
 const shortSessionId = computed(() => {
   const raw = props.userSub.trim();
@@ -77,41 +75,18 @@ const shortSessionId = computed(() => {
 });
 
 watch(
-  () => [props.userName, props.userRole, open.value],
+  () => [props.userName, open.value],
   () => {
     if (open.value) {
       draftName.value = props.userName;
-      draftRole.value = props.userRole;
     }
   },
 );
 
-function handleRoleKeyDown(ev: KeyboardEvent, idx: number): void {
-  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.defaultPrevented) return;
-  const len = ROLE_OPTIONS.length;
-  let nextIdx: number | null = null;
-  if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
-    nextIdx = (idx + 1) % len;
-  } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
-    nextIdx = (idx - 1 + len) % len;
-  } else if (ev.key === 'Home') {
-    nextIdx = 0;
-  } else if (ev.key === 'End') {
-    nextIdx = len - 1;
-  }
-  if (nextIdx === null) return;
-  ev.preventDefault();
-  const nextOpt = ROLE_OPTIONS[nextIdx];
-  if (!nextOpt) return;
-  draftRole.value = nextOpt.value;
-  const radios = roleGroupRef.value?.querySelectorAll<HTMLElement>('[role="radio"]');
-  radios?.[nextIdx]?.focus({ preventScroll: true });
-}
-
 function handleApply(): void {
   if (isBearerLocked.value) return;
-  const trimmed = draftName.value.trim().slice(0, 64) || '审图员';
-  emit('updateIdentity', { userName: trimmed, userRole: draftRole.value });
+  const trimmed = draftName.value.trim().slice(0, 64) || '演示用户';
+  emit('updateIdentity', { userName: trimmed });
   open.value = false;
 }
 </script>
@@ -162,8 +137,12 @@ function handleApply(): void {
             >
               {{ userName }}
             </span>
-            <Badge class="text-control leading-none" data-testid="reviewer-identity-role">
-              {{ roleLabel }}
+            <Badge
+              v-if="trimmedRoleLabel"
+              class="text-control leading-none"
+              data-testid="reviewer-identity-role"
+            >
+              {{ trimmedRoleLabel }}
             </Badge>
           </div>
           <div
@@ -205,39 +184,6 @@ function handleApply(): void {
               @keydown.enter.prevent="handleApply"
             />
           </label>
-        </div>
-
-        <div
-          ref="roleGroupRef"
-          class="px-3 py-2 flex flex-col gap-1"
-          role="radiogroup"
-          aria-label="选择协作角色"
-        >
-          <span class="text-meta text-text-secondary">协作角色</span>
-          <button
-            v-for="(opt, idx) in ROLE_OPTIONS"
-            :key="opt.value"
-            type="button"
-            role="radio"
-            :aria-checked="draftRole === opt.value"
-            :tabindex="draftRole === opt.value ? 0 : -1"
-            class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm border text-left cursor-pointer transition-colors duration-150 ease-out"
-            :class="
-              draftRole === opt.value
-                ? 'border-outline bg-surface-container text-foreground'
-                : 'border-transparent bg-transparent text-foreground hover:bg-surface-hover'
-            "
-            :data-testid="`identity-role-${opt.value}`"
-            @click="draftRole = opt.value"
-            @keydown="handleRoleKeyDown($event, idx)"
-          >
-            <span class="text-control font-medium truncate">{{ opt.label }}</span>
-            <RiCheckLine
-              v-if="draftRole === opt.value"
-              class="w-3.5 h-3.5 text-foreground shrink-0"
-              aria-hidden="true"
-            />
-          </button>
         </div>
 
         <div class="px-3 py-2 flex items-center justify-end">

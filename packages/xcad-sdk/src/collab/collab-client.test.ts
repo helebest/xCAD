@@ -76,7 +76,7 @@ describe('CollabRoomClient (/ws/v1/collab)', () => {
     const collab = new CollabRoomClient({
       baseUrl: 'http://127.0.0.1:8090',
       authToken: 'secret-bearer-123',
-      user: { sub: 'u-1', displayName: '张审图', role: 'reviewer' },
+      user: { sub: 'u-1', displayName: '张审图' },
       webSocketFactory: (url) => new MockWebSocket(url),
       onPresenceChange: onPresence,
       onCursorMove: onCursor,
@@ -100,7 +100,7 @@ describe('CollabRoomClient (/ws/v1/collab)', () => {
       token: 'secret-bearer-123',
       docId: 'doc-1',
       layoutName: 'Model',
-      user: { sub: 'u-1', displayName: '张审图', role: 'reviewer' },
+      user: { sub: 'u-1', displayName: '张审图' },
     });
 
     ws.simulateMessage({
@@ -109,18 +109,19 @@ describe('CollabRoomClient (/ws/v1/collab)', () => {
       docId: 'doc-1',
       layoutName: 'Model',
       users: [
-        { clientId: 'c-self', sub: 'u-1', displayName: '张审图', role: 'reviewer' },
-        { clientId: 'c-peer', sub: 'u-2', displayName: '李设计', role: 'designer' },
+        { clientId: 'c-self', sub: 'u-1', displayName: '张审图', roleLabel: '结构总工' },
+        { clientId: 'c-peer', sub: 'u-2', displayName: '李设计', roleLabel: null },
       ],
     });
     expect(collab.getSelfClientId()).toBe('c-self');
     expect(collab.getPeers().map((p) => p.clientId)).toEqual(['c-peer']);
+    expect(collab.getPeers()[0]?.roleLabel).toBeNull();
     expect(onPresence).toHaveBeenCalledTimes(1);
 
     ws.simulateMessage({
       type: 'cursor.move',
       clientId: 'c-peer',
-      user: { clientId: 'c-peer', sub: 'u-2', displayName: '李设计', role: 'designer' },
+      user: { clientId: 'c-peer', sub: 'u-2', displayName: '李设计', roleLabel: null },
       x: 120.5,
       y: 88.25,
       viewportId: 0,
@@ -132,7 +133,7 @@ describe('CollabRoomClient (/ws/v1/collab)', () => {
     ws.simulateMessage({
       type: 'grip.drag',
       clientId: 'c-peer',
-      user: { clientId: 'c-peer', sub: 'u-2', displayName: '李设计', role: 'designer' },
+      user: { clientId: 'c-peer', sub: 'u-2', displayName: '李设计', roleLabel: null },
       annotationId: 'ann-7',
       geometry: { params: [0, 0, 20, 20] },
       active: true,

@@ -859,10 +859,8 @@ async fn metrics_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
 ) -> Result<Response, ApiError> {
-    if matches!(state.auth_mode, AuthMode::Bearer { .. })
-        && identity.role != crate::auth::UserRole::Admin
-    {
-        return Err(AuthError::ForbiddenRole.into());
+    if matches!(state.auth_mode, AuthMode::Bearer { .. }) && !identity.is_system_admin() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let body = state.telemetry.render_prometheus(&state.repo);
     Response::builder()
@@ -1087,8 +1085,8 @@ impl From<AuthError> for ApiError {
     fn from(value: AuthError) -> Self {
         match value {
             AuthError::ForbiddenScope => Self::forbidden("Bearer token lacks required doc scope"),
-            AuthError::ForbiddenRole => {
-                Self::forbidden("Current role is not permitted to perform this action")
+            AuthError::ForbiddenCapability => {
+                Self::forbidden("Current session lacks required capability")
             }
             AuthError::MissingHeader
             | AuthError::MalformedHeader
@@ -1257,7 +1255,8 @@ async fn health_handler() -> Json<HealthResponse> {
 pub struct SessionUserDto {
     pub sub: String,
     pub display_name: String,
-    pub role: String,
+    pub role_label: Option<String>,
+    pub capabilities: Vec<crate::auth::Capability>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1299,7 +1298,8 @@ async fn session_handler(
         user: SessionUserDto {
             sub: identity.sub,
             display_name: identity.display_name,
-            role: identity.role.as_str().to_string(),
+            role_label: identity.role_label,
+            capabilities: identity.capabilities.to_vec(),
         },
         watermark_enforced: identity.watermark_enforced,
         doc_scope: identity.doc_scope,
@@ -1839,11 +1839,11 @@ async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> 
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         if is_conversion_route {
             HeaderValue::from_static(
-                "Authorization, Content-Type, If-None-Match, Range, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear",
+                "Authorization, Content-Type, If-None-Match, Range, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear",
             )
         } else {
             HeaderValue::from_static(
-                "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear",
+                "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear",
             )
         },
     );
@@ -2043,8 +2043,8 @@ async fn upload_drawing_handler(
     Extension(identity): Extension<SessionIdentity>,
     multipart: Multipart,
 ) -> Result<Response, ApiError> {
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_upload_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
@@ -2059,8 +2059,8 @@ async fn upload_revision_handler(
     multipart: Multipart,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_upload_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     ingest_drawing_multipart(state, Some(doc_id), multipart).await
 }
@@ -3548,8 +3548,8 @@ async fn upload_companion_images_handler(
     mut multipart: Multipart,
 ) -> Result<Json<DrawingDetailDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_upload_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let repo_check = Arc::clone(&state.repo);
     let doc_id_check = doc_id.clone();
@@ -3652,6 +3652,9 @@ async fn get_drawing_image_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let Ok(asset_hash64) = u64::from_str_radix(asset_hash.trim(), 16) else {
         return Err(ApiError::not_found("raster image not found"));
     };
@@ -3716,6 +3719,9 @@ async fn list_drawings_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
 ) -> Result<Json<Vec<DrawingSummaryDto>>, ApiError> {
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_scope = identity.doc_scope;
     let items =
@@ -3748,8 +3754,8 @@ async fn delete_drawing_handler(
     AxumPath(doc_id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_delete_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
@@ -3773,8 +3779,8 @@ async fn put_drawing_thumbnail_handler(
     req: Request,
 ) -> Result<Json<DrawingThumbnailUploadDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_upload_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
 
     let content_type = req
@@ -3899,6 +3905,9 @@ async fn get_drawing_thumbnail_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
     let rec = tokio::task::spawn_blocking(move || repo.get_document_thumbnail(&doc_c))
@@ -3957,6 +3966,9 @@ async fn get_drawing_handler(
     Query(rev_q): Query<OptionalRevQuery>,
 ) -> Result<Json<DrawingDetailDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_id_clone = doc_id.clone();
     let requested_rev = rev_q.rev_id;
@@ -3983,6 +3995,9 @@ async fn list_revisions_handler(
     AxumPath(doc_id): AxumPath<String>,
 ) -> Result<Json<Vec<RevisionSummaryDto>>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
     let (exists, revs) = tokio::task::spawn_blocking(move || -> Result<_, StorageError> {
@@ -4023,6 +4038,9 @@ async fn get_revision_detail_handler(
     AxumPath((doc_id, rev_id)): AxumPath<(String, String)>,
 ) -> Result<Json<DrawingDetailDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
     let rev_c = rev_id.clone();
@@ -4047,8 +4065,8 @@ async fn delete_revision_handler(
     AxumPath((doc_id, rev_id)): AxumPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_delete_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
@@ -4099,6 +4117,9 @@ async fn get_layout_tiles_manifest_handler(
     AxumPath((doc_id, layout_id)): AxumPath<(String, String)>,
 ) -> Result<Json<LayoutTilesManifestDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_id_c = doc_id.clone();
     let layout_id_c = layout_id.clone();
@@ -4348,6 +4369,9 @@ async fn get_layout_xcf_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let mut layout = {
         let repo = Arc::clone(&state.repo);
         let d = doc_id.clone();
@@ -4454,6 +4478,9 @@ async fn get_tile_xcf_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let mut pair = {
         let repo = Arc::clone(&state.repo);
         let d = doc_id.clone();
@@ -4542,6 +4569,9 @@ async fn get_search_xcf_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let fetch_state = |repo: Arc<StorageRepo>, d: String, l: String| async move {
         let d_err = d.clone();
         let l_err = l.clone();

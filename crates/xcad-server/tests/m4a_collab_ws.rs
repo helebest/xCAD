@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use xcad_server::{
-    auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, UserRole},
+    auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, Capability, CapabilitySet},
     build_app_router_with_state,
     converter::SandboxVectorizerConverter,
     AppState, ServerConfig,
@@ -269,7 +269,8 @@ async fn ws_collab_bearer_hello_auth_doc_scope_64kib_cap_expiry_and_sub_15ms_bro
         &BearerV2Claims {
             sub: "u1".to_string(),
             display_name: "Alice".to_string(),
-            role: UserRole::Reviewer,
+            role_label: Some("校审工程师".to_string()),
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
             watermark_enforced: false,
             doc_scope: Some("doc-A".to_string()),
         },
@@ -302,7 +303,8 @@ async fn ws_collab_bearer_hello_auth_doc_scope_64kib_cap_expiry_and_sub_15ms_bro
         &BearerV2Claims {
             sub: "u2".to_string(),
             display_name: "Bob".to_string(),
-            role: UserRole::Designer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead, Capability::AnnotationReply],
             watermark_enforced: false,
             doc_scope: Some("doc-A".to_string()),
         },
@@ -439,7 +441,8 @@ async fn ws_collab_bearer_hello_auth_doc_scope_64kib_cap_expiry_and_sub_15ms_bro
         &BearerV2Claims {
             sub: "passive-u".to_string(),
             display_name: "Passive".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: false,
             doc_scope: None,
         },

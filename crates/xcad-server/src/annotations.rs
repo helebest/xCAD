@@ -572,6 +572,9 @@ pub(crate) async fn list_bookmarks_handler(
     Query(q): Query<LayoutFilterQuery>,
 ) -> Result<Json<Vec<BookmarkDto>>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
     let list = tokio::task::spawn_blocking(move || -> Result<Vec<BookmarkRecord>, ApiError> {
@@ -602,8 +605,8 @@ pub(crate) async fn create_bookmark_handler(
     AppJson(body): AppJson<CreateBookmarkRequest>,
 ) -> Result<(StatusCode, Json<BookmarkDto>), ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_manage_bookmarks() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let title = body.title.trim().to_string();
     if title.is_empty() || title.chars().count() > 120 {
@@ -654,8 +657,8 @@ pub(crate) async fn patch_bookmark_handler(
     AppJson(body): AppJson<PatchBookmarkRequest>,
 ) -> Result<Json<BookmarkDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_manage_bookmarks() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let title = match body.title {
         Some(t) => {
@@ -704,8 +707,8 @@ pub(crate) async fn delete_bookmark_handler(
     AxumPath((doc_id, bookmark_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_manage_bookmarks() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
@@ -731,8 +734,8 @@ pub(crate) async fn upload_snapshot_handler(
     req: Request,
 ) -> Result<(StatusCode, Json<SnapshotUploadDto>), ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_create_annotation() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
 
     let content_type = req
@@ -881,6 +884,9 @@ pub(crate) async fn get_snapshot_handler(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let Some(hash64) = parse_u64_hex(&snapshot_hash_hex) else {
         return Err(ApiError::not_found("review snapshot not found"));
     };
@@ -956,6 +962,9 @@ pub(crate) async fn list_annotations_handler(
     Query(q): Query<LayoutFilterQuery>,
 ) -> Result<Json<Vec<AnnotationDto>>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let rows = load_annotation_rows_for_query(&state, &doc_id, &q).await?;
     let dtos = finalize_annotation_rows_to_dtos(&state, &doc_id, rows, q.target_rev_id).await?;
     Ok(Json(dtos))
@@ -972,6 +981,9 @@ pub(crate) async fn list_annotations_paginated(
     limit: usize,
 ) -> Result<(Vec<AnnotationDto>, Option<(i64, String)>), ApiError> {
     identity.check_doc_scope(doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let mut rows = load_annotation_rows_for_query(state, doc_id, &q).await?;
 
     if let Some(target_st) = status_filter.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1155,8 +1167,8 @@ pub(crate) async fn reanchor_annotation_handler(
     AppJson(body): AppJson<ReanchorAnnotationRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_reanchor_annotation() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     if body.base_rev < 1 {
         return Err(ApiError::bad_request("baseRev must be >= 1"));
@@ -1191,8 +1203,8 @@ pub(crate) async fn reanchor_annotation_handler(
             ));
         };
 
-        if !id_clone.can_patch_annotation(&existing.author_sub, true, None) {
-            return Err(AuthError::ForbiddenRole.into());
+        if !id_clone.can_reanchor_annotation() {
+            return Err(AuthError::ForbiddenCapability.into());
         }
         if existing.deleted_at_ms.is_some() {
             return Ok(ReanchorStep::Done(
@@ -1388,6 +1400,9 @@ pub(crate) async fn get_annotation_handler(
     AxumPath((doc_id, annotation_id)): AxumPath<(String, String)>,
 ) -> Result<Json<AnnotationDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    if !identity.can_read_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
     let ann_c = annotation_id.clone();
@@ -1411,8 +1426,8 @@ pub(crate) async fn create_annotation_handler(
     AppJson(body): AppJson<CreateAnnotationRequest>,
 ) -> Result<(StatusCode, Json<AnnotationDto>), ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_create_annotation() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     if !ANNOTATION_KINDS.contains(&body.kind.as_str()) {
         return Err(ApiError::bad_request(format!(
@@ -1428,7 +1443,7 @@ pub(crate) async fn create_annotation_handler(
     }
     validate_status(&body.status)?;
     if body.status != "open" && !identity.can_transition_status(&body.status) {
-        return Err(AuthError::ForbiddenRole.into());
+        return Err(AuthError::ForbiddenCapability.into());
     }
     validate_severity(&body.severity)?;
     if !body.anchor_wcs.iter().all(|v| v.is_finite()) {
@@ -1476,7 +1491,7 @@ pub(crate) async fn create_annotation_handler(
     let doc_c = doc_id.clone();
     let author_sub = identity.sub.clone();
     let author_name = identity.display_name.clone();
-    let author_role = identity.role.as_str().to_string();
+    let author_role = identity.author_role_label();
 
     let created = tokio::task::spawn_blocking(move || -> Result<AnnotationRecord, ApiError> {
         for snap_hash in &attachment_snap_hashes {
@@ -1596,8 +1611,11 @@ pub(crate) async fn patch_annotation_handler(
     AppJson(body): AppJson<PatchAnnotationRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !(identity.can_create_annotation()
+        || identity.can_reply_annotation()
+        || identity.can_manage_annotation())
+    {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     if body.base_rev < 1 {
         return Err(ApiError::bad_request("baseRev must be >= 1"));
@@ -1645,6 +1663,15 @@ pub(crate) async fn patch_annotation_handler(
         || body.patch.assignee.is_some()
         || snapshot_hash64.is_some()
         || attachments_json.is_some();
+    let snapshot_only_non_status = snapshot_hash64.is_some()
+        && body.patch.geometry.is_none()
+        && body.patch.anchor.is_none()
+        && body.patch.entity_bbox_wcs.is_none()
+        && body.patch.style.is_none()
+        && body.patch.content_text.is_none()
+        && body.patch.severity.is_none()
+        && body.patch.assignee.is_none()
+        && attachments_json.is_none();
 
     let patch_input = AnnotationPatchInput {
         geometry_json: body
@@ -1703,7 +1730,7 @@ pub(crate) async fn patch_annotation_handler(
                     )));
                 }
             }
-            // Inspect raw row (including tombstones) so role/ownership checks are enforced even on tombstones.
+            // Inspect raw row (including tombstones) so capability/ownership checks are enforced even on tombstones.
             if let Some((existing, _)) = repo
                 .get_annotation_raw(&doc_c, &ann_c)
                 .map_err(|e| map_storage_err(e, "failed checking annotation permissions"))?
@@ -1711,13 +1738,14 @@ pub(crate) async fn patch_annotation_handler(
                 if !id_clone.can_patch_annotation(
                     &existing.author_sub,
                     edits_non_status,
+                    snapshot_only_non_status,
                     status_ref.as_deref(),
                 ) {
-                    return Err(AuthError::ForbiddenRole.into());
+                    return Err(AuthError::ForbiddenCapability.into());
                 }
             } else if let Some(ref st) = status_ref {
                 if !id_clone.can_transition_status(st) {
-                    return Err(AuthError::ForbiddenRole.into());
+                    return Err(AuthError::ForbiddenCapability.into());
                 }
             }
 
@@ -1797,8 +1825,8 @@ pub(crate) async fn add_reply_handler(
     AppJson(body): AppJson<CreateReplyRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !(identity.can_reply_annotation() || identity.can_manage_annotation()) {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     if let Some(base_rev) = body.base_rev {
         if base_rev < 1 {
@@ -1812,18 +1840,19 @@ pub(crate) async fn add_reply_handler(
     if let Some(ref st) = body.status_transition {
         validate_status(st)?;
         if !identity.can_transition_status(st) {
-            return Err(AuthError::ForbiddenRole.into());
+            return Err(AuthError::ForbiddenCapability.into());
         }
     }
 
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
     let ann_c = annotation_id.clone();
+    let author_role = identity.author_role_label();
     let input = NewAnnotationReplyInput {
         reply_id: Uuid::new_v4().to_string(),
         author_sub: identity.sub,
         author_name: identity.display_name,
-        author_role: identity.role.as_str().to_string(),
+        author_role,
         body: trimmed_body,
         status_transition: body.status_transition,
         base_rev: body.base_rev,
@@ -1912,8 +1941,8 @@ pub(crate) async fn delete_annotation_handler(
     AxumPath((doc_id, annotation_id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !(identity.can_reply_annotation() || identity.can_manage_annotation()) {
+        return Err(AuthError::ForbiddenCapability.into());
     }
     let repo = Arc::clone(&state.repo);
     let doc_c = doc_id.clone();
@@ -1927,7 +1956,7 @@ pub(crate) async fn delete_annotation_handler(
                 .map_err(|e| map_storage_err(e, "failed checking delete permissions"))?
             {
                 if !id_clone.can_delete_annotation(&existing.author_sub) {
-                    return Err(AuthError::ForbiddenRole.into());
+                    return Err(AuthError::ForbiddenCapability.into());
                 }
             }
             repo.soft_delete_annotation(&doc_c, &ann_c, now_epoch_ms())
@@ -1970,7 +1999,7 @@ pub(crate) async fn clear_layout_annotations_handler(
 ) -> Result<Json<Value>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_clear_layout_annotations() {
-        return Err(AuthError::ForbiddenRole.into());
+        return Err(AuthError::ForbiddenCapability.into());
     }
 
     let confirm_ok = headers

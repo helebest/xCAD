@@ -274,8 +274,8 @@ pub(crate) async fn create_conversion_handler(
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
-    if !identity.can_write() {
-        return Err(AuthError::ForbiddenRole.into());
+    if !identity.can_upload_drawing() {
+        return Err(AuthError::ForbiddenCapability.into());
     }
 
     let mut source_tmp: Option<NamedTempFile> = None;
@@ -1090,6 +1090,9 @@ pub(crate) async fn get_conversion_job_handler(
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
+    if !(identity.can_read_drawing() || identity.can_upload_drawing()) {
+        return Err(AuthError::ForbiddenCapability.into());
+    }
     let repo = Arc::clone(&state.repo);
     let jid = job_id.clone();
     let detail = tokio::task::spawn_blocking(move || repo.get_conversion_job(&jid))
@@ -1191,6 +1194,9 @@ pub(crate) async fn download_conversion_artifact_handler(
             };
             if identity.doc_scope.is_some() {
                 return Ok(AuthError::ForbiddenScope.into_response());
+            }
+            if !(identity.can_read_drawing() || identity.can_upload_drawing()) {
+                return Ok(AuthError::ForbiddenCapability.into_response());
             }
         }
     }

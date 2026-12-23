@@ -234,7 +234,7 @@ function syncCursorTargets(): boolean {
       });
     } else {
       existing.displayName = c.displayName;
-      existing.role = c.role;
+      existing.roleLabel = c.roleLabel ?? null;
       existing.colorKey = c.colorKey;
       existing.targetX = c.targetX;
       existing.targetY = c.targetY;

@@ -8,7 +8,8 @@ use tower::ServiceExt;
 use xcad_server::{
     auth::{
         decode_rfc3986_user_name, issue_bearer_token, issue_bearer_token_v2, now_unix_secs,
-        verify_bearer_claims, verify_bearer_token, AuthError, AuthMode, BearerV2Claims, UserRole,
+        verify_bearer_claims, verify_bearer_token, AuthError, AuthMode, BearerV2Claims, Capability,
+        CapabilitySet,
     },
     build_app_router_with_config, ServerConfig,
 };
@@ -39,7 +40,7 @@ async fn open_mode_session_rfc3986_headers_and_cors_allow_headers() {
     let encoded_name = "%E7%8E%8B%E5%B7%A5%20Cafe%CC%81";
     assert_eq!(decode_rfc3986_user_name(encoded_name), "王工 Caf\u{00e9}");
 
-    // OPTIONS preflight exposes all 8 required Access-Control-Allow-Headers.
+    // OPTIONS preflight exposes all 7 required Access-Control-Allow-Headers (no legacy X-XCad-User-Role).
     let preflight = app
         .clone()
         .oneshot(
@@ -60,11 +61,11 @@ async fn open_mode_session_rfc3986_headers_and_cors_allow_headers() {
             .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
             .and_then(|v| v.to_str().ok()),
         Some(
-            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear"
+            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-Confirm-Clear"
         )
     );
 
-    // GET /api/v1/session resolves Open-mode headers cleanly.
+    // GET /api/v1/session resolves Open-mode headers cleanly and grants all 8 workbench capabilities (never system:admin).
     let resp = app
         .clone()
         .oneshot(
@@ -72,7 +73,7 @@ async fn open_mode_session_rfc3986_headers_and_cors_allow_headers() {
                 .uri("/api/v1/session")
                 .header("X-XCad-User-Sub", "u-wang")
                 .header("X-XCad-User-Name", encoded_name)
-                .header("X-XCad-User-Role", "designer")
+                .header("X-XCad-User-Role", "admin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -84,7 +85,17 @@ async fn open_mode_session_rfc3986_headers_and_cors_allow_headers() {
     assert_eq!(json["authMode"], "open");
     assert_eq!(json["user"]["sub"], "u-wang");
     assert_eq!(json["user"]["displayName"], "王工 Caf\u{00e9}");
-    assert_eq!(json["user"]["role"], "designer");
+    assert!(json["user"]["roleLabel"].is_null());
+    let caps: Vec<&str> = json["user"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(caps.len(), 8);
+    assert!(caps.contains(&"drawing:read"));
+    assert!(caps.contains(&"annotation:manage"));
+    assert!(!caps.contains(&"system:admin"));
     assert_eq!(json["watermarkEnforced"], true);
     assert_eq!(json["embedAllowedOrigins"][0], "https://host.example.com");
 }
@@ -141,13 +152,14 @@ async fn bearer_v2_claims_doc_scope_isolation_and_middleware_boundary() {
     let doc_a = &doc_ids[0];
     let doc_b = &doc_ids[1];
 
-    // Issue v2 Bearer token scoped strictly to doc_a with role=viewer and watermark_enforced=true.
+    // Issue v2 Bearer token scoped strictly to doc_a with drawing:read only and watermark_enforced=true.
     let scoped_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "guest-1".to_string(),
             display_name: "外部访客".to_string(),
-            role: UserRole::Viewer,
+            role_label: Some("只读访客".to_string()),
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: true,
             doc_scope: Some(doc_a.clone()),
         },
@@ -171,7 +183,11 @@ async fn bearer_v2_claims_doc_scope_isolation_and_middleware_boundary() {
     let sess_json: Value =
         serde_json::from_slice(&to_bytes(sess.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(sess_json["authMode"], "bearer");
-    assert_eq!(sess_json["user"]["role"], "viewer");
+    assert_eq!(sess_json["user"]["roleLabel"], "只读访客");
+    assert_eq!(
+        sess_json["user"]["capabilities"],
+        serde_json::json!(["drawing:read"])
+    );
     assert_eq!(sess_json["user"]["displayName"], "外部访客");
     assert_eq!(sess_json["watermarkEnforced"], true);
     assert_eq!(sess_json["docScope"], doc_a.as_str());
@@ -252,7 +268,8 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
         &BearerV2Claims {
             sub: "u-blank".to_string(),
             display_name: "Blank Scope".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: false,
             doc_scope: Some("   ".to_string()),
         },
@@ -261,15 +278,16 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
     .unwrap_err();
     assert_eq!(blank_err, AuthError::MalformedHeader);
 
-    // 2. Disjoint derived signing key: a scoped Viewer v2 token MUST NOT verify under v1
+    // 2. Disjoint derived signing key: a scoped read-only v2 token MUST NOT verify under v1
     //    (even when prepended with "xcad-bearer-v2:" or stripped of "v2."), preventing privilege
-    //    escalation to unscoped Reviewer!
+    //    escalation to unscoped ALL_WORKBENCH!
     let v2_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
             sub: "u-scoped".to_string(),
             display_name: "Scoped".to_string(),
-            role: UserRole::Viewer,
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
             watermark_enforced: true,
             doc_scope: Some("doc-only".to_string()),
         },
@@ -303,14 +321,18 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
     );
     let claims = verify_bearer_claims(&secret, &v2_tok, now).unwrap();
     assert_eq!(claims.sub, "u-scoped");
-    assert_eq!(claims.role, UserRole::Viewer);
+    assert_eq!(
+        claims.capabilities,
+        CapabilitySet::from_slice(&[Capability::DrawingRead])
+    );
     assert_eq!(claims.doc_scope.as_deref(), Some("doc-only"));
 
     // 3. Multi-segment legacy v1 token (non-4-segment, e.g. "v2.team.legacy-user") still authenticates cleanly!
     let legacy_v2_subj = issue_bearer_token(&secret, "v2.team.legacy-user", now + 3600).unwrap();
     let legacy_claims = verify_bearer_claims(&secret, &legacy_v2_subj, now).unwrap();
     assert_eq!(legacy_claims.sub, "v2.team.legacy-user");
-    assert_eq!(legacy_claims.role, UserRole::Reviewer);
+    assert_eq!(legacy_claims.capabilities, CapabilitySet::ALL_WORKBENCH);
+    assert!(!legacy_claims.capabilities.has(Capability::SystemAdmin));
     assert_eq!(legacy_claims.doc_scope, None);
 
     // Verify end-to-end through /api/v1/session too.
@@ -350,4 +372,311 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
         .await
         .unwrap();
     assert_eq!(escalated_http.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn orthogonal_8_plus_1_capabilities_authorization_matrix() {
+    let dir = TempDir::new().unwrap();
+    let secret = b"xcad-8plus1-orthogonal-matrix-32".to_vec();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+    let exp = now_unix_secs() + 3600;
+
+    let mint = |sub: &str, caps: Vec<Capability>| {
+        issue_bearer_token_v2(
+            &secret,
+            &BearerV2Claims {
+                sub: sub.to_string(),
+                display_name: sub.to_string(),
+                role_label: None,
+                capabilities: caps,
+                watermark_enforced: false,
+                doc_scope: None,
+            },
+            exp,
+        )
+        .unwrap()
+    };
+
+    // 1. Token without `drawing:read` cannot GET /api/v1/drawings (403) even if it has `drawing:upload`.
+    let upload_only_tok = mint("uploader", vec![Capability::DrawingUpload]);
+    let list_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {upload_only_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_denied.status(), StatusCode::FORBIDDEN);
+
+    // 2. `drawing:upload` can POST /api/v1/drawings (201); token without `drawing:upload` gets 403.
+    let read_only_tok = mint("reader", vec![Capability::DrawingRead]);
+    let mp_denied = build_dxf_multipart("m-no-up", "denied.dxf");
+    let up_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {read_only_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=m-no-up",
+                )
+                .body(Body::from(mp_denied))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_denied.status(), StatusCode::FORBIDDEN);
+
+    let mp_ok = build_dxf_multipart("m-up", "ok.dxf");
+    let up_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {upload_only_tok}"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=m-up")
+                .body(Body::from(mp_ok))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_ok.status(), StatusCode::CREATED);
+    let doc_json: Value =
+        serde_json::from_slice(&to_bytes(up_ok.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let doc_id = doc_json["docId"].as_str().unwrap().to_string();
+
+    // 3. `bookmark:manage` strictly gates POST /bookmarks (upload-only & annotation-only get 403; bookmark:manage gets 201).
+    let bm_tok = mint("bm-mgr", vec![Capability::BookmarkManage]);
+    let bm_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/bookmarks"))
+                .header(header::AUTHORIZATION, format!("Bearer {upload_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"layoutName":"Model","title":"NoCap","bboxWcs":[0,0,10,10]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bm_denied.status(), StatusCode::FORBIDDEN);
+
+    let bm_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/bookmarks"))
+                .header(header::AUTHORIZATION, format!("Bearer {bm_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"layoutName":"Model","title":"HasCap","bboxWcs":[0,0,10,10]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bm_ok.status(), StatusCode::CREATED);
+
+    // 4. `annotation:create` strictly gates POST /annotations (reply-only gets 403; create-only gets 201).
+    let create_only_tok = mint("creator", vec![Capability::AnnotationCreate]);
+    let reply_only_tok = mint("replier", vec![Capability::AnnotationReply]);
+    let ann_body = r#"{"layoutName":"Model","kind":"text","anchorWcs":[1,2],"geometry":{"params":[1,2,3,4,0]},"style":{},"contentText":"Check"}"#;
+    let create_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::AUTHORIZATION, format!("Bearer {reply_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ann_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_denied.status(), StatusCode::FORBIDDEN);
+
+    let create_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ann_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_ok.status(), StatusCode::CREATED);
+    let ann_json: Value =
+        serde_json::from_slice(&to_bytes(create_ok.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ann_id = ann_json["annotationId"].as_str().unwrap().to_string();
+
+    // 5. `annotation:reply` allows replies + `resolved` transition, but NOT `closed` or deleting others' annotation (403).
+    let reply_denied_for_creator = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_id}/replies"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {create_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"body":"no reply cap"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_denied_for_creator.status(), StatusCode::FORBIDDEN);
+
+    let reply_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_id}/replies"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {reply_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"body":"fixed","statusTransition":"resolved"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_ok.status(), StatusCode::CREATED);
+
+    let close_denied_for_replier = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {reply_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"baseRev":2,"patch":{"status":"closed"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_denied_for_replier.status(), StatusCode::FORBIDDEN);
+
+    // 6. `annotation:manage` can close AND batch-clear annotations.
+    let manage_only_tok = mint("manager", vec![Capability::AnnotationManage]);
+    let close_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {manage_only_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"baseRev":2,"patch":{"status":"closed"}}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_ok.status(), StatusCode::OK);
+
+    // 7. `drawing:delete` strictly gates DELETE /drawings/{doc_id} (upload-only & manage-only get 403; drawing:delete gets 204).
+    let del_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {upload_only_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_denied.status(), StatusCode::FORBIDDEN);
+
+    let del_tok = mint("deleter", vec![Capability::DrawingDelete]);
+    let del_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {del_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status(), StatusCode::NO_CONTENT);
+
+    // 8. `drawing:export` is preserved faithfully in GET /api/v1/session for frontend export gating.
+    let export_tok = mint(
+        "exporter",
+        vec![Capability::DrawingRead, Capability::DrawingExport],
+    );
+    let exp_sess = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/session")
+                .header(header::AUTHORIZATION, format!("Bearer {export_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_sess.status(), StatusCode::OK);
+    let exp_json: Value =
+        serde_json::from_slice(&to_bytes(exp_sess.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        exp_json["user"]["capabilities"],
+        serde_json::json!(["drawing:read", "drawing:export"])
+    );
+
+    // 9. `system:admin` strictly gates GET /api/v1/metrics (ALL_WORKBENCH without system:admin gets 403; system:admin gets 200).
+    let wb_tok = mint("workbench-all", CapabilitySet::ALL_WORKBENCH.to_vec());
+    let metrics_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {wb_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_denied.status(), StatusCode::FORBIDDEN);
+
+    let admin_tok = mint("sys-admin", vec![Capability::SystemAdmin]);
+    let metrics_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_ok.status(), StatusCode::OK);
 }

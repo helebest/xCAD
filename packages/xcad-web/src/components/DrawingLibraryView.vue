@@ -53,6 +53,8 @@ const props = withDefaults(
     openingDocId?: string | null;
     unsavedDocIds?: ReadonlySet<string> | readonly string[];
     deleteDrawing?: (docId: string) => Promise<void>;
+    canUploadDrawing?: boolean;
+    canDeleteDrawing?: boolean;
   }>(),
   {
     loading: false,
@@ -60,6 +62,8 @@ const props = withDefaults(
     hasCachedServerItems: false,
     openingDocId: null,
     unsavedDocIds: () => [],
+    canUploadDrawing: true,
+    canDeleteDrawing: true,
   },
 );
 
@@ -536,6 +540,7 @@ function formatItemTime(timestampMs: number): string {
           </p>
         </div>
         <Button
+          v-if="canUploadDrawing"
           variant="primary"
           size="lg"
           data-testid="library-empty-open-btn"
@@ -686,7 +691,7 @@ function formatItemTime(timestampMs: number): string {
                     }}
                   </Button>
                   <Button
-                    v-if="item.missingImages.length > 0"
+                    v-if="canUploadDrawing && item.missingImages.length > 0"
                     variant="outline"
                     size="sm"
                     class="border-status-warning text-status-warning"
@@ -699,7 +704,7 @@ function formatItemTime(timestampMs: number): string {
                   </Button>
                 </div>
 
-                <div class="flex items-center shrink-0">
+                <div v-if="item.isInSession || canUploadDrawing || canDeleteDrawing" class="flex items-center shrink-0">
                   <Popover
                     :open="openMoreDocId === item.docId"
                     side="bottom"
@@ -738,6 +743,7 @@ function formatItemTime(timestampMs: number): string {
                         <span>清空审阅缓存</span>
                       </button>
                       <button
+                        v-if="canUploadDrawing"
                         type="button"
                         role="menuitem"
                         class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
@@ -750,8 +756,13 @@ function formatItemTime(timestampMs: number): string {
                         />
                         <span>更新版本</span>
                       </button>
-                      <div class="my-1 h-px bg-border-subtle" role="separator"></div>
+                      <div
+                        v-if="canDeleteDrawing && (item.isInSession || canUploadDrawing)"
+                        class="my-1 h-px bg-border-subtle"
+                        role="separator"
+                      ></div>
                       <button
+                        v-if="canDeleteDrawing"
                         type="button"
                         role="menuitem"
                         class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-status-danger hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
@@ -873,7 +884,7 @@ function formatItemTime(timestampMs: number): string {
               <td class="py-2.5 px-4">
                 <div class="flex items-center justify-end gap-1.5">
                   <Button
-                    v-if="item.missingImages.length > 0"
+                    v-if="canUploadDrawing && item.missingImages.length > 0"
                     variant="outline"
                     size="sm"
                     class="border-status-warning text-status-warning"
@@ -906,6 +917,7 @@ function formatItemTime(timestampMs: number): string {
                     }}
                   </Button>
                   <Popover
+                    v-if="item.isInSession || canUploadDrawing || canDeleteDrawing"
                     :open="openMoreDocId === item.docId"
                     side="bottom"
                     align="end"
@@ -943,6 +955,7 @@ function formatItemTime(timestampMs: number): string {
                         <span>清空审阅缓存</span>
                       </button>
                       <button
+                        v-if="canUploadDrawing"
                         type="button"
                         role="menuitem"
                         class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
@@ -955,8 +968,13 @@ function formatItemTime(timestampMs: number): string {
                         />
                         <span>更新版本</span>
                       </button>
-                      <div class="my-1 h-px bg-border-subtle" role="separator"></div>
+                      <div
+                        v-if="canDeleteDrawing && (item.isInSession || canUploadDrawing)"
+                        class="my-1 h-px bg-border-subtle"
+                        role="separator"
+                      ></div>
                       <button
+                        v-if="canDeleteDrawing"
                         type="button"
                         role="menuitem"
                         class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-status-danger hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"

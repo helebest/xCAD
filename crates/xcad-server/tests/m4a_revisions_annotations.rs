@@ -8,7 +8,12 @@ use std::io::Cursor;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_core::{XcfCompression, XcfLayoutEntry, XcfMode, XcfScene, XcfSceneHead, XcfStringPool};
-use xcad_server::{build_app_router_with_config, ServerConfig};
+use xcad_server::{
+    auth::{
+        issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, Capability, CapabilitySet,
+    },
+    build_app_router_with_config, ServerConfig,
+};
 
 fn encode_minimal_xcf(layout_name: &str) -> Vec<u8> {
     let mut pool = XcfStringPool::new();
@@ -162,7 +167,56 @@ async fn multi_revision_upload_history_and_historical_query() {
 #[tokio::test]
 async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
     let dir = TempDir::new().unwrap();
-    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+    let secret = b"xcad-m4a-rev-ann-secret-32-bytes".to_vec();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+    let exp = now_unix_secs() + 3600;
+    let viewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "view-1".to_string(),
+            display_name: "Viewer".to_string(),
+            role_label: None,
+            capabilities: vec![Capability::DrawingRead],
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        exp,
+    )
+    .unwrap();
+    let designer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "des-1".to_string(),
+            display_name: "Designer".to_string(),
+            role_label: Some("结构设计".to_string()),
+            capabilities: vec![
+                Capability::DrawingRead,
+                Capability::AnnotationCreate,
+                Capability::AnnotationReply,
+            ],
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        exp,
+    )
+    .unwrap();
+    let reviewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "rev-lead".to_string(),
+            display_name: "Lead Reviewer".to_string(),
+            role_label: Some("总图校审".to_string()),
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        exp,
+    )
+    .unwrap();
 
     let dxf = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n5\r\n1A\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n100.0\r\n21\r\n0.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
     let mut docs = Vec::new();
@@ -174,6 +228,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v1/drawings")
+                    .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                     .header(header::CONTENT_TYPE, "multipart/form-data; boundary=bnd-x")
                     .body(Body::from(mp))
                     .unwrap(),
@@ -199,6 +254,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_a}/snapshots"))
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header(header::CONTENT_TYPE, "image/png")
                 .body(Body::from(png.clone()))
                 .unwrap(),
@@ -218,6 +274,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/drawings/{doc_a}/snapshots/{snap_hex}"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -244,6 +301,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/drawings/{doc_a}/snapshots/{snap_hex}"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
                 .header(header::IF_NONE_MATCH, etag)
                 .body(Body::empty())
                 .unwrap(),
@@ -258,6 +316,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
         .oneshot(
             Request::builder()
                 .uri(format!("/api/v1/drawings/{doc_b}/snapshots/{snap_hex}"))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -265,14 +324,14 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
         .unwrap();
     assert_eq!(cross_snap.status(), StatusCode::NOT_FOUND);
 
-    // 2. Bookmarks CRUD + viewer role blocked (403).
+    // 2. Bookmarks CRUD + missing bookmark:manage blocked (403).
     let viewer_bm = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_a}/bookmarks"))
-                .header("X-XCad-User-Role", "viewer")
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"layoutName":"Model","title":"Blocked","bboxWcs":[0,0,10,10]})
@@ -290,6 +349,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_a}/bookmarks"))
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"layoutName":"Model","title":"Core Area","bboxWcs":[0,0,100,50]})
@@ -311,6 +371,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 .uri(format!(
                     "/api/v1/drawings/{doc_a}/bookmarks?layoutName=Model"
                 ))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -327,6 +388,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::DELETE)
                 .uri(format!("/api/v1/drawings/{doc_a}/bookmarks/{bm_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -341,8 +403,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_a}/annotations"))
-                .header("X-XCad-User-Sub", "rev-lead")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -373,6 +434,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             .unwrap();
     let ann_id = ann1["annotationId"].as_str().unwrap().to_string();
     assert_eq!(ann1["entityHandleHex"], "f00000000000001a");
+    assert_eq!(ann1["authorRole"], "总图校审");
     assert_eq!(ann1["itemRev"], 1);
 
     // List by layoutId resolves layoutName cleanly!
@@ -383,6 +445,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 .uri(format!(
                     "/api/v1/drawings/{doc_a}/annotations?layoutId={lay_a}"
                 ))
+                .header(header::AUTHORIZATION, format!("Bearer {viewer_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -394,16 +457,15 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             .unwrap();
     assert_eq!(list_arr.as_array().unwrap().len(), 1);
 
-    // 4. Role matrix checks:
-    // Designer CANNOT transition status to `closed` (403) and CANNOT edit reviewer's geometry (403).
+    // 4. Capability matrix checks:
+    // Designer (annotation:create + annotation:reply, no annotation:manage) CANNOT close (403) or edit others' geometry (403).
     let des_close = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_a}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "des-1")
-                .header("X-XCad-User-Role", "designer")
+                .header(header::AUTHORIZATION, format!("Bearer {designer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 1, "patch": {"status": "closed"}}).to_string(),
@@ -420,8 +482,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_a}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "des-1")
-                .header("X-XCad-User-Role", "designer")
+                .header(header::AUTHORIZATION, format!("Bearer {designer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 1, "patch": {"contentText": "Hijack"}}).to_string(),
@@ -441,8 +502,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 .uri(format!(
                     "/api/v1/drawings/{doc_a}/annotations/{ann_id}/replies"
                 ))
-                .header("X-XCad-User-Sub", "des-1")
-                .header("X-XCad-User-Role", "designer")
+                .header(header::AUTHORIZATION, format!("Bearer {designer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"body": "Updated in CAD", "statusTransition": "resolved"}).to_string(),
@@ -456,6 +516,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
         serde_json::from_slice(&to_bytes(des_reply.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(rep_json["annotation"]["status"], "resolved");
     assert_eq!(rep_json["annotation"]["itemRev"], 2);
+    assert_eq!(rep_json["reply"]["authorRole"], "结构设计");
 
     // 5. Optimistic merge + 409 Conflict:
     // Reviewer with stale baseRev=1 binds snapshotHashHex -> disjoint field, 200 OK (itemRev -> 3)!
@@ -465,8 +526,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_a}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-lead")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 1, "patch": {"snapshotHashHex": snap_hex}}).to_string(),
@@ -488,8 +548,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_a}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-lead")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 1, "patch": {"status": "closed"}}).to_string(),
@@ -508,7 +567,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
     assert_eq!(conf_json["conflictingFields"][0], "status");
     assert_eq!(conf_json["latest"]["itemRev"], 3);
 
-    // 6. A-09 batch clear: designer gets 403; reviewer without confirm header gets 400; reviewer with confirm header gets 200!
+    // 6. A-09 batch clear: without annotation:manage gets 403; with annotation:manage without confirm header gets 400; with confirm header gets 200!
     let des_clear = app
         .clone()
         .oneshot(
@@ -517,7 +576,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 .uri(format!(
                     "/api/v1/drawings/{doc_a}/annotations?layoutName=Model"
                 ))
-                .header("X-XCad-User-Role", "designer")
+                .header(header::AUTHORIZATION, format!("Bearer {designer_tok}"))
                 .header("X-XCad-Confirm-Clear", "true")
                 .body(Body::empty())
                 .unwrap(),
@@ -534,7 +593,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 .uri(format!(
                     "/api/v1/drawings/{doc_a}/annotations?layoutName=Model"
                 ))
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -550,7 +609,7 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
                 .uri(format!(
                     "/api/v1/drawings/{doc_a}/annotations?layoutName=Model"
                 ))
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
                 .header("X-XCad-Confirm-Clear", "true")
                 .body(Body::empty())
                 .unwrap(),
@@ -566,7 +625,43 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
 #[tokio::test]
 async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_checks() {
     let dir = TempDir::new().unwrap();
-    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+    let secret = b"xcad-m4a-audit-reg-secret-32byte".to_vec();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+    let exp = now_unix_secs() + 3600;
+    let rev_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "rev-1".to_string(),
+            display_name: "Reviewer".to_string(),
+            role_label: None,
+            capabilities: CapabilitySet::ALL_WORKBENCH.to_vec(),
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        exp,
+    )
+    .unwrap();
+    let des_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "des-1".to_string(),
+            display_name: "Designer".to_string(),
+            role_label: None,
+            capabilities: vec![
+                Capability::DrawingRead,
+                Capability::AnnotationCreate,
+                Capability::AnnotationReply,
+            ],
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        exp,
+    )
+    .unwrap();
 
     // Upload V1 (layout "SheetV1") and V2 (layout "SheetV2") under the same doc so historical
     // revision default-layout selection is genuinely distinct from latest revision!
@@ -578,6 +673,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/v1/drawings")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "multipart/form-data; boundary=reg-1")
                 .body(Body::from(build_dxf_multipart("reg-1", "a.xcf", &xcf_v1)))
                 .unwrap(),
@@ -597,6 +693,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "multipart/form-data; boundary=reg-2")
                 .body(Body::from(build_dxf_multipart(
                     "reg-2", "a_v2.xcf", &xcf_v2,
@@ -617,6 +714,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "text/plain")
                 .body(Body::from("{}"))
                 .unwrap(),
@@ -632,6 +730,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from("{not-valid-json"))
                 .unwrap(),
@@ -651,6 +750,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
                 .uri(format!(
                     "/api/v1/drawings/{doc_id}/bookmarks?layoutId=lay-missing"
                 ))
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -666,6 +766,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri("/api/v1/drawings/doc-nonexistent/snapshots")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "image/png")
                 .body(Body::from(png))
                 .unwrap(),
@@ -685,6 +786,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -714,15 +816,14 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
         "unexpected mismatch body: {mismatch_body}"
     );
 
-    // 5. Create annotation: designer cannot pre-create with status = "closed" (403).
+    // 5. Create annotation: caller without annotation:manage cannot pre-create with status = "closed" (403).
     let des_closed = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
-                .header("X-XCad-User-Sub", "des-1")
-                .header("X-XCad-User-Role", "designer")
+                .header(header::AUTHORIZATION, format!("Bearer {des_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -750,8 +851,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -784,8 +884,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 0, "patch": {"contentText": "bad"}}).to_string(),
@@ -802,8 +901,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 99, "patch": {"contentText": "future"}}).to_string(),
@@ -821,8 +919,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 1, "patch": {"status": "resolved"}}).to_string(),
@@ -842,8 +939,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
                 .uri(format!(
                     "/api/v1/drawings/{doc_id}/annotations/{ann_id}/replies"
                 ))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"body": "bad base", "baseRev": 0, "statusTransition": "closed"})
@@ -864,8 +960,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
                 .uri(format!(
                     "/api/v1/drawings/{doc_id}/annotations/{ann_id}/replies"
                 ))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"body": "stale close", "baseRev": 1, "statusTransition": "closed"})
@@ -890,6 +985,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
                 .uri(format!(
                     "/api/v1/drawings/{doc_id}/annotations?targetRevId=rev-does-not-exist"
                 ))
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -897,15 +993,14 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
         .unwrap();
     assert_eq!(bad_target.status(), StatusCode::NOT_FOUND);
 
-    // 8. Soft-delete annotation -> unauthorized designer gets 403, authorized reviewer gets 409 { deleted: true }!
+    // 8. Soft-delete annotation -> unauthorized designer gets 403, authorized manager gets 409 { deleted: true }!
     let del = app
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::DELETE)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -919,8 +1014,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "des-1")
-                .header("X-XCad-User-Role", "designer")
+                .header(header::AUTHORIZATION, format!("Bearer {des_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 2, "patch": {"contentText": "hijack"}}).to_string(),
@@ -936,8 +1030,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
             Request::builder()
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
-                .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
+                .header(header::AUTHORIZATION, format!("Bearer {rev_tok}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({"baseRev": 2, "patch": {"contentText": "after delete"}}).to_string(),
@@ -1006,7 +1099,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc1_id}/snapshots"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "image/png")
                 .body(Body::from(png_bytes))
                 .unwrap(),
@@ -1026,7 +1118,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc1_id}/annotations"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1051,7 +1142,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc2_id}/annotations"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1076,7 +1166,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc1_id}/annotations"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1122,7 +1211,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1175,7 +1263,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -1211,7 +1298,6 @@ async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
                 .method(Method::PATCH)
                 .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
                 .header("X-XCad-User-Sub", "rev-1")
-                .header("X-XCad-User-Role", "reviewer")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({

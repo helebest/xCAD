@@ -17,7 +17,7 @@ import { Button } from './components/ui/button';
 const baseIdentityProps = {
   authMode: 'open' as const,
   userName: '张工',
-  userRole: 'reviewer' as const,
+  roleLabel: null,
   userSub: 'user-zhang',
   peerCount: 0,
   connectionState: 'connected' as const,
@@ -365,13 +365,13 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       wrapper.unmount();
     });
 
-    it('flattens ReviewerIdentityCapsule, exposes honest connection status across open/bearer/reconnecting/offline modes, simplifies popover copy, and supports radiogroup arrow roving tabindex', async () => {
+    it('flattens ReviewerIdentityCapsule, exposes honest connection status across open/bearer/reconnecting/offline modes, and simplifies popover copy without legacy role radios', async () => {
       // 1. Open mode disconnected
       const openWrap = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'open',
           userName: '王校审',
-          userRole: 'reviewer',
+          roleLabel: null,
           userSub: 'local-session-abcdef123456',
           peerCount: 0,
           connectionState: 'disconnected',
@@ -389,7 +389,7 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(trigger.attributes('title')).toBeUndefined();
       expect(trigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('王');
 
-      // Open popover: simplified title, honest offline badge, muted short session id, radiogroup arrow roving
+      // Open popover: simplified title, honest offline badge, zero legacy role radios
       await trigger.trigger('click');
       await flushPromises();
 
@@ -397,26 +397,7 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(popover.text()).toContain('审图身份');
       expect(popover.text()).not.toContain('开放模式');
       expect(popover.get('[data-testid="reviewer-connection-badge"]').text()).toBe('未连接');
-
-      const radios = popover.findAll('[role="radio"]');
-      expect(radios).toHaveLength(4);
-      expect(radios[0]!.attributes('aria-checked')).toBe('true');
-      expect(radios[0]!.attributes('tabindex')).toBe('0');
-      expect(radios[1]!.attributes('tabindex')).toBe('-1');
-
-      await radios[0]!.trigger('keydown', { key: 'ArrowDown' });
-      expect(radios[1]!.attributes('aria-checked')).toBe('true');
-      expect(radios[1]!.attributes('tabindex')).toBe('0');
-      expect(radios[0]!.attributes('tabindex')).toBe('-1');
-
-      await radios[1]!.trigger('keydown', { key: 'ArrowUp' });
-      expect(radios[0]!.attributes('aria-checked')).toBe('true');
-
-      await radios[0]!.trigger('keydown', { key: 'ArrowLeft' });
-      expect(radios[3]!.attributes('aria-checked')).toBe('true');
-
-      await radios[3]!.trigger('keydown', { key: 'ArrowRight' });
-      expect(radios[0]!.attributes('aria-checked')).toBe('true');
+      expect(popover.findAll('[role="radio"]')).toHaveLength(0);
 
       // Reconnecting & connected popover badge honesty
       await openWrap.setProps({ connectionState: 'reconnecting' });
@@ -429,12 +410,12 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       openWrap.unmount();
 
-      // 2. Bearer mode: 28x28 circular avatar trigger + read-only locked popover on click
+      // 2. Bearer mode: 28x28 circular avatar trigger + read-only locked popover with optional roleLabel
       const bearerWrap = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'bearer',
           userName: '张总工',
-          userRole: 'admin',
+          roleLabel: '结构总工',
           userSub: 'sso-user-99',
           peerCount: 1,
           connectionState: 'reconnecting',
@@ -509,7 +490,7 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           canRedo: false,
           itemCount: 0,
           ledgerOpen: false,
-          reviewerRole: 'reviewer',
+          canCreateAnnotation: true,
         },
       });
       expect(markupSub.get('[data-testid="markup-tool-subpanel"]').attributes('class')).toContain(
@@ -522,7 +503,8 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           open: true,
           items: [],
           selectedId: null,
-          reviewerRole: 'reviewer',
+          canReplyAnnotation: true,
+          canManageAnnotation: true,
           reviewerSub: 'user-zhang',
           client: new XCadClient({ baseUrl: 'http://localhost:8090' }),
           snapshotCache: new SnapshotBlobLruCache(4),

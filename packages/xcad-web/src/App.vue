@@ -143,10 +143,10 @@ import {
   type MeasureSpaceDescriptor,
   type MeasureToolKind,
   type MeasurementRecord,
+  ALL_WORKBENCH_CAPABILITIES,
   LAYOUT_FLAG_UCSICON_OFF,
   type MeasurementRecordInput,
   type OverlaySheetLayerConfig,
-  type ReviewerRole,
   type RevisionSummaryDto,
   type ScreenRect,
   type SheetAlignmentTransform,
@@ -161,6 +161,7 @@ import {
   type ViewerTool,
   type WatermarkConfig,
   type WorldCoords,
+  type XCadCapability,
 } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
@@ -698,8 +699,9 @@ const markupsVisible = ref<boolean>(true);
 const selectedMarkupId = ref<string | null>(null);
 const clearMarkupsDialogOpen = ref<boolean>(false);
 const authMode = ref<'open' | 'bearer' | string>('open');
-const reviewerRole = ref<ReviewerRole>('reviewer');
-const reviewerName = ref<string>('审图员');
+const sessionCapabilities = ref<ReadonlySet<XCadCapability>>(new Set(ALL_WORKBENCH_CAPABILITIES));
+const reviewerRoleLabel = ref<string | null>(null);
+const reviewerName = ref<string>('演示用户');
 const reviewerSub = ref<string>('local-reviewer');
 const collabConnectionState = ref<CollabConnectionState>('disconnected');
 const collabPeers = ref<CollabPresenceUser[]>([]);
@@ -1935,7 +1937,21 @@ function handleToggleLayerPanel(): void {
 
 const activeLayoutName = computed<string>(() => activeLayout.value?.name || 'Model');
 const activeRevId = computed<string>(() => activeDrawing.value?.revId ?? '');
-const canWriteMarkup = computed<boolean>(() => reviewerRole.value !== 'viewer');
+const canUploadDrawing = computed<boolean>(() => sessionCapabilities.value.has('drawing:upload'));
+const canDeleteDrawing = computed<boolean>(() => sessionCapabilities.value.has('drawing:delete'));
+const canExportDrawing = computed<boolean>(() => sessionCapabilities.value.has('drawing:export'));
+const canManageBookmarks = computed<boolean>(() =>
+  sessionCapabilities.value.has('bookmark:manage'),
+);
+const canCreateAnnotation = computed<boolean>(() =>
+  sessionCapabilities.value.has('annotation:create'),
+);
+const canReplyAnnotation = computed<boolean>(() =>
+  sessionCapabilities.value.has('annotation:reply'),
+);
+const canManageAnnotation = computed<boolean>(() =>
+  sessionCapabilities.value.has('annotation:manage'),
+);
 
 const activeMarkupItems = computed<AnnotationItem[]>(() => {
   void markupVersion.value;
@@ -2966,8 +2982,10 @@ function isPointInViewportWcs(viewportId: number, wx: number, wy: number): boole
 
 function canEditOrDeleteMarkup(item: AnnotationItem | null | undefined): boolean {
   if (!item) return false;
-  if (reviewerRole.value === 'admin' || reviewerRole.value === 'reviewer') return true;
-  if (reviewerRole.value === 'designer') return item.authorSub === reviewerSub.value;
+  if (canManageAnnotation.value) return true;
+  if (canReplyAnnotation.value) {
+    return Boolean(reviewerSub.value) && item.authorSub === reviewerSub.value;
+  }
   return false;
 }
 
@@ -3563,7 +3581,7 @@ function finalizeNewMarkup(
       : {}),
     authorSub: reviewerSub.value,
     authorName: reviewerName.value,
-    authorRole: reviewerRole.value,
+    authorRole: reviewerRoleLabel.value ?? '',
   });
   const isCurrentScene =
     targetDocId === (activeDrawing.value?.docId ?? null) &&
@@ -3710,7 +3728,7 @@ function handleDeleteSelectedMarkup(): void {
 
 function handleConfirmClearAllMarkups(): void {
   clearMarkupsDialogOpen.value = false;
-  if (reviewerRole.value !== 'reviewer' && reviewerRole.value !== 'admin') return;
+  if (!canManageAnnotation.value) return;
   const layoutName = activeLayoutName.value;
   locallyDeletedAnnotationIds.clear();
   markupManager.clearLayout(layoutName);
@@ -3769,7 +3787,12 @@ function handleConfirmClearAllMarkups(): void {
 }
 
 function handleMarkupUndo(): void {
-  if (!canWriteMarkup.value || markupSyncInFlight.value) return;
+  if (
+    !(canCreateAnnotation.value || canReplyAnnotation.value || canManageAnnotation.value) ||
+    markupSyncInFlight.value
+  ) {
+    return;
+  }
   const op = markupManager.undo();
   if (!op) return;
   selectedMarkupId.value = markupManager.getSelectedId();
@@ -3789,7 +3812,12 @@ function handleMarkupUndo(): void {
 }
 
 function handleMarkupRedo(): void {
-  if (!canWriteMarkup.value || markupSyncInFlight.value) return;
+  if (
+    !(canCreateAnnotation.value || canReplyAnnotation.value || canManageAnnotation.value) ||
+    markupSyncInFlight.value
+  ) {
+    return;
+  }
   const op = markupManager.redo();
   if (!op) return;
   selectedMarkupId.value = markupManager.getSelectedId();
@@ -3842,7 +3870,7 @@ function commitMultiVertexMarkupDraft(): boolean {
 }
 
 function handleCreateBookmark(title: string): void {
-  if (!canWriteMarkup.value) return;
+  if (!canManageBookmarks.value) return;
   const fallbackExtents: [number, number, number, number] = sceneExtents.value
     ? [
         sceneExtents.value[0],
@@ -3895,7 +3923,7 @@ function handleCreateBookmark(title: string): void {
 }
 
 function handleRenameBookmark(bookmarkId: string, title: string): void {
-  if (!canWriteMarkup.value) return;
+  if (!canManageBookmarks.value) return;
   if (!bookmarkManager.rename(bookmarkId, title)) return;
   bookmarkVersion.value += 1;
   const docId = activeDrawing.value?.docId;
@@ -3916,7 +3944,7 @@ function handleRenameBookmark(bookmarkId: string, title: string): void {
 }
 
 function handleRemoveBookmark(bookmarkId: string): void {
-  if (!canWriteMarkup.value) return;
+  if (!canManageBookmarks.value) return;
   if (!bookmarkManager.remove(bookmarkId)) return;
   bookmarkVersion.value += 1;
   const docId = activeDrawing.value?.docId;
@@ -4015,12 +4043,8 @@ function flushAfterGripDragEnded(dragAnnotationId: string | null, committed: boo
   }
 }
 
-function canReanchorAnnotation(item: AnnotationItem): boolean {
-  if (reviewerRole.value === 'reviewer' || reviewerRole.value === 'admin') return true;
-  if (reviewerRole.value === 'designer') {
-    return Boolean(reviewerSub.value) && item.authorSub === reviewerSub.value;
-  }
-  return false;
+function canReanchorAnnotation(_item: AnnotationItem): boolean {
+  return canManageAnnotation.value;
 }
 
 async function handleFocusAnnotation(item: AnnotationItem): Promise<void> {
@@ -4083,7 +4107,11 @@ async function handleAddAnnotationReply(payload: {
 }): Promise<void> {
   const docId = activeDrawing.value?.docId;
   const layoutName = activeLayoutName.value;
-  if (!docId || client.isDisposed() || !canWriteMarkup.value) {
+  if (
+    !docId ||
+    client.isDisposed() ||
+    !(canReplyAnnotation.value || canManageAnnotation.value)
+  ) {
     payload.onSettled?.();
     return;
   }
@@ -4141,7 +4169,11 @@ async function handleTransitionAnnotationStatus(payload: {
 }): Promise<void> {
   const docId = activeDrawing.value?.docId;
   const layoutName = activeLayoutName.value;
-  if (!docId || client.isDisposed() || !canWriteMarkup.value) return;
+  const canTransitionTarget =
+    payload.status === 'replied' || payload.status === 'resolved'
+      ? canReplyAnnotation.value || canManageAnnotation.value
+      : canManageAnnotation.value;
+  if (!docId || client.isDisposed() || !canTransitionTarget) return;
   const serverId = resolveAnnotationServerId(payload.annotationId);
   if (serverId.startsWith('local-ann-')) return;
   const cur = markupManager.get(serverId);
@@ -4176,7 +4208,7 @@ async function handleReanchorSingle(
   const docId = pinnedScope?.docId ?? activeDrawing.value?.docId;
   const layoutName = pinnedScope?.layoutName ?? activeLayoutName.value;
   const targetRevId = pinnedScope?.targetRevId ?? activeDrawing.value?.revId;
-  if (!docId || !targetRevId || client.isDisposed() || !canWriteMarkup.value) return false;
+  if (!docId || !targetRevId || client.isDisposed() || !canManageAnnotation.value) return false;
   const serverId = resolveAnnotationServerId(annotationId);
   if (serverId.startsWith('local-ann-')) return false;
   const cur = markupManager.get(serverId);
@@ -6170,7 +6202,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan (yield to Alt+Click base-point anchor)
   if (
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
-    canWriteMarkup.value &&
+    canCreateAnnotation.value &&
     (markupKind.value === 'freehand' || markupKind.value === 'highlighter')
   ) {
     suppressNextCanvasClick = true;
@@ -6198,7 +6230,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
       markupReviewShape.value === 'freehand-cloud');
   if (
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
-    canWriteMarkup.value &&
+    canCreateAnnotation.value &&
     markupDraftPointsWcs.value.length === 0 &&
     isFreehandCloudDragMode
   ) {
@@ -6225,7 +6257,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   // 4. Press-and-drag Stage-1 geometric review region (rect-cloud | rect | ellipse | circle)
   if (
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
-    canWriteMarkup.value &&
+    canCreateAnnotation.value &&
     markupDraftPointsWcs.value.length === 0 &&
     markupKind.value === 'rev-cloud-leader' &&
     !markupPendingReviewRegion.value &&
@@ -6252,7 +6284,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   // 5. Press-and-drag 2-point geometric markup shapes (line | rect | ellipse | arrow | circle | rev-cloud-rect)
   if (
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
-    canWriteMarkup.value &&
+    canCreateAnnotation.value &&
     markupDraftPointsWcs.value.length === 0 &&
     TWO_POINT_DRAG_KINDS.has(markupKind.value)
   ) {
@@ -6819,7 +6851,7 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
     }
   }
 
-  if (!canWriteMarkup.value) return;
+  if (!canCreateAnnotation.value) return;
   if (markupKind.value === 'freehand' || markupKind.value === 'highlighter') return;
 
   if (markupKind.value === 'photo-pin') {
@@ -7170,7 +7202,7 @@ async function refreshRevisionsForDoc(docId: string): Promise<RevisionSummaryDto
 }
 
 function triggerRevisionUpload(): void {
-  if (!activeDrawing.value || !canWriteMarkup.value) return;
+  if (!activeDrawing.value || !canUploadDrawing.value) return;
   revisionFileInputRef.value?.click();
 }
 
@@ -7179,7 +7211,7 @@ async function handleRevisionFileChange(ev: Event): Promise<void> {
   const files = input.files ? Array.from(input.files) : [];
   input.value = '';
   const targetDoc = activeDrawing.value;
-  if (!targetDoc || files.length === 0 || !canWriteMarkup.value) return;
+  if (!targetDoc || files.length === 0 || !canUploadDrawing.value) return;
   await uploadRevisionForActiveDoc(targetDoc, files);
 }
 
@@ -7876,13 +7908,13 @@ async function handleCompanionFileChange(ev: Event): Promise<void> {
 }
 
 function handleDragEnter(): void {
-  if (uploadDialogOpen.value) return;
+  if (!canUploadDrawing.value || uploadDialogOpen.value) return;
   dragEnterDepth += 1;
   isDragOver.value = true;
 }
 
 function handleDragLeave(): void {
-  if (uploadDialogOpen.value) return;
+  if (!canUploadDrawing.value || uploadDialogOpen.value) return;
   dragEnterDepth = Math.max(0, dragEnterDepth - 1);
   if (dragEnterDepth === 0) {
     isDragOver.value = false;
@@ -7890,7 +7922,7 @@ function handleDragLeave(): void {
 }
 
 async function handleFileDrop(ev: DragEvent): Promise<void> {
-  if (uploadDialogOpen.value) return;
+  if (!canUploadDrawing.value || uploadDialogOpen.value) return;
   dragEnterDepth = 0;
   isDragOver.value = false;
   pendingCompareFileOpen = false;
@@ -9418,6 +9450,7 @@ function cancelPendingLibraryColdOpen(): void {
 }
 
 function handleOpenUploadDialog(): void {
+  if (!canUploadDrawing.value) return;
   pendingCompareFileOpen = false;
   cancelPendingLibraryColdOpen();
   uploadDialogSessionEpoch = embedSessionEpoch;
@@ -9428,6 +9461,7 @@ function handleOpenUploadDialog(): void {
 }
 
 function handleOpenUpdateVersionDialog(item: LibraryDrawingItem): void {
+  if (!canUploadDrawing.value) return;
   pendingCompareFileOpen = false;
   cancelPendingLibraryColdOpen();
   uploadDialogSessionEpoch = embedSessionEpoch;
@@ -9442,7 +9476,7 @@ function handleOpenUpdateVersionDialog(item: LibraryDrawingItem): void {
 }
 
 async function handleDeleteDrawingFromLibrary(docId: string): Promise<void> {
-  if (!docId) return;
+  if (!docId || !canDeleteDrawing.value) return;
   if (client.isDisposed() || typeof client.deleteDrawing !== 'function') {
     throw new Error('当前服务连接不可用，无法删除图纸');
   }
@@ -10576,7 +10610,7 @@ function syncWatermarkOverlay(): void {
       opacity: watermarkOpacity.value,
       angleDeg: watermarkAngleDeg.value,
       user: reviewerName.value,
-      role: reviewerRole.value,
+      role: reviewerRoleLabel.value ?? '',
       docTitle: activeDrawing.value?.title ?? '',
       rev: revLabel,
       date: today,
@@ -10617,6 +10651,7 @@ const activeDocScope = ref<string | null>(null);
 let embedInitQueue: Promise<unknown> = Promise.resolve();
 
 function handleOpenPrintDialog(): void {
+  if (!canExportDrawing.value) return;
   if (printCropActive.value) {
     cancelPrintCrop(false);
   }
@@ -10745,13 +10780,22 @@ function applySessionMetadata(session: {
   authMode?: string;
   userSub?: string;
   userName?: string;
-  userRole?: ReviewerRole;
+  roleLabel?: string | null;
+  capabilities?: readonly XCadCapability[];
   watermarkEnforced?: boolean;
   docScope?: string | null;
   embedAllowedOrigins?: string[];
 }): void {
   if (session.authMode) authMode.value = session.authMode;
-  if (session.userRole) reviewerRole.value = session.userRole;
+  if (session.roleLabel !== undefined) {
+    const trimmed = session.roleLabel?.trim() ?? '';
+    reviewerRoleLabel.value = trimmed.length > 0 ? trimmed : null;
+  }
+  if (Array.isArray(session.capabilities)) {
+    sessionCapabilities.value = new Set(session.capabilities);
+  } else if (session.authMode === 'open') {
+    sessionCapabilities.value = new Set(ALL_WORKBENCH_CAPABILITIES);
+  }
   if (session.userName) {
     reviewerName.value = session.userName;
     stampCustomAuthor.value = session.userName;
@@ -11044,33 +11088,30 @@ watch(
   },
 );
 
-function makeOpenUserSub(role: ReviewerRole, displayName: string): string {
+function makeOpenUserSub(displayName: string): string {
   let h = 2166136261;
   for (let i = 0; i < displayName.length; i += 1) {
     h ^= displayName.charCodeAt(i);
     h = Math.imul(h, 16777619) >>> 0;
   }
-  return `open-${role}-${h.toString(16).padStart(8, '0')}`;
+  return `open-user-${h.toString(16).padStart(8, '0')}`;
 }
 
-function handleUpdateReviewerIdentity(payload: { userName: string; userRole: ReviewerRole }): void {
+function handleUpdateReviewerIdentity(payload: { userName: string }): void {
   if (authMode.value === 'bearer') return;
-  const nextSub = makeOpenUserSub(payload.userRole, payload.userName);
+  const nextSub = makeOpenUserSub(payload.userName);
   reviewerSub.value = nextSub;
   reviewerName.value = payload.userName;
-  reviewerRole.value = payload.userRole;
   stampCustomAuthor.value = payload.userName;
   if (!client.isDisposed()) {
     client.setUserIdentity({
       userSub: nextSub,
       userName: payload.userName,
-      userRole: payload.userRole,
     });
   }
   collabClient?.updateIdentity({
     sub: nextSub,
     displayName: payload.userName,
-    role: payload.userRole,
   });
 }
 
@@ -11101,7 +11142,7 @@ function handleCollabCursorMove(ev: CollabCursorEvent): void {
   remoteCursorsMap.set(ev.clientId, {
     clientId: ev.clientId,
     displayName: ev.user.displayName,
-    role: ev.user.role,
+    roleLabel: ev.user.roleLabel,
     targetX: ev.x,
     targetY: ev.y,
     renderX: existing ? existing.renderX : ev.x,
@@ -11276,7 +11317,6 @@ function initCollabClient(): void {
     user: {
       sub: reviewerSub.value,
       displayName: reviewerName.value,
-      role: reviewerRole.value,
     },
     onStateChange: (st) => {
       collabConnectionState.value = st;
@@ -11519,7 +11559,6 @@ onMounted(() => {
         collabClient.updateIdentity({
           sub: reviewerSub.value,
           displayName: reviewerName.value,
-          role: reviewerRole.value,
         });
       }
       if (activeDocId.value) {
@@ -11621,7 +11660,7 @@ watch(
     watermarkAngleDeg,
     resolvedTheme,
     reviewerName,
-    reviewerRole,
+    reviewerRoleLabel,
     activeDocId,
     activeRevId,
     cameraVersion,
@@ -11880,6 +11919,7 @@ onUnmounted(() => {
         </div>
         <div class="flex items-center gap-2">
           <Button
+            v-if="canUploadDrawing"
             variant="primary"
             size="lg"
             data-testid="empty-open-btn"
@@ -11937,10 +11977,12 @@ onUnmounted(() => {
       :enable-legacy-revision-menu="legacyTopbarFeatures.revisions"
       :auth-mode="authMode"
       :user-name="reviewerName"
-      :user-role="reviewerRole"
+      :role-label="reviewerRoleLabel"
       :user-sub="reviewerSub"
       :peer-count="collabPeers.length"
       :connection-state="collabConnectionState"
+      :can-upload-drawing="canUploadDrawing"
+      :can-export-drawing="canExportDrawing"
       @update:active-view="handleSetActiveView"
       @toggle-layouts="handleToggleLayoutPanel"
       @toggle-layers="handleToggleLayerPanel"
@@ -11958,7 +12000,7 @@ onUnmounted(() => {
           :revisions="activeDocRevisions"
           :active-rev-id="activeDrawing.revId"
           :active-rev-no="activeDrawing.revNo"
-          :can-write="canWriteMarkup"
+          :can-write="canUploadDrawing"
           :loading="revisionListLoading"
           @update:open="
             revisionHistoryOpen = $event;
@@ -11982,6 +12024,8 @@ onUnmounted(() => {
       :opening-doc-id="libraryOpeningDocId"
       :unsaved-doc-ids="libraryUnsavedDocIds"
       :delete-drawing="handleDeleteDrawingFromLibrary"
+      :can-upload-drawing="canUploadDrawing"
+      :can-delete-drawing="canDeleteDrawing"
       @open-drawing="handleOpenDrawingFromLibrary"
       @close-drawing="closeDrawing"
       @update-version="handleOpenUpdateVersionDialog"
@@ -12437,7 +12481,7 @@ onUnmounted(() => {
       :item-count="activeMarkupItems.length"
       :can-undo="markupCanUndo"
       :can-redo="markupCanRedo"
-      :reviewer-role="reviewerRole"
+      :can-create-annotation="canCreateAnnotation"
       :stamp-picker-open="stampPickerOpen"
       :stamp-preset="stampPreset"
       :stamp-custom-title="stampCustomTitle"
@@ -12495,7 +12539,8 @@ onUnmounted(() => {
       :reply-drafts="markupReplyDrafts"
       :items="activeMarkupItems"
       :selected-id="selectedMarkupId"
-      :reviewer-role="reviewerRole"
+      :can-reply-annotation="canReplyAnnotation"
+      :can-manage-annotation="canManageAnnotation"
       :reviewer-sub="reviewerSub"
       :submitting-reply-ids="submittingReplyIds"
       :client="client"
@@ -12649,7 +12694,7 @@ onUnmounted(() => {
       :open="activeView === 'workbench' && bookmarkPanelOpen"
       :bookmarks="activeBookmarks"
       :active-layout-name="activeLayoutName"
-      :can-write="canWriteMarkup"
+      :can-manage-bookmarks="canManageBookmarks"
       @close="closeBookmarkPanel"
       @create="handleCreateBookmark"
       @rename="handleRenameBookmark"
@@ -12662,7 +12707,7 @@ onUnmounted(() => {
       :open="clearMarkupsDialogOpen"
       :layout-name="activeLayoutName"
       :markup-count="activeMarkupItems.length"
-      :reviewer-role="reviewerRole"
+      :can-manage-annotation="canManageAnnotation"
       @cancel="clearMarkupsDialogOpen = false"
       @confirm="handleConfirmClearAllMarkups"
     />
