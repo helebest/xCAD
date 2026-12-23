@@ -45,6 +45,7 @@ export const REMIX_ICON_PATHS = {
   stamp: "M17 15v7c0 0 0 1 0 1l-4-3-4 3c0 0-1 0-1 0v-7c-2-1-3-4-3-6 0-4 4-8 8-8 4 0 8 4 8 8 0 3-1 5-3 6zm-8 1v3l3-2 3 2v-3c-1 0-2 1-3 1-1 0-2 0-3-1zm3-1a6 6 0 1 0 0-12 6 6 0 1 0 0 12z",
   circle: "M12 22a10 10 0 1 1 0-20 10 10 0 1 1 0 20zm0-2a8 8 0 1 0 0-16 8 8 0 1 0 0 16zm0-5a3 3 0 1 1 0-6 3 3 0 1 1 0 6z",
   camera: "M10 5L8 7H4v12h16V7h-4l-2-2h-4zM9 3h6l2 2h4c1 0 1 0 1 1v14c0 1 0 1-1 1H3c-1 0-1 0-1-1V6c0-1 0-1 1-1h4l2-2zm3 15a6 6 0 1 1 0-11 6 6 0 1 1 0 11zm0-2a4 4 0 1 0 0-7 4 4 0 1 0 0 7z",
+  deleteBin: "M17 6h5v2h-2v13c0 1 0 1-1 1H5c-1 0-1 0-1-1V8H2V6h5V3c0-1 0-1 1-1h8c1 0 1 0 1 1v3zm1 2H6v12h12V8zm-9 3h2v6H9v-6zm4 0h2v6h-2v-6zM9 4v2h6V4H9z",
 } as const;
 
 export type RemixIconName = keyof typeof REMIX_ICON_PATHS;

@@ -17,6 +17,7 @@ import {
   markActiveSdkStage,
 } from './annotations-engine.js';
 import { XCadSdkHud, createDomEl } from './hud.js';
+import { createRemixIconSvg } from './icons.js';
 import { getSdkStrings, type XCadSdkStrings } from './i18n.js';
 import { ensureSdkStylesInjected } from './styles.js';
 import { XCadSdkTips } from './tips.js';
@@ -201,6 +202,7 @@ function traceSdkSnapReticle(
 
 interface MeasureOverlayShape {
   _id: string;
+  _kind: XCadMeasureResultEvent['kind'];
   _pts: Array<{ x: number; y: number }>;
   _lbl: string;
   _sub?: string;
@@ -210,6 +212,14 @@ interface MeasureOverlayShape {
   _offsetY: number;
   _rect?: [number, number, number, number];
 }
+
+const MEASURE_KIND_LABEL_KEY: Readonly<Record<XCadMeasureResultEvent['kind'], keyof XCadSdkStrings>> = {
+  length: 'measureLength',
+  area: 'measureArea',
+  coordinate: 'measureCoord',
+  arc: 'measureArc',
+  angle: 'measureAngle',
+};
 
 /** Single-file zero-dependency standalone XCadSDK for external ERP/PDM/OA host embedding. */
 export class XCadSDK {
@@ -248,6 +258,7 @@ export class XCadSDK {
   private _measureSeq = 0;
   private _selectedMeasureId: string | null = null;
   private _measureCapsuleEl: HTMLDivElement | null = null;
+  private _measureCapsuleLabelEl: HTMLSpanElement | null = null;
   private _measureDrag: {
     _id: string;
     _pid: number;
@@ -867,6 +878,7 @@ export class XCadSDK {
   ): void {
     this._measureShapes.push({
       _id: `m-${++this._measureSeq}`,
+      _kind: kind,
       _pts,
       _lbl,
       _offsetX: 0,
@@ -1119,6 +1131,7 @@ export class XCadSDK {
     this._selectedMeasureId = null;
     this._measureCapsuleEl?.remove();
     this._measureCapsuleEl = null;
+    this._measureCapsuleLabelEl = null;
     if (this._canvasEl.style.cursor) this._canvasEl.style.cursor = '';
     if (redraw && !this._disposed) this._redrawOverlay();
   }
@@ -1200,18 +1213,27 @@ export class XCadSDK {
     if (!sel?._rect) {
       this._measureCapsuleEl?.remove();
       this._measureCapsuleEl = null;
+      this._measureCapsuleLabelEl = null;
       if (!sel) this._selectedMeasureId = null;
       return;
     }
+    const kindLabel = String(this._strings[MEASURE_KIND_LABEL_KEY[sel._kind]] || sel._kind);
     let cap = this._measureCapsuleEl;
     if (!cap) {
       const doc = this._stageEl.ownerDocument ?? document;
+      const labelEl = createDomEl(doc, 'span', 'xcad-sdk-cap-label', undefined, [kindLabel]);
+      const sepEl = createDomEl(doc, 'span', 'xcad-sdk-cap-sep', { 'aria-hidden': 'true' });
       const btn = createDomEl(
         doc,
         'button',
-        'xcad-sdk-btn xcad-sdk-btn-danger',
+        'xcad-sdk-cap-btn is-danger',
         { 'data-xcad-measure-action': 'delete' },
-        [this._strings.annDelete],
+        [
+          createDomEl(doc, 'span', 'xcad-sdk-cap-ico', { 'aria-hidden': 'true' }, [
+            createRemixIconSvg(doc, 'deleteBin'),
+          ]),
+          createDomEl(doc, 'span', undefined, undefined, [this._strings.annDelete]),
+        ],
       );
       btn.type = 'button';
       btn.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
@@ -1219,14 +1241,27 @@ export class XCadSDK {
         ev.stopPropagation?.();
         this._deleteSelectedMeasure();
       });
-      cap = createDomEl(doc, 'div', 'xcad-sdk-ann-capsule', { 'data-xcad-measure-capsule': '1' }, [btn]);
+      cap = createDomEl(
+        doc,
+        'div',
+        'xcad-sdk-ann-capsule',
+        { 'data-xcad-measure-capsule': '1', role: 'toolbar', 'aria-label': kindLabel },
+        [labelEl, sepEl, btn],
+      );
+      cap.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
       this._stageEl.appendChild(cap);
       this._measureCapsuleEl = cap;
+      this._measureCapsuleLabelEl = labelEl;
+    } else {
+      this._measureCapsuleLabelEl!.textContent = kindLabel;
+      cap.setAttribute('aria-label', kindLabel);
     }
     const [rx, ry, pillW, pillH] = sel._rect;
-    const capW = Math.max(56, cap.offsetWidth || 64);
-    cap.style.left = `${Math.round(clamp(rx + (pillW - capW) * 0.5, 6, width - capW - 6))}px`;
-    cap.style.top = `${Math.round(ry >= 44 ? ry - 36 : clamp(ry + pillH + 6, 6, height - 36))}px`;
+    const capW = Math.max(102, cap.offsetWidth || 124);
+    const capH = Math.max(32, cap.offsetHeight || 34);
+    const topAbove = ry - capH - 8;
+    cap.style.left = `${Math.round(clamp(rx + (pillW - capW) * 0.5, 8, width - capW - 8))}px`;
+    cap.style.top = `${Math.round(topAbove >= 8 ? topAbove : clamp(ry + pillH + 8, 8, height - capH - 8))}px`;
   }
 
   private _onMeasurePointerMove(ev: PointerEvent): void {
