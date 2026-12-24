@@ -794,14 +794,13 @@ async fn send_single_http_post(
         url.host_header(),
         json_body.len()
     );
+    let mut req_buf = Vec::with_capacity(req_head.len() + json_body.len());
+    req_buf.extend_from_slice(req_head.as_bytes());
+    req_buf.extend_from_slice(json_body);
     stream
-        .write_all(req_head.as_bytes())
+        .write_all(&req_buf)
         .await
-        .map_err(|e| SsrfError::DeliveryFailed(format!("failed writing request headers: {e}")))?;
-    stream
-        .write_all(json_body)
-        .await
-        .map_err(|e| SsrfError::DeliveryFailed(format!("failed writing request body: {e}")))?;
+        .map_err(|e| SsrfError::DeliveryFailed(format!("failed writing request: {e}")))?;
     stream
         .flush()
         .await
@@ -810,18 +809,31 @@ async fn send_single_http_post(
     let mut resp_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     loop {
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| SsrfError::DeliveryFailed(format!("failed reading response: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        let remain = MAX_WEBHOOK_RESPONSE_BYTES.saturating_sub(resp_buf.len());
-        let take = n.min(remain);
-        resp_buf.extend_from_slice(&tmp[..take]);
-        if resp_buf.len() >= MAX_WEBHOOK_RESPONSE_BYTES {
-            break;
+        match stream.read(&mut tmp).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remain = MAX_WEBHOOK_RESPONSE_BYTES.saturating_sub(resp_buf.len());
+                let take = n.min(remain);
+                resp_buf.extend_from_slice(&tmp[..take]);
+                if resp_buf.len() >= MAX_WEBHOOK_RESPONSE_BYTES {
+                    break;
+                }
+            }
+            // RFC 9112 §9.6: peers responding with `Connection: close` may trigger a late TCP RST
+            // after already transmitting the complete HTTP response header block (`\r\n\r\n`).
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) && resp_buf.windows(4).any(|w| w == b"\r\n\r\n") =>
+            {
+                break;
+            }
+            Err(e) => {
+                return Err(SsrfError::DeliveryFailed(format!(
+                    "failed reading response: {e}"
+                )));
+            }
         }
     }
 
