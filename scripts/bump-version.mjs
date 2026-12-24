@@ -145,7 +145,12 @@ export function readWorkspaceVersions(rootDir) {
 
 export function detectGitContext(rootDir) {
   let gitTag = null;
-  if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME) {
+  if (process.env.XCAD_RELEASE_TAG && process.env.XCAD_RELEASE_TAG.trim()) {
+    const explicitTag = process.env.XCAD_RELEASE_TAG.trim();
+    if (explicitTag.startsWith('v')) {
+      gitTag = explicitTag;
+    }
+  } else if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME) {
     const refName = process.env.GITHUB_REF_NAME.trim();
     if (refName.startsWith('v')) {
       gitTag = refName;

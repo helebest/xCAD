@@ -1,0 +1,365 @@
+name: xCAD Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing SemVer release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BINARYEN_VERSION: "version_133"
+
+jobs:
+  build-release-assets:
+    name: Build Release Assets (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64 + docker-amd64
+            target: linux-x64
+            runner: ubuntu-latest
+            docker_arch: amd64
+          - label: linux-arm64 + docker-arm64
+            target: linux-arm64
+            runner: ubuntu-24.04-arm
+            docker_arch: arm64
+          - label: windows-x64
+            target: windows-x64
+            runner: windows-latest
+            docker_arch: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag)) || github.ref }}
+          fetch-tags: true
+
+      - name: Verify release tag & workspace version parity
+        shell: bash
+        env:
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${XCAD_RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "ERROR: Release tag '${XCAD_RELEASE_TAG}' must match SemVer v<MAJOR>.<MINOR>.<PATCH>" >&2
+            exit 1
+          fi
+          node scripts/bump-version.mjs --check --require-tag
+
+      - name: Ensure C/ASM native build prerequisites on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+          fi
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Install pinned Binaryen (wasm-opt)
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)     ASSET="binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" ;;
+            Linux-ARM64)   ASSET="binaryen-${BINARYEN_VERSION}-aarch64-linux.tar.gz" ;;
+            Windows-X64)   ASSET="binaryen-${BINARYEN_VERSION}-x86_64-windows.tar.gz" ;;
+            Windows-ARM64) ASSET="binaryen-${BINARYEN_VERSION}-arm64-windows.tar.gz" ;;
+            *) echo "Unsupported runner: ${RUNNER_OS}-${RUNNER_ARCH}" >&2; exit 1 ;;
+          esac
+          TMP_DIR="$(cygpath -u "${RUNNER_TEMP}" 2>/dev/null || printf '%s' "${RUNNER_TEMP}")"
+          INSTALL_DIR="${TMP_DIR}/binaryen"
+          mkdir -p "${INSTALL_DIR}"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${ASSET}" -o "${INSTALL_DIR}/${ASSET}"
+          (cd "${INSTALL_DIR}" && tar -xzf "${ASSET}")
+          BIN_DIR="${INSTALL_DIR}/binaryen-${BINARYEN_VERSION}/bin"
+          NATIVE_BIN_DIR="$(cygpath -w "${BIN_DIR}" 2>/dev/null || printf '%s' "${BIN_DIR}")"
+          echo "${NATIVE_BIN_DIR}" >> "${GITHUB_PATH}"
+          "${BIN_DIR}/wasm-opt" --version
+
+      - name: Resolve wasm-bindgen version from Cargo.lock
+        id: wb
+        shell: bash
+        run: |
+          WB_VER=$(node -e '
+            const fs = require("node:fs");
+            const lock = fs.readFileSync("Cargo.lock", "utf8");
+            const m = lock.match(/\[\[package\]\]\r?\nname = "wasm-bindgen"\r?\nversion = "([^"]+)"/);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')
+          echo "version=$WB_VER" >> "$GITHUB_OUTPUT"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install pinned wasm-bindgen-cli
+        shell: bash
+        run: cargo binstall --no-confirm "wasm-bindgen-cli@${{ steps.wb.outputs.version }}"
+
+      - name: Install pnpm dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit permissive licenses offline
+        shell: bash
+        run: |
+          cargo fetch --locked
+          node scripts/check-licenses.mjs
+
+      - name: Package native host release bundle (${{ matrix.target }})
+        shell: bash
+        env:
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+        run: node scripts/package-release.mjs --target host --require-tag
+
+      - name: Smoke-test detached Linux release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist-release && sha256sum -c SHA256SUMS.txt)
+          SMOKE_ROOT="${RUNNER_TEMP}/xcad-rel-smoke"
+          rm -rf "${SMOKE_ROOT}"
+          mkdir -p "${SMOKE_ROOT}"
+          ARCHIVE="$(ls dist-release/xcad-v*-linux-*.tar.gz | head -n1)"
+          tar -xzf "${ARCHIVE}" -C "${SMOKE_ROOT}"
+          PKG_DIR="$(find "${SMOKE_ROOT}" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+
+          test -x "${PKG_DIR}/xcad-server"
+          test -x "${PKG_DIR}/scripts/start.sh"
+
+          (
+            cd "${RUNNER_TEMP}"
+            "${PKG_DIR}/xcad-server" --version
+            XCAD_ADDR="127.0.0.1:18091" \
+            XCAD_AUTH_MODE="open" \
+            XCAD_ALLOW_INSECURE_OPEN="1" \
+            XCAD_DATA_DIR="${SMOKE_ROOT}/data" \
+            "${PKG_DIR}/xcad-server" >"${SMOKE_ROOT}/server.log" 2>&1 &
+            SRV_PID=$!
+            trap 'kill -TERM "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
+
+            READY=0
+            for _ in $(seq 1 40); do
+              if XCAD_ADDR="127.0.0.1:18091" "${PKG_DIR}/xcad-server" --healthcheck; then
+                READY=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [ "${READY}" -ne 1 ]; then
+              cat "${SMOKE_ROOT}/server.log" >&2
+              exit 1
+            fi
+            curl -fsS http://127.0.0.1:18091/ >/dev/null
+            curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
+          )
+          rm -rf "${SMOKE_ROOT}"
+
+      - name: Smoke-test detached Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "xcad-rel-smoke"
+          if (Test-Path $smokeRoot) { Remove-Item -Recurse -Force $smokeRoot }
+          New-Item -ItemType Directory -Force -Path $smokeRoot | Out-Null
+          $archive = Get-ChildItem "dist-release/xcad-v*-windows-x86_64.zip" | Select-Object -First 1
+          if (-not $archive) { throw "Windows release zip not found in dist-release/" }
+          Expand-Archive -Path $archive.FullName -DestinationPath $smokeRoot -Force
+          $pkgDir = Get-ChildItem -Path $smokeRoot -Directory | Select-Object -First 1
+          $exe = Join-Path $pkgDir.FullName "xcad-server.exe"
+
+          Push-Location $env:RUNNER_TEMP
+          $proc = $null
+          try {
+            & $exe --version
+            if ($LASTEXITCODE -ne 0) { throw "xcad-server.exe --version failed" }
+            $env:XCAD_ADDR = "127.0.0.1:18091"
+            $env:XCAD_AUTH_MODE = "open"
+            $env:XCAD_ALLOW_INSECURE_OPEN = "1"
+            $env:XCAD_DATA_DIR = Join-Path $smokeRoot "data"
+            $proc = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              & $exe --healthcheck
+              if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $ready) { throw "Detached Windows xcad-server.exe failed --healthcheck" }
+            Invoke-WebRequest -Uri "http://127.0.0.1:18091/" -UseBasicParsing | Out-Null
+            Invoke-WebRequest -Uri "http://127.0.0.1:18091/statics/XCadSDK.js" -UseBasicParsing | Out-Null
+          } finally {
+            Pop-Location
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              $proc.WaitForExit(5000) | Out-Null
+            }
+            Remove-Item Env:XCAD_ADDR, Env:XCAD_AUTH_MODE, Env:XCAD_ALLOW_INSECURE_OPEN, Env:XCAD_DATA_DIR -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue
+          }
+
+      - name: Set up Docker Buildx for air-gapped offline Docker bundle
+        if: matrix.docker_arch != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Package air-gapped offline Docker bundle (${{ matrix.docker_arch }})
+        if: matrix.docker_arch != ''
+        shell: bash
+        env:
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          node scripts/package-docker-offline.mjs --arch "${{ matrix.docker_arch }}" --require-tag
+          (cd dist-release && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload packaged archives for ${{ matrix.target }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist-release/*.tar.gz
+            dist-release/*.zip
+
+  publish-github-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: build-release-assets
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag)) || github.ref }}
+          fetch-tags: true
+
+      - name: Verify release tag & workspace version parity
+        shell: bash
+        env:
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+        run: node scripts/bump-version.mjs --check --require-tag
+
+      - name: Download all matrix release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Verify complete 5-package matrix & generate unified SHA256SUMS.txt
+        shell: bash
+        env:
+          TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist-release
+          EXPECTED=(
+            "xcad-${TAG}-linux-x86_64.tar.gz"
+            "xcad-${TAG}-linux-arm64.tar.gz"
+            "xcad-${TAG}-windows-x86_64.zip"
+            "xcad-docker-${TAG}-amd64.tar.gz"
+            "xcad-docker-${TAG}-arm64.tar.gz"
+          )
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -s "${f}" ]; then
+              echo "ERROR: Missing or empty release asset: ${f}" >&2
+              ls -la >&2
+              exit 1
+            fi
+          done
+
+          sha256sum "${EXPECTED[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          echo "=== SHA256SUMS.txt ==="
+          cat SHA256SUMS.txt
+          ls -lh "${EXPECTED[@]}" SHA256SUMS.txt
+
+      - name: Create or update GitHub Release with release packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+        run: |
+          set -euo pipefail
+          NOTES_HEADER="$(node -e '
+            const tag = process.env.TAG;
+            const repo = process.env.GITHUB_REPOSITORY;
+            const lines = [
+              `## Release Packages (${tag})`,
+              "",
+              "| Asset | Platform / Format | Description |",
+              "| :--- | :--- | :--- |",
+              `| \`xcad-${tag}-linux-x86_64.tar.gz\` | Linux \`x86_64\` | Self-contained All-in-One server binary, precompressed \`@xcad/web\`, \`XCadSDK.js\`, open fonts/patterns, and \`systemd\` scripts |`,
+              `| \`xcad-${tag}-linux-arm64.tar.gz\` | Linux \`arm64\` | Self-contained All-in-One server binary & web assets for ARM64 Linux servers |`,
+              `| \`xcad-${tag}-windows-x86_64.zip\` | Windows Server \`x86_64\` | Self-contained \`xcad-server.exe\`, web assets, and scheduled-task service scripts |`,
+              `| \`xcad-docker-${tag}-amd64.tar.gz\` | Docker Offline (\`linux/amd64\`) | Air-gapped non-root (\`uid=10001\`) image archive + \`docker-compose.yml\` + one-click \`deploy.sh\` / \`deploy.ps1\` |`,
+              `| \`xcad-docker-${tag}-arm64.tar.gz\` | Docker Offline (\`linux/arm64\`) | Air-gapped non-root (\`uid=10001\`) ARM64 image archive + \`docker-compose.yml\` + one-click deploy scripts |`,
+              "| `SHA256SUMS.txt` | Checksums | Verify via `sha256sum -c SHA256SUMS.txt` (Linux) or `Get-FileHash -Algorithm SHA256` (Windows) |",
+              "",
+              `See [docs/xcad_deployment_guide.md](https://github.com/${repo}/blob/${tag}/docs/xcad_deployment_guide.md) for deployment, Enterprise IAM SSO, and upgrade instructions.`,
+            ];
+            process.stdout.write(lines.join("\n"));
+          ')"
+
+          TAG_NO_BUILD="${TAG%%+*}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq .isDraft)"
+            if [ "${IS_DRAFT}" = "true" ]; then
+              echo "ERROR: Release ${TAG} exists as an unpublished draft; publish or delete the draft before re-running." >&2
+              exit 1
+            fi
+            EXISTING_ASSETS="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+            MISSING_FILES=()
+            for asset in dist-release/*; do
+              base="$(basename "${asset}")"
+              if ! printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "${base}"; then
+                MISSING_FILES+=("${asset}")
+              fi
+            done
+            if [ "${#MISSING_FILES[@]}" -gt 0 ]; then
+              echo "Uploading ${#MISSING_FILES[@]} missing asset(s) to existing release ${TAG} without clobbering published files..."
+              gh release upload "${TAG}" "${MISSING_FILES[@]}"
+            else
+              echo "Release ${TAG} already contains all expected published assets; preserving immutable assets."
+            fi
+          elif [[ "${TAG_NO_BUILD}" == *-* ]]; then
+            gh release create "${TAG}" dist-release/* \
+              --verify-tag \
+              --title "xCAD ${TAG}" \
+              --notes "${NOTES_HEADER}" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "${TAG}" dist-release/* \
+              --verify-tag \
+              --title "xCAD ${TAG}" \
+              --notes "${NOTES_HEADER}" \
+              --generate-notes
+          fi
