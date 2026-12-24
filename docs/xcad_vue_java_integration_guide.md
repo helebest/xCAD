@@ -98,6 +98,7 @@ services:
       XCAD_ADDR: "0.0.0.0:8090"
       XCAD_DATA_DIR: "/data/xcad"
       XCAD_AUTH_MODE: "bearer"
+      XCAD_ALLOW_INSECURE_OPEN: "0"
       XCAD_AUTH_SECRET: "${XCAD_AUTH_SECRET}"
       XCAD_OPENAPI_ALLOWED_HOSTS: "biz-java.internal:8080"
       XCAD_MAX_CONCURRENCY: "4"
@@ -119,7 +120,11 @@ services:
 - 派生密钥：`v2Key = SHA-256("xcad-bearer-v2-key\0" || UTF8(XCAD_AUTH_SECRET))`
 - 载荷格式：`payload = "v2." + hex(UTF8(claimsJson)) + "." + expUnixSecs`
 - 最终令牌：`payload + "." + hex(HMAC_SHA256(v2Key, payload))`
-- 权限要求：调用 `POST /openapi/v1/conversions` 与 `GET /openapi/v1/conversions/{jobId}` 需使用**非 `viewer` 角色**（推荐 `"admin"` 或 `"reviewer"`）且 `docScope` 为 `null`（不限定单文档作用域）。
+- 权限要求（纯 `capabilities` 模型，已移除旧版 `role` 字段）：
+  - `claims.capabilities` 为**必填数组**（缺少该字段会导致反序列化失败并返回 `401`）；`roleLabel` 为可选纯展示字段（`<= 32` 字符，不参与服务端鉴权）。
+  - `POST /openapi/v1/conversions` 要求 `docScope` 为 `null` 且包含 `drawing:upload`。
+  - `GET /openapi/v1/conversions/{jobId}`（以及不带 `?exp=&sig=` 的产物下载）要求 `docScope` 为 `null` 且包含 `drawing:read` 或 `drawing:upload`。
+  - 全部 9 个原子能力值为：`drawing:read`、`drawing:upload`、`drawing:delete`、`drawing:export`、`bookmark:manage`、`annotation:create`、`annotation:reply`、`annotation:manage`、`system:admin`（转换服务推荐最小集：`["drawing:upload"]`；**不要**在转换服务令牌中额外附带 `drawing:read`，否则该无作用域令牌还能列出托管图纸列表）。
 
 ```java
 package com.example.cad.xcad;
@@ -130,6 +135,7 @@ import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -153,12 +159,23 @@ public final class XCadBearerTokenSigner {
     this.objectMapper = objectMapper;
   }
 
-  public String issueServiceToken(String sub, String displayName, String role, long ttlSeconds) {
+  public String issueServiceToken(
+      String sub,
+      String displayName,
+      List<String> capabilities,
+      String roleLabel,
+      long ttlSeconds) {
+    if (capabilities == null || capabilities.isEmpty()) {
+      throw new IllegalArgumentException("capabilities 不能为空");
+    }
     try {
       Map<String, Object> claims = new LinkedHashMap<>();
       claims.put("sub", sub);
       claims.put("displayName", displayName);
-      claims.put("role", role); // "admin" | "reviewer" | "designer" | "viewer"
+      if (roleLabel != null && !roleLabel.isBlank()) {
+        claims.put("roleLabel", roleLabel); // 可选展示标签（<= 32 字符，不参与鉴权）
+      }
+      claims.put("capabilities", capabilities);
       claims.put("watermarkEnforced", false);
       claims.put("docScope", null);
 
@@ -209,7 +226,7 @@ public final class XCadBearerTokenSigner {
   - 在 `bearer` 模式下，`artifacts[].xcfUrl` 已自动携带 **24 小时有效的 HMAC-SHA256 签名参数** `?exp=<unixSecs>&sig=<hex>`；Java 后端可直接携带 `Authorization: Bearer <token>` 或直接请求带签名的 `xcfUrl` 流式下载。
 
 > [!NOTE]
-> **Webhook 回调安全校验说明**：`xcad-server` 发送 Webhook 时以 `POST <notifyUrl>`、`Content-Type: application/json`、`User-Agent: xCAD-Webhook/1.0` 提交 `ConversionJobDto` JSON 载荷（不附带额外自定义签名头）。生产环境建议同时采用两重防护：
+> **Webhook 回调安全校验说明**：`xcad-server` 发送 Webhook 时以 `POST <notifyUrl>`、`Content-Type: application/json`、`User-Agent: xCAD-Webhook/1.0` 提交 `ConversionJobDto` JSON 载荷（不附带额外自定义签名头），超时 `5,000 ms`、最多跟随 `5` 次非降级重定向、响应读取上限 `64 KiB`。若 `notifyUrl` 使用 `https://`，服务端仅接受公共 CA 信任的 **TLS 1.3** 证书（内网自签证书会握手失败；内网回调可通过 `XCAD_OPENAPI_ALLOWED_HOSTS` 放行 `http://` 地址，或部署受信 CA 的 TLS 1.3 证书）。生产环境建议同时采用两重防护：
 > 1. 在提交 `notifyUrl` 时附加每个任务独立的随机密钥参数（如 `https://biz-java.internal:8080/api/cad/webhook/xcad?token=<perJobSecret>`）并校验；
 > 2. 收到回调后，使用 Java 服务端 Bearer Token 回查一次 `GET /openapi/v1/conversions/{jobId}` 作为权威状态源，再下载产物落库。
 
@@ -277,6 +294,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
@@ -350,7 +368,12 @@ public class CadConversionService {
     builder.part("notifyUrl", notifyUrl);
     builder.part("extData", extData);
 
-    String bearer = tokenSigner.issueServiceToken("biz-java-svc", "Biz Java Service", "admin", 600);
+    String bearer = tokenSigner.issueServiceToken(
+        "biz-java-svc",
+        "Biz Java Service",
+        List.of("drawing:upload"),
+        "转换服务",
+        600);
     return restClient.post()
         .uri("/openapi/v1/conversions")
         .header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer)
@@ -376,7 +399,12 @@ public class CadConversionService {
   }
 
   public ConversionJobDto fetchJobStatus(String jobId) {
-    String bearer = tokenSigner.issueServiceToken("biz-java-svc", "Biz Java Service", "admin", 300);
+    String bearer = tokenSigner.issueServiceToken(
+        "biz-java-svc",
+        "Biz Java Service",
+        List.of("drawing:upload"),
+        "转换服务",
+        300);
     return restClient.get()
         .uri("/openapi/v1/conversions/{jobId}", jobId)
         .header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer)
@@ -396,7 +424,12 @@ public class CadConversionService {
     }
     Files.createDirectories(target.getParent());
 
-    String bearer = tokenSigner.issueServiceToken("biz-java-svc", "Biz Java Service", "admin", 300);
+    String bearer = tokenSigner.issueServiceToken(
+        "biz-java-svc",
+        "Biz Java Service",
+        List.of("drawing:upload"),
+        "转换服务",
+        300);
     restClient.get()
         .uri(artifact.xcfUrl()) // 支持相对路径 + ?exp=&sig=
         .header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer)
@@ -628,9 +661,13 @@ export interface XCadSdkOptions {
       readonly string[]
     >
   >;
+  /** 为 true 时隐藏整个 'tools' 工具组（搜索 / 书签），不会隐藏批注工具。 */
   isHideMarks?: boolean;
+  /** 为 true 时隐藏全部 HUD 工具栏与胶囊。 */
   isHideToolbar?: boolean;
+  /** 是否允许拖拽夹点修改已有批注（默认 false；注意仅阻止夹点拖拽，不会阻止选中或交互删除，选中权限需单独通过 annotations.canSelectAnnotation 控制）。 */
   allowAnnotationModify?: boolean;
+  /** 为 true 时，调用 render() 前必须先通过 setAccessToken() 注入非空令牌。 */
   requireAuth?: boolean;
   /** 默认 true：render() 期间自动展示居中毛玻璃加载进度条并在加载失败时展示持久错误提示。 */
   autoRenderTips?: boolean;
@@ -674,6 +711,8 @@ export interface XCadAnnotationEnvelope {
     color?: string;
     lineWidthPx?: number;
     attachments?: Array<{ imageUrl?: string; image?: string; caption?: string }>;
+    /** 兼容字段：仅在 attachments 为 null 或未传时生效；若 attachments 为空数组 []，将优先使用 attachments 且不会回退读取 photos（导致照片灯箱不打开）。 */
+    photos?: Array<{ imageUrl?: string; image?: string; caption?: string }>;
     [key: string]: unknown;
   };
   // 业务扩展字段（SDK 原样无损透传）
@@ -720,6 +759,7 @@ export interface XCadSdkInstance {
     getSelectedId(): string | null;
     canSelectAnnotation?: (item: XCadAnnotationEnvelope) => boolean;
   };
+  setAccessToken(token: string): boolean;
   render(
     source: string | ArrayBuffer | Uint8Array | Blob,
     options?: XCadRenderOptions,
@@ -1057,7 +1097,7 @@ onMounted(async () => {
     language: 'zh',
     apiHost: '', // 模式 A 必填空串，确保 SDK 对 xcad-server 发出 0 个业务请求
     autoRenderTips: true,
-    isHideMarks: !props.editable,
+    isHideMarks: false, // 仅控制 'tools'（搜索/书签）组，不控制批注显隐
     allowAnnotationModify: props.editable,
     toolbarHideItems: {
       // 如需精简工具栏，可传空数组隐藏整组（只读模式下同时隐藏批注绘制入口）
@@ -1144,7 +1184,7 @@ onBeforeUnmount(() => {
 | 现象 | 排查要点与修复方式 |
 | :--- | :--- |
 | `POST /openapi/v1/conversions` 返回 `400 ssrf_blocked` | `notifyUrl` 指向私网/本机 IP 且未加入白名单。在 `xcad-server` 环境变量中配置 `XCAD_OPENAPI_ALLOWED_HOSTS=<javaHost>:<port>` 后重启。 |
-| `POST /openapi/v1/conversions` 返回 `401 unauthorized` 或 `403 forbidden` | ① 检查 `XCAD_AUTH_SECRET` 两端完全一致且未带多余换行符；② 确认 Java 签发 v2 Token 使用了派生密钥 `SHA-256("xcad-bearer-v2-key\0" \|\| secret)`；③ 确认 `role` 非 `viewer` 且 `docScope` 为 `null`。 |
+| `POST /openapi/v1/conversions` 返回 `401 unauthorized` 或 `403 forbidden` | ① 检查 `XCAD_AUTH_SECRET` 两端完全一致且未带多余换行符；② 确认 Java 签发 v2 Token 使用了派生密钥 `SHA-256("xcad-bearer-v2-key\0" \|\| secret)`；③ 确认 claims 包含必填 `capabilities` 数组（`POST` 需含 `drawing:upload`，`GET` 需含 `drawing:read` 或 `drawing:upload`；缺少该字段会返回 `401`）且 `docScope` 为 `null`。 |
 | 超大图加载缓慢或未分段亮屏 | 在浏览器 Network 面板检查 `.xcf` 请求：是否返回 `206 Partial Content`、`Accept-Ranges: bytes`、`Content-Range`；若跨源，确认静态域/网关配置了 `Access-Control-Expose-Headers: Accept-Ranges, Content-Range, Content-Length, ETag`。 |
 | 切换布局后批注全部消失或串布局 | 确认 Java 查询接口按 `fileId` + `layoutGlobalName`（不区分大小写，如 `*Model_Space` / `*Paper_Space`）过滤；切布局完成后重新调用 `sdk.annotations.show(list)`。 |
 | 反复进入/退出 Vue 详情页后出现 WebGL Context Lost | 确认在 `onBeforeUnmount` 中调用了 `sdk.destroy()`，禁止在多个组件中缓存未销毁的 `XCadSDK` 实例。 |
