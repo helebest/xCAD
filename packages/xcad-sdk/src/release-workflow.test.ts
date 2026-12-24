@@ -48,5 +48,11 @@ describe('GitHub Release Tag automated packaging workflow (.github/workflows/rel
     // Must never push images to Docker Hub or GHCR
     expect(raw).not.toMatch(/docker\s+push\b/i);
     expect(raw).not.toContain('docker/login-action');
+
+    // Dockerfile must use static musl wasm-bindgen on both amd64 & arm64 so Debian bookworm (glibc 2.36) never fails with GLIBC_2.38 on arm64
+    const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
+    expect(dockerfile).toContain('x86_64-unknown-linux-musl');
+    expect(dockerfile).toContain('aarch64-unknown-linux-musl');
+    expect(dockerfile).not.toContain('aarch64-unknown-linux-gnu');
   });
 });

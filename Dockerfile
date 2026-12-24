@@ -42,19 +42,21 @@ RUN set -eux; \
     rm -rf "/tmp/${ASSET}" "/tmp/binaryen-${BINARYEN_VERSION}"; \
     wasm-opt --version
 
-# Install pinned wasm-bindgen-cli matching Cargo.lock
+# Install pinned wasm-bindgen-cli matching Cargo.lock (use static musl binaries on both amd64 & arm64 so Debian bookworm glibc 2.36 never hits GLIBC_2.38 mismatch)
 RUN set -eux; \
     case "${BUILDARCH}" in \
       amd64) WB_TRIPLE="x86_64-unknown-linux-musl" ;; \
-      arm64) WB_TRIPLE="aarch64-unknown-linux-gnu" ;; \
+      arm64) WB_TRIPLE="aarch64-unknown-linux-musl" ;; \
       *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
     esac; \
     WB_ASSET="wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TRIPLE}.tar.gz"; \
-    if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/${WB_ASSET}" -o "/tmp/${WB_ASSET}"; then \
-      tar -xzf "/tmp/${WB_ASSET}" -C /tmp; \
+    if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/${WB_ASSET}" -o "/tmp/${WB_ASSET}" \
+      && tar -xzf "/tmp/${WB_ASSET}" -C /tmp \
+      && "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TRIPLE}/wasm-bindgen" --version; then \
       install -m 0755 "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TRIPLE}/wasm-bindgen" /usr/local/bin/wasm-bindgen; \
       rm -rf "/tmp/${WB_ASSET}" "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TRIPLE}"; \
     else \
+      rm -rf "/tmp/${WB_ASSET}" "/tmp/wasm-bindgen-${WASM_BINDGEN_VERSION}-${WB_TRIPLE}"; \
       cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"; \
     fi; \
     wasm-bindgen --version
