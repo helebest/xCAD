@@ -1062,11 +1062,14 @@ export class XCadClient {
     return response.blob();
   }
 
-  /** Queries public pre-auth embed policy (`GET /api/v1/embed/config`) for Bearer-mode iframe bootstrap (`S-02`). */
+  /** Queries public pre-auth embed policy (`GET /api/v1/embed/config`) for Bearer-mode iframe & SSO bootstrap (`S-02`). */
   async getEmbedConfig(): Promise<{
     authMode: 'open' | 'bearer';
     watermarkEnforced: boolean;
     embedAllowedOrigins: string[];
+    ssoMode?: 'oidc' | 'external' | null;
+    ssoLoginUrl?: string | null;
+    ssoLogoutUrl?: string | null;
   }> {
     this.assertActive();
     const response = await this.fetchFn(this.resolveUrl('/api/v1/embed/config'), {
@@ -1080,13 +1083,29 @@ export class XCadClient {
       authMode?: string;
       watermarkEnforced?: boolean;
       embedAllowedOrigins?: string[];
+      ssoMode?: string | null;
+      ssoLoginUrl?: string | null;
+      ssoLogoutUrl?: string | null;
     };
+    const ssoMode =
+      raw.ssoMode === 'oidc' || raw.ssoMode === 'external' ? raw.ssoMode : null;
+    const ssoLoginUrl =
+      typeof raw.ssoLoginUrl === 'string' && raw.ssoLoginUrl.trim().length > 0
+        ? raw.ssoLoginUrl.trim()
+        : null;
+    const ssoLogoutUrl =
+      typeof raw.ssoLogoutUrl === 'string' && raw.ssoLogoutUrl.trim().length > 0
+        ? raw.ssoLogoutUrl.trim()
+        : null;
     return {
       authMode: raw.authMode === 'bearer' ? 'bearer' : 'open',
       watermarkEnforced: Boolean(raw.watermarkEnforced),
       embedAllowedOrigins: Array.isArray(raw.embedAllowedOrigins)
         ? raw.embedAllowedOrigins.map(String)
         : [],
+      ...(ssoMode !== null ? { ssoMode } : {}),
+      ...(ssoLoginUrl !== null ? { ssoLoginUrl } : {}),
+      ...(ssoLogoutUrl !== null ? { ssoLogoutUrl } : {}),
     };
   }
 

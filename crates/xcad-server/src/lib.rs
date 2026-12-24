@@ -7,6 +7,7 @@ pub mod drift;
 pub mod openapi;
 pub mod raster;
 pub mod scheduler;
+pub mod sso;
 pub mod ssrf;
 pub mod static_host;
 
@@ -53,6 +54,9 @@ use xcad_storage::{
     VolumeKind, XcpkCodec, CURRENT_XCF_ENCODER_VERSION,
 };
 use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
+
+/// Short Git commit SHA captured at build time via `build.rs` (`XCAD_GIT_SHA` or `git rev-parse`).
+pub const BUILD_GIT_SHA: &str = env!("XCAD_BUILD_GIT_SHA");
 
 /// Maximum multipart HTTP request body size (256 MiB to support 1 CAD drawing + companion rasters).
 pub const MAX_MULTIPART_BODY_BYTES: usize = 256 * 1024 * 1024;
@@ -131,6 +135,10 @@ pub struct ServerConfig {
     /// Explicit web origins permitted to make cross-origin API/WebSocket requests (`XCAD_CORS_ALLOWED_ORIGINS`).
     /// Merged with `embed_allowed_origins`. Empty by default (denies cross-origin API reads/mutations).
     pub cors_allowed_origins: Vec<String>,
+    /// Explicit opt-in (`XCAD_ALLOW_INSECURE_OPEN=1`) allowing `AuthMode::Open` on non-loopback
+    /// wildcard listeners (`0.0.0.0` / `[::]`) and permitting non-loopback literal IP `Host` headers
+    /// while still strictly rejecting unallowlisted domain names and loopback port mismatches.
+    pub allow_insecure_open: bool,
     /// Optional explicit `Host` header allowlist (`XCAD_ALLOWED_HOSTS`, comma-separated `host` or `host:port`).
     pub allowed_hosts: Vec<String>,
     /// Optional canonical public origin (`XCAD_PUBLIC_ORIGIN`, e.g. `https://cad.example.com`)
@@ -144,6 +152,8 @@ pub struct ServerConfig {
     pub sdk_umd_path: Option<PathBuf>,
     /// Outbound webhook SSRF policy for `/openapi/v1/conversions` `notifyUrl`.
     pub ssrf_policy: ssrf::SsrfPolicy,
+    /// Dual-mode Enterprise IAM SSO configuration (built-in OIDC or external SSO bridge).
+    pub sso: sso::SsoConfig,
 }
 
 impl ServerConfig {
@@ -162,12 +172,14 @@ impl ServerConfig {
             watermark_force: false,
             embed_allowed_origins: Vec::new(),
             cors_allowed_origins: Vec::new(),
+            allow_insecure_open: false,
             allowed_hosts: Vec::new(),
             public_origin: None,
             listen_addr: None,
             static_dir: None,
             sdk_umd_path: None,
             ssrf_policy: ssrf::SsrfPolicy::default(),
+            sso: sso::SsoConfig::default(),
         }
     }
 }
@@ -285,12 +297,14 @@ pub struct AppState {
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
     pub cors_allowed_origins: Arc<Vec<String>>,
+    pub allow_insecure_open: bool,
     pub allowed_hosts: Arc<Vec<String>>,
     pub public_origin: Option<Arc<String>>,
     pub listen_addr: Option<std::net::SocketAddr>,
     pub static_root: Option<Arc<PathBuf>>,
     pub sdk_umd_path: Option<Arc<PathBuf>>,
     pub ssrf_policy: Arc<ssrf::SsrfPolicy>,
+    pub sso: Arc<sso::SsoConfig>,
     in_flight_tile_batches: InFlightTileBatchMap,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     _ephemeral_dir: Option<Arc<TempDir>>,
@@ -352,12 +366,14 @@ impl AppState {
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(embed_allowed_origins),
             cors_allowed_origins: Arc::new(cors_allowed_origins),
+            allow_insecure_open: config.allow_insecure_open,
             allowed_hosts: Arc::new(allowed_hosts),
             public_origin,
             listen_addr: config.listen_addr,
             static_root,
             sdk_umd_path,
             ssrf_policy: Arc::new(config.ssrf_policy),
+            sso: Arc::new(config.sso),
             in_flight_tile_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clock: Arc::new(now_unix_secs),
             _ephemeral_dir: None,
@@ -1278,6 +1294,12 @@ pub struct EmbedConfigDto {
     pub auth_mode: &'static str,
     pub watermark_enforced: bool,
     pub embed_allowed_origins: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sso_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sso_login_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sso_logout_url: Option<String>,
 }
 
 async fn embed_config_handler(State(state): State<AppState>) -> Json<EmbedConfigDto> {
@@ -1285,10 +1307,14 @@ async fn embed_config_handler(State(state): State<AppState>) -> Json<EmbedConfig
         AuthMode::Open => "open",
         AuthMode::Bearer { .. } => "bearer",
     };
+    let (sso_mode, sso_login_url, sso_logout_url) = state.sso.embed_config_fields(&state.auth_mode);
     Json(EmbedConfigDto {
         auth_mode,
         watermark_enforced: state.watermark_force,
         embed_allowed_origins: (*state.embed_allowed_origins).clone(),
+        sso_mode,
+        sso_login_url,
+        sso_logout_url,
     })
 }
 
@@ -1317,14 +1343,17 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
         return next.run(req).await;
     }
 
-    // Strictly scope auth interception to `/api/v1/*` (exempt `/api/v1/health` and `/api/v1/embed/config`)
-    // and `/openapi/v1/*` (exempt `GET`/`HEAD` `/openapi/v1/openapi.json` and `GET`/`HEAD`
+    // Strictly scope auth interception to `/api/v1/*` (exempt `/api/v1/health`, `/api/v1/embed/config`,
+    // `/api/v1/auth/sso/login`, and `/api/v1/auth/sso/callback`) and `/openapi/v1/*` (exempt
+    // `GET`/`HEAD` `/openapi/v1/openapi.json` and `GET`/`HEAD`
     // `/openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`, which performs dual Bearer-header /
     // `?exp=&sig=` HMAC verification inside its handler).
     // `/ws/v1/collab`, `/healthz`, and static routes pass through untouched.
     let requires_api_auth = (path.starts_with("/api/v1/")
         && path != "/api/v1/health"
-        && path != "/api/v1/embed/config")
+        && path != "/api/v1/embed/config"
+        && path != "/api/v1/auth/sso/login"
+        && path != "/api/v1/auth/sso/callback")
         || (path.starts_with("/openapi/v1/")
             && !(matches!(*method, Method::GET | Method::HEAD)
                 && path == "/openapi/v1/openapi.json")
@@ -1419,11 +1448,22 @@ fn parse_host_header_strict(authority: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
+fn normalize_ip_addr(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let clean = host.trim_end_matches('.');
     clean.eq_ignore_ascii_case("localhost")
         || clean
             .parse::<std::net::IpAddr>()
+            .map(normalize_ip_addr)
             .is_ok_and(|ip| ip.is_loopback())
 }
 
@@ -1468,15 +1508,35 @@ fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
 
     // 2. Exact bound non-loopback listener IP + port (e.g. LAN interface).
     if let Some(bound) = state.listen_addr {
-        if !bound.ip().is_loopback()
-            && !bound.ip().is_unspecified()
-            && req_host.parse::<std::net::IpAddr>().ok() == Some(bound.ip())
+        let bound_norm = normalize_ip_addr(bound.ip());
+        if !bound_norm.is_loopback()
+            && !bound_norm.is_unspecified()
+            && req_host
+                .parse::<std::net::IpAddr>()
+                .map(normalize_ip_addr)
+                .ok()
+                == Some(bound_norm)
             && (bound.port() == 0
                 || req_port_opt == Some(bound.port())
                 || (req_port_opt.is_none() && matches!(bound.port(), 80 | 443)))
         {
             return true;
         }
+    }
+
+    // 2b. Out-of-the-box LAN / Docker open mode (`XCAD_AUTH_MODE=open` + `XCAD_ALLOW_INSECURE_OPEN=1`)
+    //     on an unspecified wildcard listener (`0.0.0.0` / `[::]`): allow non-loopback literal IP
+    //     `Host` headers regardless of external mapped port. Normalize IPv4-mapped IPv6 addresses
+    //     first so `[::ffff:127.0.0.1]:9999` never bypasses the loopback port-match check.
+    if state.auth_mode == AuthMode::Open
+        && state.allow_insecure_open
+        && state.listen_addr.is_some_and(|b| b.ip().is_unspecified())
+        && req_host
+            .parse::<std::net::IpAddr>()
+            .map(normalize_ip_addr)
+            .is_ok_and(|ip| !ip.is_loopback())
+    {
+        return true;
     }
 
     // 3. Authorities from configured CORS/embed origins and optional XCAD_PUBLIC_ORIGIN.
@@ -4735,6 +4795,8 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         .route("/api/v1/health", get(health_handler))
         .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/embed/config", get(embed_config_handler))
+        .route("/api/v1/auth/sso/login", get(sso::sso_login_handler))
+        .route("/api/v1/auth/sso/callback", get(sso::sso_callback_handler))
         .route("/api/v1/session", get(session_handler))
         .route("/ws/v1/collab", get(collab::ws_collab_handler))
         .route(
@@ -4836,6 +4898,142 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn_with_state(state.clone(), cors_layer))
         .with_state(state)
+}
+
+/// Performs a synchronous loopback TCP healthcheck against `/healthz` without external `curl`/`wget`.
+///
+/// When `explicit_url` is omitted, parses `addr_env` (defaulting to `127.0.0.1:8090`), mapping
+/// wildcard bind addresses `0.0.0.0:P` -> `127.0.0.1:P` and `[::]:P` -> `[::1]:P`.
+pub fn run_local_healthcheck(
+    addr_env: Option<&str>,
+    explicit_url: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+
+    let (target_addr, path): (SocketAddr, String) = if let Some(raw_url) =
+        explicit_url.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let rest = raw_url
+            .strip_prefix("http://")
+            .or_else(|| raw_url.strip_prefix("HTTP://"))
+            .ok_or_else(|| format!("healthcheck URL must use http:// scheme, got '{raw_url}'"))?;
+        let (authority, path_part) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/healthz"),
+        };
+        let (host, port_opt) = parse_host_header_strict(authority)
+            .ok_or_else(|| format!("invalid healthcheck authority '{authority}'"))?;
+        let port = port_opt.unwrap_or(80);
+        let addr = if let Ok(ip) = host.parse::<IpAddr>() {
+            let mapped = match ip {
+                IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                other => other,
+            };
+            SocketAddr::new(mapped, port)
+        } else {
+            (host, port)
+                .to_socket_addrs()
+                .map_err(|e| format!("failed resolving healthcheck host '{host}:{port}': {e}"))?
+                .next()
+                .ok_or_else(|| format!("no addresses resolved for '{host}:{port}'"))?
+        };
+        (addr, path_part.to_string())
+    } else {
+        let raw_addr = addr_env
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1:8090");
+        let parsed: SocketAddr = raw_addr
+            .parse()
+            .map_err(|e| format!("invalid XCAD_ADDR '{raw_addr}': {e}"))?;
+        let mapped_ip = match parsed.ip() {
+            IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            other => other,
+        };
+        (
+            SocketAddr::new(mapped_ip, parsed.port()),
+            "/healthz".to_string(),
+        )
+    };
+
+    let mut stream = TcpStream::connect_timeout(&target_addr, timeout)
+        .map_err(|e| format!("TCP connect to {target_addr} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let host_header = if target_addr.port() == 80 {
+        "localhost".to_string()
+    } else {
+        format!("localhost:{}", target_addr.port())
+    };
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed writing healthcheck request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed flushing healthcheck request: {e}"))?;
+
+    let mut resp_bytes = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    const MAX_HEALTH_RESP: usize = 64 * 1024;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remain = MAX_HEALTH_RESP.saturating_sub(resp_bytes.len());
+                let take = n.min(remain);
+                resp_bytes.extend_from_slice(&chunk[..take]);
+                if resp_bytes.len() >= MAX_HEALTH_RESP {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && !resp_bytes.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("failed reading healthcheck response: {e}")),
+        }
+    }
+
+    let head_end = resp_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_string())?;
+    let head = std::str::from_utf8(&resp_bytes[..head_end])
+        .map_err(|_| "non-UTF-8 healthcheck response headers".to_string())?;
+    let status_line = head
+        .lines()
+        .next()
+        .ok_or_else(|| "empty healthcheck response".to_string())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line '{status_line}'"))?;
+    if status_code != 200 {
+        return Err(format!("healthcheck returned HTTP {status_code}"));
+    }
+
+    let body = std::str::from_utf8(&resp_bytes[head_end + 4..])
+        .map_err(|_| "non-UTF-8 healthcheck response body".to_string())?;
+    let body_ok = body.contains("\"status\":\"ok\"")
+        || serde_json::from_str::<serde_json::Value>(body.trim())
+            .ok()
+            .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok"))
+            .unwrap_or(false);
+    if !body_ok {
+        return Err("healthcheck response body missing \"status\":\"ok\"".to_string());
+    }
+    Ok(())
 }
 
 /// Builds the Axum router from `ServerConfig` using the real `SandboxVectorizerConverter`.

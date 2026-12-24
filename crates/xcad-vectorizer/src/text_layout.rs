@@ -863,15 +863,45 @@ pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
     xcad_dwg_sandbox::is_truetype_font_style(font_file, ttf_family)
 }
 
-fn locate_open_asset(filename: &str) -> Option<std::path::PathBuf> {
-    let rel = Path::new("assets").join("fonts-open").join(filename);
-    let mut roots = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
+/// Locates an open-source font asset (`filename`) using deterministic search roots:
+/// 1. `explicit_assets_dir`: `<dir>/fonts-open/<filename>` then `<dir>/<filename>`
+/// 2. `exe_dir`: walking up at most 3 levels checking `assets/fonts-open/<filename>`
+/// 3. `cwd`: walking up at most 5 levels checking `assets/fonts-open/<filename>`
+#[must_use]
+pub fn locate_open_asset_with_roots(
+    filename: &str,
+    explicit_assets_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    if let Some(dir) = explicit_assets_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let nested = dir.join("fonts-open").join(filename);
+        if nested.is_file() {
+            return Some(nested);
+        }
+        let direct = dir.join(filename);
+        if direct.is_file() {
+            return Some(direct);
+        }
     }
-    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
-    for root in roots {
-        let mut cur = Some(root.as_path());
+
+    let rel = Path::new("assets").join("fonts-open").join(filename);
+    if let Some(root) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let mut cur = Some(root);
+        for _ in 0..3 {
+            let Some(dir) = cur else {
+                break;
+            };
+            let cand = dir.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        }
+    }
+
+    if let Some(root) = cwd.filter(|p| !p.as_os_str().is_empty()) {
+        let mut cur = Some(root);
         for _ in 0..5 {
             let Some(dir) = cur else {
                 break;
@@ -883,7 +913,39 @@ fn locate_open_asset(filename: &str) -> Option<std::path::PathBuf> {
             cur = dir.parent();
         }
     }
+
     None
+}
+
+fn locate_open_asset(filename: &str) -> Option<std::path::PathBuf> {
+    let explicit = std::env::var_os("XCAD_ASSETS_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    locate_open_asset_with_roots(
+        filename,
+        explicit.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    )
+    .or_else(|| {
+        let rel = Path::new("assets").join("fonts-open").join(filename);
+        let mut cur = Some(Path::new(env!("CARGO_MANIFEST_DIR")));
+        for _ in 0..5 {
+            let Some(dir) = cur else {
+                break;
+            };
+            let cand = dir.join(&rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        }
+        None
+    })
 }
 
 /// Clamps an oblique angle in radians strictly to `[-85°, +85°]` so `tan(oblique)` never blows up.
@@ -3639,5 +3701,94 @@ mod tests {
             (x_a - 1500.0).abs() < 1e-3 && (x_b - 1500.0).abs() < 1e-3,
             "close tab stops must align both 'A' ({x_a:.3}) and 'B' ({x_b:.3}) to exact 1500.0"
         );
+    }
+
+    #[test]
+    fn locate_open_asset_with_roots_follows_explicit_exe_cwd_priority() {
+        let base =
+            std::env::temp_dir().join(format!("xcad-text-layout-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let explicit_dir = base.join("explicit_assets");
+        let explicit_fonts = explicit_dir.join("fonts-open");
+        let exe_root = base.join("install_root");
+        let exe_bin = exe_root.join("bin");
+        let exe_assets_fonts = exe_root.join("assets").join("fonts-open");
+        let cwd_root = base.join("workspace_root");
+        let cwd_nested = cwd_root.join("a").join("b");
+        let cwd_assets_fonts = cwd_root.join("assets").join("fonts-open");
+
+        std::fs::create_dir_all(&explicit_fonts).unwrap();
+        std::fs::create_dir_all(&exe_bin).unwrap();
+        std::fs::create_dir_all(&exe_assets_fonts).unwrap();
+        std::fs::create_dir_all(&cwd_nested).unwrap();
+        std::fs::create_dir_all(&cwd_assets_fonts).unwrap();
+
+        let filename = "test-simplex.shx";
+        let cwd_file = cwd_assets_fonts.join(filename);
+        let exe_file = exe_assets_fonts.join(filename);
+        let explicit_direct = explicit_dir.join(filename);
+        let explicit_nested = explicit_fonts.join(filename);
+
+        // 0. Missing everywhere -> None.
+        assert_eq!(
+            locate_open_asset_with_roots(
+                filename,
+                Some(&explicit_dir),
+                Some(&exe_bin),
+                Some(&cwd_nested),
+            ),
+            None
+        );
+
+        // 1. Only in cwd ancestor -> found via cwd walk (up 5 levels).
+        std::fs::write(&cwd_file, b"cwd").unwrap();
+        assert_eq!(
+            locate_open_asset_with_roots(
+                filename,
+                Some(&explicit_dir),
+                Some(&exe_bin),
+                Some(&cwd_nested),
+            ),
+            Some(cwd_file.clone())
+        );
+
+        // 2. Added to exe_dir ancestor -> exe_dir takes priority over cwd.
+        std::fs::write(&exe_file, b"exe").unwrap();
+        assert_eq!(
+            locate_open_asset_with_roots(
+                filename,
+                Some(&explicit_dir),
+                Some(&exe_bin),
+                Some(&cwd_nested),
+            ),
+            Some(exe_file.clone())
+        );
+
+        // 3. Added directly under explicit_assets_dir -> explicit beats exe_dir.
+        std::fs::write(&explicit_direct, b"explicit-direct").unwrap();
+        assert_eq!(
+            locate_open_asset_with_roots(
+                filename,
+                Some(&explicit_dir),
+                Some(&exe_bin),
+                Some(&cwd_nested),
+            ),
+            Some(explicit_direct.clone())
+        );
+
+        // 4. Added under explicit_assets_dir/fonts-open -> fonts-open/<file> beats <file>.
+        std::fs::write(&explicit_nested, b"explicit-nested").unwrap();
+        assert_eq!(
+            locate_open_asset_with_roots(
+                filename,
+                Some(&explicit_dir),
+                Some(&exe_bin),
+                Some(&cwd_nested),
+            ),
+            Some(explicit_nested)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

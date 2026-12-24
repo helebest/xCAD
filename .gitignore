@@ -6,6 +6,7 @@
 node_modules/
 dist/
 dist-ssr/
+/dist-release/
 *.local
 .pnpm-debug.log*
 /test-results/

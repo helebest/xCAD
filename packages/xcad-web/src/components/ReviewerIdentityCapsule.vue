@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { RiLogoutBoxRLine } from '@remixicon/vue';
 import type { CollabConnectionState } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { Badge } from './ui/badge';
@@ -17,17 +18,20 @@ const props = withDefaults(
     peerCount: number;
     connectionState: CollabConnectionState;
     inCollabRoom?: boolean;
+    canSsoLogout?: boolean;
   }>(),
   {
     open: undefined,
     avatarText: null,
     roleLabel: null,
     inCollabRoom: false,
+    canSsoLogout: false,
   },
 );
 
 const emit = defineEmits<{
   'update:open': [value: boolean];
+  logout: [];
 }>();
 
 const internalOpen = ref(false);
@@ -133,6 +137,11 @@ function handleOpenUpdate(next: boolean): void {
   }
   internalOpen.value = next;
   emit('update:open', next);
+}
+
+function handleLogoutClick(): void {
+  handleOpenUpdate(false);
+  emit('logout');
 }
 
 watch(
@@ -264,6 +273,24 @@ onUnmounted(() => {
           >
             {{ trimmedRoleLabel }}
           </Badge>
+        </div>
+
+        <div
+          v-if="isBearerMode && canSsoLogout"
+          class="px-2 py-1.5 border-t border-border"
+        >
+          <button
+            type="button"
+            class="w-full inline-flex items-center gap-2 h-8 px-2 rounded-sm border-0 bg-transparent text-control font-normal text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
+            data-testid="btn-sso-logout"
+            @click="handleLogoutClick"
+          >
+            <RiLogoutBoxRLine
+              class="w-[15px] h-[15px] text-text-secondary shrink-0"
+              aria-hidden="true"
+            />
+            <span>退出登录</span>
+          </button>
         </div>
       </div>
     </Popover>

@@ -1,0 +1,20 @@
+[Unit]
+Description=xCAD Enterprise 2D/3D CAD Viewing & Collaborative Review Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xcad
+Group=xcad
+WorkingDirectory=/opt/xcad
+ExecStart=/opt/xcad/scripts/start.sh --foreground
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

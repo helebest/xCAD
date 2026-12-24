@@ -52,13 +52,45 @@ pnpm test:gates
   - **Reverse-Proxy Setup (Nginx / Caddy / ALB)**: A default `bearer`-mode server bound to `127.0.0.1:8090` behind a TLS-terminating reverse proxy (`proxy_pass http://127.0.0.1:8090; proxy_set_header Host $host;`) works out of the box without setting `XCAD_ALLOWED_HOSTS` (with or without `X-Forwarded-Proto`). For strictest reverse-proxy hardening, set `XCAD_PUBLIC_ORIGIN=https://cad.example.com` (takes precedence over `X-Forwarded-Proto` / `Forwarded` for scheme checks) and optionally `XCAD_ALLOWED_HOSTS=cad.example.com`.
 - **Outbound Webhook SSRF & TLS (`XCAD_OPENAPI_ALLOWED_HOSTS`, `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY`)**: Private/loopback/non-global webhook targets (RFC 1918, loopback, ULA, CGNAT, NAT64/SIIT/6to4/Teredo, benchmarking/doc ranges) are **blocked by default** (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=0`). Allow specific internal webhook endpoints via `XCAD_OPENAPI_ALLOWED_HOSTS=webhook.internal:8443,10.0.0.5:8095` (optional port pinning; host-only entries allow all ports for that host) or opt in with `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=1`. Link-local and cloud IMDS ranges (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`) are permanently blocked. Outbound HTTPS webhooks require **TLS 1.3 only** (TLS 1.2 disabled) via `aws-lc-rs`, prefer hybrid post-quantum **`X25519MLKEM768`** key exchange (`[X25519MLKEM768, X25519, SECP256R1, SECP384R1]`), and block `https://` -> `http://` redirect downgrades.
 
+### 正式发行包与 Docker 私有化部署
+
+**xCAD** 支持通过单进程 `xcad-server`（All-in-One `:8090` 托管 `@xcad/web`、`/statics/XCadSDK.js`、`/api/v1/*`、`/openapi/v1/*` 与 `/ws/v1/collab`）交付给客户远程服务器或无外网内网环境，内置离线 `.gz` 静态预压缩与非 root 安全容器运行基线（`uid=10001`、`--healthcheck`）。
+
+```bash
+# 1. 统一同步与校验全仓版本（Cargo.toml + 全部 package.json + Git Release Tag）
+pnpm release:version 0.1.0
+node scripts/bump-version.mjs --check
+
+# 2. 构建跨平台免依赖正式发行包（Linux x86_64/arm64 .tar.gz & Windows x86_64 .zip）
+pnpm release:package:host   # 仅构建当前宿主机平台包
+pnpm release:package        # Windows x64 + Docker Buildx 产出全三端包；Linux/macOS 产出 Linux 双架构包（附 SHA256SUMS.txt）
+
+# 3. 导出企业无外网离线 Docker 部署包（含镜像 tar.gz 与一键 deploy.sh / deploy.ps1）
+pnpm release:docker
+
+# 4. 在线 Docker Compose 一键构建并启动
+cp .env.example .env
+docker compose up -d --build
+```
+
+同一份发行包与镜像通过 `.env` 无缝覆盖 **`2 种运行模式 × 2 种鉴权模式`** 四象限：
+
+- **独立模式 × `open`（默认开箱）**：浏览器直开 `http://<服务器IP>:8090` 即可使用（监听 `0.0.0.0` 时配合 `XCAD_ALLOW_INSECURE_OPEN=1`，域名访问严格走 `XCAD_ALLOWED_HOSTS` 防 DNS Rebinding）。
+- **集成模式 × `open` / `bearer`**：配置 `XCAD_CORS_ALLOWED_ORIGINS` 与 `XCAD_EMBED_ALLOWED_ORIGINS`，生产环境启用 `XCAD_AUTH_MODE=bearer` + `XCAD_AUTH_SECRET` 签发 `v2.` HMAC-SHA256 Token 接入 `XCadSDK.js`、`iframe` 与 `/openapi/v1/*`。
+- **独立模式 × `bearer`（企业 IAM 单点登录 SSO）**：双模支持 **内置 OAuth2 / OIDC 授权码 + PKCE 直连**（在 `.env` 通过 `XCAD_SSO_CAPABILITY_MAP` 与 `XCAD_SSO_CAPABILITIES_CLAIM` 直配 `8+1` 原子能力映射）与 **轻量外部 SSO 桥接**（`XCAD_SSO_LOGIN_URL` / `XCAD_SSO_LOGOUT_URL`）。
+
+完整部署、升级、数据热备、Nginx HTTPS 反代与 SSO 配置步骤请参阅 [docs/xcad_deployment_guide.md](docs/xcad_deployment_guide.md)。
+
 ### 分支与 Pull Request 规范
 
 本仓库已通过 `.githooks/`（`pnpm install` 自动配置 `git config core.hooksPath .githooks`）与 `.verify/commit_gate.mjs` 启用 `main` 分支强保护：禁止直接在 `main` 分支提交或直接推送至 `main`。所有修改请在独立特性分支（如 `feat/*`、`fix/*`）完成并提交 Pull Request，经 GitHub Actions 跨平台 CI 全绿后合并。
 
 ## 文档导航
 
+- **远程私有化部署与 Docker 运维指南**：[docs/xcad_deployment_guide.md](docs/xcad_deployment_guide.md)
 - **业务功能需求基线**：[docs/CAD读图与批注软件功能需求文档.docx](docs/CAD读图与批注软件功能需求文档.docx)
 - **系统总体架构与三期工程规范**：[docs/xcad_architecture_and_roadmap.md](docs/xcad_architecture_and_roadmap.md)
+- **外部系统集成规范**：[docs/xcad_external_integration_spec.md](docs/xcad_external_integration_spec.md)
+- **Vue 3 + Java Spring Boot 3 接入指南**：[docs/xcad_vue_java_integration_guide.md](docs/xcad_vue_java_integration_guide.md)
 - **工作区开发与验证完成定义（DoD）**：[AGENTS.md](AGENTS.md)
 - **原创知识产权与开源合规准则**：[.agents/rules/clean_room_guides.md](.agents/rules/clean_room_guides.md)

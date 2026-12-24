@@ -20,7 +20,11 @@
     "test:e2e": "node e2e/run-e2e.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "build": "pnpm -r build"
+    "build": "pnpm -r build",
+    "release:version": "node scripts/bump-version.mjs",
+    "release:package": "node scripts/package-release.mjs",
+    "release:package:host": "node scripts/package-release.mjs --target host",
+    "release:docker": "node scripts/package-docker-offline.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.51.1",
