@@ -1319,11 +1319,11 @@ impl<'a> DecoderState<'a> {
         } else {
             0.0
         };
-        let base_h = if params.height > 1.0e-9 {
-            params.height
-        } else {
-            2.5
-        };
+        let base_h = crate::ir::resolve_effective_local_text_height(
+            params.height,
+            self.doc.style_fixed_height(params.style_name),
+            crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
+        );
         let base_wf = if params.width_factor > 0.0 {
             params.width_factor
         } else {

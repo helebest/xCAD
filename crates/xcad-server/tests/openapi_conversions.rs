@@ -18,6 +18,7 @@ use xcad_server::auth::{issue_bearer_token_v2, AuthMode, BearerV2Claims, Capabil
 use xcad_server::converter::SandboxVectorizerConverter;
 use xcad_server::ssrf::SsrfPolicy;
 use xcad_server::{build_app_router_with_state, AppState, ServerConfig};
+use xcad_storage::CURRENT_XCF_ENCODER_VERSION;
 
 fn make_multi_layout_dxf(line_count: usize) -> Vec<u8> {
     let mut s = String::new();
@@ -185,7 +186,7 @@ async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
     assert_eq!(artifacts.len(), 2);
     assert_eq!(artifacts[0]["layoutGlobalName"], "*Model_Space");
     assert_eq!(artifacts[0]["xcfMode"], "compact");
-    assert_eq!(artifacts[0]["encoderVersion"], 11);
+    assert_eq!(artifacts[0]["encoderVersion"], CURRENT_XCF_ENCODER_VERSION);
     assert_eq!(artifacts[1]["layoutGlobalName"], "*Paper_Space");
 
     // Poll GET /openapi/v1/conversions/{jobId}
@@ -256,7 +257,10 @@ async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
     let full_bytes = dl_resp.into_body().collect().await.unwrap().to_bytes();
     let (hdr, scene, _, extras) = XcfScene::decode_with_extras(&full_bytes).unwrap();
     assert_eq!(hdr.mode().unwrap(), XcfMode::Compact);
-    assert_eq!(scene.head.encoder_version(), 11);
+    assert_eq!(
+        scene.head.encoder_version(),
+        CURRENT_XCF_ENCODER_VERSION as u16
+    );
     assert_eq!(scene.layouts.len(), 2);
     assert_ne!(scene.layouts[0].flags & LAYOUT_FLAG_ACTIVE, 0);
     assert_eq!(extras.layout_meta.len(), 2);

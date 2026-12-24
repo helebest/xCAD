@@ -117,33 +117,57 @@ pub struct ResolvedParagraphFormatting {
 }
 
 impl ParagraphFormatting {
-    fn normalize_to_em(&self, val: f64, base_height: f64) -> f64 {
-        if !val.is_finite() || !base_height.is_finite() || base_height <= 1.0e-6 {
+    fn uses_world_units(&self, h: f64) -> bool {
+        let max_mag = self
+            .first_indent_em
+            .abs()
+            .max(self.left_indent_em.abs())
+            .max(self.right_indent_em.abs())
+            .max(
+                self.tab_stops_em
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, |a, b| a.max(b.abs())),
+            );
+        let is_em_compat =
+            max_mag <= 8.0 && (h >= 50.0 || (h <= 1.0 && max_mag >= (h * 2.0).max(0.25)));
+        !self.is_relative_em && !is_em_compat
+    }
+
+    fn normalize_to_em(val: f64, base_height: f64, use_world_units: bool) -> f64 {
+        if !val.is_finite()
+            || !base_height.is_finite()
+            || base_height < crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT
+        {
             return 0.0;
         }
-        if self.is_relative_em || (val.abs() <= 8.0 && base_height >= 50.0) {
-            val.clamp(-50.0, 50.0)
-        } else {
+        if use_world_units {
             (val / base_height).clamp(-50.0, 50.0)
+        } else {
+            val.clamp(-50.0, 50.0)
         }
     }
 
     /// Resolves paragraph indents and tab stops into world drawing units for `base_height`.
     #[must_use]
     pub fn resolve_world(&self, base_height: f64) -> ResolvedParagraphFormatting {
-        let h = if base_height.is_finite() && base_height > 1.0e-6 {
+        let h = if base_height.is_finite()
+            && base_height >= crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT
+        {
             base_height
         } else {
-            2.5
+            crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT
         };
-        let first_indent = self.normalize_to_em(self.first_indent_em, h) * h;
-        let left_indent = self.normalize_to_em(self.left_indent_em, h) * h;
-        let right_indent = self.normalize_to_em(self.right_indent_em, h) * h;
+        let use_world_units = self.uses_world_units(h);
+        let tab_eps = (h * 1.0e-6).max(1.0e-15);
+        let first_indent = Self::normalize_to_em(self.first_indent_em, h, use_world_units) * h;
+        let left_indent = Self::normalize_to_em(self.left_indent_em, h, use_world_units) * h;
+        let right_indent = Self::normalize_to_em(self.right_indent_em, h, use_world_units) * h;
         let mut tab_stops: Vec<f64> = self
             .tab_stops_em
             .iter()
-            .map(|&v| self.normalize_to_em(v, h) * h)
-            .filter(|v| v.is_finite() && *v > 1.0e-6)
+            .map(|&v| Self::normalize_to_em(v, h, use_world_units) * h)
+            .filter(|v| v.is_finite() && *v > tab_eps)
             .collect();
         tab_stops.sort_by(f64::total_cmp);
         ResolvedParagraphFormatting {
@@ -169,10 +193,12 @@ impl ParagraphFormatting {
     #[must_use]
     pub fn effective_right_margin(&self, rect_width: f64, base_height: f64) -> f64 {
         let r = self.resolve_world(base_height);
-        let h = if base_height.is_finite() && base_height > 1.0e-6 {
+        let h = if base_height.is_finite()
+            && base_height >= crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT
+        {
             base_height
         } else {
-            2.5
+            crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT
         };
         (rect_width - r.right_indent).max(r.left_indent + h)
     }
@@ -180,23 +206,27 @@ impl ParagraphFormatting {
     /// Computes the next tab-stop X position (in world units) strictly greater than `cursor_x`.
     #[must_use]
     pub fn next_tab_stop_world(&self, cursor_x: f64, base_height: f64) -> f64 {
-        let h = if base_height.is_finite() && base_height > 1.0e-6 {
+        let h = if base_height.is_finite()
+            && base_height >= crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT
+        {
             base_height
         } else {
-            2.5
+            crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT
         };
         let r = self.resolve_world(h);
-        if let Some(&stop) = r.tab_stops.iter().find(|&&s| s > cursor_x + 1.0e-6) {
+        let tab_eps = (h * 1.0e-6).max(1.0e-15);
+        let min_step = (h * 1.0e-3).max(1.0e-15);
+        if let Some(&stop) = r.tab_stops.iter().find(|&&s| s > cursor_x + tab_eps) {
             return stop;
         }
-        if r.left_indent > cursor_x + 1.0e-6 {
+        if r.left_indent > cursor_x + tab_eps {
             return r.left_indent;
         }
         let step = r
             .tab_stops
             .last()
             .copied()
-            .filter(|&v| v > 1.0e-3)
+            .filter(|&v| v > min_step)
             .unwrap_or(4.0 * h);
         ((cursor_x / step).floor() + 1.0) * step
     }
@@ -1085,7 +1115,7 @@ fn parse_paragraph_formatting(arg: &str, fmt: &mut ParagraphFormatting) {
             s
         };
         let v = parse_val(num_str)?;
-        if v > 1.0e-6 {
+        if v > 1.0e-15 {
             Some(v)
         } else {
             None
@@ -1389,7 +1419,7 @@ where
                 .style
                 .abs_height
                 .unwrap_or(base_height)
-                .clamp(1.0e-4, 1.0e6)
+                .clamp(crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT, 1.0e6)
                 * span.style.height_factor.clamp(0.05, 50.0);
             let eff_wf = (wf0 * span.style.width_factor.max(0.05) * span.style.tracking.max(0.25))
                 .clamp(0.05, 20.0);
@@ -1410,10 +1440,11 @@ where
 
             let tokens = tokenize_for_wrap(&span.text);
             let mut acc = String::new();
+            let tab_eps = (base_height * 1.0e-6).max(1.0e-15);
             for tok in tokens {
                 if tok == "\t" {
                     let raw_next_x = para_fmt.next_tab_stop_world(cursor_x, base_height);
-                    let next_x = if raw_next_x > cursor_x + 1.0e-6 {
+                    let next_x = if raw_next_x > cursor_x + tab_eps {
                         raw_next_x
                     } else {
                         cursor_x + 0.5 * eff_h * eff_wf

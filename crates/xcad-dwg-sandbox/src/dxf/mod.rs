@@ -1069,7 +1069,9 @@ fn parse_dxf_stream(
         let _ = strip_vp1_ucsicon(&mut blk.entities);
     }
 
+    doc.resolve_zero_text_heights();
     let telemetry = crate::aec::expand_document_custom_entities_with_options(&mut doc, expand_opts);
+    doc.resolve_zero_text_heights();
     Ok((doc, telemetry))
 }
 
@@ -3485,7 +3487,11 @@ impl RawEntityAcc {
             "TEXT" => CadEntityKind::Text {
                 ins_pt: self.p10,
                 align_pt: [self.p11[0], self.p11[1]],
-                height: if self.d40 > 0.0 { self.d40 } else { 2.5 },
+                height: if self.d40.is_finite() && self.d40 > 0.0 {
+                    self.d40.max(crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT)
+                } else {
+                    0.0
+                },
                 rotation_rad: self.d50.to_radians(),
                 width_factor: self.d41.filter(|&v| v > 0.0).unwrap_or(1.0),
                 oblique_rad: self.d51.to_radians(),
@@ -3510,7 +3516,11 @@ impl RawEntityAcc {
                 CadEntityKind::Text {
                     ins_pt: self.p10,
                     align_pt: [self.p11[0], self.p11[1]],
-                    height: if self.d40 > 0.0 { self.d40 } else { 2.5 },
+                    height: if self.d40.is_finite() && self.d40 > 0.0 {
+                        self.d40.max(crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT)
+                    } else {
+                        0.0
+                    },
                     rotation_rad: self.d50.to_radians(),
                     width_factor: self.d41.filter(|&v| v > 0.0).unwrap_or(1.0),
                     oblique_rad: self.d51.to_radians(),
@@ -3555,7 +3565,11 @@ impl RawEntityAcc {
                 CadEntityKind::MText {
                     ins_pt: self.p10,
                     x_axis_dir,
-                    height: if self.d40 > 0.0 { self.d40 } else { 2.5 },
+                    height: if self.d40.is_finite() && self.d40 > 0.0 {
+                        self.d40.max(crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT)
+                    } else {
+                        0.0
+                    },
                     rect_width: self.d41.unwrap_or(0.0).max(0.0),
                     attachment: self.i71.clamp(1, 9) as u16,
                     style: if self.str7.is_empty() {

@@ -30,12 +30,13 @@ pub use dwg::{
 pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes, parse_dxf_bytes_with_options};
 pub use encoding_rs::Encoding;
 pub use ir::{
-    chain_hatch_loop_edges, chain_hatch_loop_multi_cycles, unwrap_keyhole_spatial_filter, CadBlock,
-    CadColor, CadCustomEntity, CadDocument, CadEmbeddedRaster, CadEntity, CadEntityCommon,
-    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLayoutMeta, CadLinetype,
-    CadLinetypeElement, CadLineweight, CadMTextLineSpacing, CadOle2Frame, CadOleText,
-    CadPolylineVertex, CadRasterImage, CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta,
-    CadViewport, SandboxError,
+    chain_hatch_loop_edges, chain_hatch_loop_multi_cycles, resolve_effective_local_text_height,
+    unwrap_keyhole_spatial_filter, CadBlock, CadColor, CadCustomEntity, CadDocument,
+    CadEmbeddedRaster, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop,
+    CadLayer, CadLayout, CadLayoutMeta, CadLinetype, CadLinetypeElement, CadLineweight,
+    CadMTextLineSpacing, CadOle2Frame, CadOleText, CadPolylineVertex, CadRasterImage, CadTextStyle,
+    CadTextStyleFontFlags, CadTextStyleMeta, CadViewport, SandboxError,
+    DEFAULT_FALLBACK_TEXT_HEIGHT, MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT,
 };
 pub use proxy_graphics::{
     expand_custom_proxies_fallback, has_drawable_proxy_graphics, ProxyGraphicsDecoder,

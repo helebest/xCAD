@@ -12,7 +12,8 @@ use xcad_dwg_sandbox::{
     build_xcad_simplex_shx, decode_mtext, decode_single_line_text,
     decode_single_line_text_for_font, is_cjk_char, wrap_mtext_block_with_measure,
     CadMTextLineSpacing, DecodedTextBlock, DecodedTextSpan, InlineStyle, ParagraphFormatting,
-    ShxEvalState, ShxFont, StackStyle, REBAR_ALT_PUA_BASE, REBAR_PUA_BASE,
+    ShxEvalState, ShxFont, StackStyle, DEFAULT_FALLBACK_TEXT_HEIGHT,
+    MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT, REBAR_ALT_PUA_BASE, REBAR_PUA_BASE,
     STEEL_SECTION_ALT_PUA_BASE, STEEL_SECTION_PUA_BASE,
 };
 
@@ -993,7 +994,11 @@ fn measure_paragraph_width_with_style_and_fmt(
     let mut active_shx_ptr: Option<*const ShxFont> = None;
     for span in para {
         let resolved = ResolvedSpanFont::resolve(fonts, style_input, &span.style);
-        let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
+        let eff_h = span
+            .style
+            .abs_height
+            .unwrap_or(h0)
+            .clamp(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT, 1.0e6)
             * span.style.height_factor.clamp(0.05, 50.0);
         let eff_wf = (wf0 * span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
         let text = format_span_text(span);
@@ -1003,6 +1008,7 @@ fn measure_paragraph_width_with_style_and_fmt(
             cursor_x += 1.4 * eff_h * eff_wf;
             continue;
         }
+        let tab_eps = (h0 * 1.0e-6).max(1.0e-15);
         for ch in text.chars() {
             if ch == '\t' {
                 shx_state = ShxEvalState::default();
@@ -1012,7 +1018,7 @@ fn measure_paragraph_width_with_style_and_fmt(
                     .unwrap_or_else(|| {
                         ParagraphFormatting::default().next_tab_stop_world(cursor_x, h0)
                     });
-                cursor_x = if raw_next_x > cursor_x + 1.0e-6 {
+                cursor_x = if raw_next_x > cursor_x + tab_eps {
                     raw_next_x
                 } else {
                     cursor_x + 0.5 * eff_h * eff_wf
@@ -1129,10 +1135,10 @@ pub fn measure_single_line_text_width_with_profile(
     height: f64,
     width_factor: f64,
 ) -> f64 {
-    let h0 = if height.is_finite() && height > 1.0e-6 {
+    let h0 = if height.is_finite() && height >= MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT {
         height
     } else {
-        2.5
+        DEFAULT_FALLBACK_TEXT_HEIGHT
     };
     let wf0 = if width_factor.is_finite() && width_factor > 0.05 {
         width_factor.clamp(0.05, 20.0)
@@ -1480,10 +1486,10 @@ fn route_single_line_block_aligned_with_profile(
     style_input: &TextStyleInput<'_>,
     collect_search: bool,
 ) -> RoutedTextOutput {
-    let h0 = if height.is_finite() && height > 1.0e-6 {
+    let h0 = if height.is_finite() && height >= MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT {
         height
     } else {
-        2.5
+        DEFAULT_FALLBACK_TEXT_HEIGHT
     };
     let wf0 = if width_factor.is_finite() && width_factor > 0.05 {
         width_factor.clamp(0.05, 20.0)
@@ -1509,17 +1515,18 @@ fn route_single_line_block_aligned_with_profile(
         let dx = align_pt[0] - ins_pt[0];
         let dy = align_pt[1] - ins_pt[1];
         let span_len = (dx * dx + dy * dy).sqrt();
-        if span_len > 1.0e-6 {
+        let fit_eps = (h0 * 1.0e-9).max(1.0e-15);
+        if span_len > fit_eps {
             eff_rot = dy.atan2(dx);
             let natural_w = block
                 .paragraphs
                 .first()
                 .map(|p| measure_paragraph_width_with_style(fonts, p, h0, wf0, style_input))
                 .unwrap_or(0.0);
-            if natural_w > 1.0e-6 {
+            if natural_w > fit_eps {
                 let ratio = (span_len / natural_w).clamp(0.05, 20.0);
                 if horiz_align == 3 {
-                    eff_h *= ratio;
+                    eff_h = (eff_h * ratio).max(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT);
                 } else {
                     eff_wf *= ratio;
                 }
@@ -1697,10 +1704,10 @@ pub(crate) fn route_mtext_with_profile_search(
     attachment: u16,
     collect_search: bool,
 ) -> RoutedTextOutput {
-    let h0 = if height.is_finite() && height > 1.0e-6 {
+    let h0 = if height.is_finite() && height >= MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT {
         height
     } else {
-        2.5
+        DEFAULT_FALLBACK_TEXT_HEIGHT
     };
     let wf0 = if width_factor.is_finite() && width_factor > 0.05 {
         width_factor.clamp(0.05, 20.0)
@@ -1786,7 +1793,11 @@ pub(crate) fn route_mtext_with_profile_search(
         let mut has_tt_cjk = false;
         let mut is_blank = true;
         for span in row {
-            let sh = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
+            let sh = span
+                .style
+                .abs_height
+                .unwrap_or(h0)
+                .clamp(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT, 1.0e6)
                 * span.style.height_factor.clamp(0.05, 50.0);
             if sh > line_max_h {
                 line_max_h = sh;
@@ -1879,10 +1890,10 @@ fn route_decoded_block_grouped_with_profile(
     collect_search: bool,
 ) -> RoutedTextOutput {
     let mut out = RoutedTextOutput::default();
-    let h0 = if base_height.is_finite() && base_height > 1.0e-6 {
+    let h0 = if base_height.is_finite() && base_height >= MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT {
         base_height
     } else {
-        2.5
+        DEFAULT_FALLBACK_TEXT_HEIGHT
     };
     let wf0 = if base_width_factor.is_finite() && base_width_factor > 0.05 {
         base_width_factor.clamp(0.05, 20.0)
@@ -1948,9 +1959,24 @@ fn route_decoded_block_grouped_with_profile(
         let mut para_search_text = String::new();
         let mut para_char_boxes: Vec<RoutedCharBox> = Vec::new();
 
+        let line_max_h = para.iter().fold(h0, |acc, sp| {
+            let sh = sp
+                .style
+                .abs_height
+                .unwrap_or(h0)
+                .clamp(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT, 1.0e6)
+                * sp.style.height_factor.clamp(0.05, 50.0);
+            acc.max(sh)
+        });
+        let align_eps = (h0 * 1.0e-6).max(1.0e-15);
+
         for span in para {
             let resolved = ResolvedSpanFont::resolve(fonts, style_input, &span.style);
-            let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
+            let eff_h = span
+                .style
+                .abs_height
+                .unwrap_or(h0)
+                .clamp(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT, 1.0e6)
                 * span.style.height_factor.clamp(0.05, 50.0);
             let eff_wf = (wf0 * span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
             let eff_oblique =
@@ -1974,7 +2000,17 @@ fn route_decoded_block_grouped_with_profile(
                 } else {
                     0
                 });
-            let span_y = line_y + span.style.baseline_shift_ratio * h0;
+            let dh = line_max_h - eff_h;
+            let align_dy = if dh > align_eps {
+                match span.style.alignment {
+                    1 => 0.5 * dh, // \A1; Center
+                    2 => dh,       // \A2; Top
+                    _ => 0.0,      // \A0; Bottom / Baseline
+                }
+            } else {
+                0.0
+            };
+            let span_y = line_y + align_dy + span.style.baseline_shift_ratio * h0;
 
             let text_str = format_span_text(span);
             let span_start_x = cursor_x;
@@ -2162,7 +2198,8 @@ fn route_decoded_block_grouped_with_profile(
                             .unwrap_or_else(|| {
                                 ParagraphFormatting::default().next_tab_stop_world(para_x, h0)
                             });
-                        let step = if raw_next_x > para_x + 1.0e-6 {
+                        let tab_eps = (h0 * 1.0e-6).max(1.0e-15);
+                        let step = if raw_next_x > para_x + tab_eps {
                             raw_next_x - para_x
                         } else {
                             0.5 * eff_h * eff_wf
@@ -2317,7 +2354,8 @@ fn route_decoded_block_grouped_with_profile(
                 );
             }
 
-            if cursor_x > span_start_x + 1.0e-9 {
+            let decor_eps = (eff_h * 1.0e-9).max(1.0e-15);
+            if cursor_x > span_start_x + decor_eps {
                 let left_x = span_start_x - 0.15 * eff_h;
                 let emit_h_line = |y_off: f64, out: &mut RoutedTextOutput| {
                     let sy = span_y + y_off;

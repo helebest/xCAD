@@ -1676,6 +1676,38 @@ pub struct CadLayoutMeta {
     pub ucsicon_off: Option<bool>,
 }
 
+/// Minimum positive local text height floor guarding against division by zero while
+/// preserving scale homogeneity across high-magnification blocks (`10^8+`).
+pub const MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT: f64 = 1.0e-12;
+
+/// Default CAD fallback text height when neither entity group `40` nor `STYLE.fixed_height` is positive.
+pub const DEFAULT_FALLBACK_TEXT_HEIGHT: f64 = 2.5;
+
+/// Resolves effective local text height according to the C1 -> C2 -> C3 truth table:
+/// - C1: positive finite `raw_height` wins (floored at [`MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT`]).
+/// - C2: otherwise positive finite `style_fixed_height` wins (floored at [`MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT`]).
+/// - C3: otherwise positive finite `fallback` (or [`DEFAULT_FALLBACK_TEXT_HEIGHT`]).
+#[must_use]
+pub fn resolve_effective_local_text_height(
+    raw_height: f64,
+    style_fixed_height: Option<f64>,
+    fallback: f64,
+) -> f64 {
+    if raw_height.is_finite() && raw_height > 0.0 {
+        return raw_height.max(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT);
+    }
+    if let Some(fh) = style_fixed_height {
+        if fh.is_finite() && fh > 0.0 {
+            return fh.max(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT);
+        }
+    }
+    if fallback.is_finite() && fallback > 0.0 {
+        fallback.max(MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT)
+    } else {
+        DEFAULT_FALLBACK_TEXT_HEIGHT
+    }
+}
+
 /// Extended metadata for a `STYLE` table entry (fixed height and TrueType family name).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CadTextStyleMeta {
@@ -1713,10 +1745,10 @@ impl CadMTextLineSpacing {
     /// `height + line_gap` under the standard `5/3 * H * factor` cadence.
     #[must_use]
     pub fn exact_from_gap(height: f64, line_gap: f64) -> Self {
-        let h = if height.is_finite() && height > 1.0e-6 {
+        let h = if height.is_finite() && height >= MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT {
             height
         } else {
-            2.5
+            DEFAULT_FALLBACK_TEXT_HEIGHT
         };
         let gap = if line_gap.is_finite() && line_gap > 0.0 {
             line_gap
@@ -1823,6 +1855,61 @@ impl CadDocument {
             mtext_line_spacing: BTreeMap::new(),
             em_height_text_handles: BTreeSet::new(),
             embedded_rasters: Vec::new(),
+        }
+    }
+
+    /// Returns positive finite `STYLE.fixed_height` (group `40`) for `style_name`, if defined.
+    #[must_use]
+    pub fn style_fixed_height(&self, style_name: &str) -> Option<f64> {
+        let key = style_name.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.style_meta
+            .get(&key)
+            .map(|m| m.fixed_height)
+            .filter(|&fh| fh.is_finite() && fh > 0.0)
+    }
+
+    /// Post-pass resolving any `Text` or `MText` entity (across layouts, blocks, and `Insert.attribs`)
+    /// whose raw local `height` is non-positive or non-finite using `STYLE.fixed_height` and the
+    /// `2.5` CAD default fallback.
+    pub fn resolve_zero_text_heights(&mut self) {
+        fn resolve_entity_slice(
+            entities: &mut [CadEntity],
+            style_meta: &BTreeMap<String, CadTextStyleMeta>,
+        ) {
+            for ent in entities {
+                match &mut ent.kind {
+                    CadEntityKind::Text { height, style, .. }
+                    | CadEntityKind::MText { height, style, .. } => {
+                        let fh = style_meta
+                            .get(&style.trim().to_ascii_uppercase())
+                            .map(|m| m.fixed_height)
+                            .filter(|&v| v.is_finite() && v > 0.0);
+                        *height = resolve_effective_local_text_height(
+                            *height,
+                            fh,
+                            DEFAULT_FALLBACK_TEXT_HEIGHT,
+                        );
+                    }
+                    CadEntityKind::Insert { attribs, .. } => {
+                        resolve_entity_slice(attribs, style_meta);
+                    }
+                    CadEntityKind::Ole2Frame(frame) => {
+                        resolve_entity_slice(&mut frame.vector_entities, style_meta);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let style_meta = &self.style_meta;
+        for layout in &mut self.layouts {
+            resolve_entity_slice(&mut layout.entities, style_meta);
+        }
+        for blk in self.blocks.values_mut() {
+            resolve_entity_slice(&mut blk.entities, style_meta);
         }
     }
 
