@@ -77,7 +77,7 @@ docker compose up -d --build
 
 - **独立模式 × `open`（默认开箱）**：浏览器直开 `http://<服务器IP>:8090` 即可使用（监听 `0.0.0.0` 时配合 `XCAD_ALLOW_INSECURE_OPEN=1`，域名访问严格走 `XCAD_ALLOWED_HOSTS` 防 DNS Rebinding）。
 - **集成模式 × `open` / `bearer`**：配置 `XCAD_CORS_ALLOWED_ORIGINS` 与 `XCAD_EMBED_ALLOWED_ORIGINS`，生产环境启用 `XCAD_AUTH_MODE=bearer` + `XCAD_AUTH_SECRET` 签发 `v2.` HMAC-SHA256 Token 接入 `XCadSDK.js`、`iframe` 与 `/openapi/v1/*`。
-- **独立模式 × `bearer`（企业 IAM 单点登录 SSO）**：双模支持 **内置 OAuth2 / OIDC 授权码 + PKCE 直连**（在 `.env` 通过 `XCAD_SSO_CAPABILITY_MAP` 与 `XCAD_SSO_CAPABILITIES_CLAIM` 直配 `8+1` 原子能力映射）与 **轻量外部 SSO 桥接**（`XCAD_SSO_LOGIN_URL` / `XCAD_SSO_LOGOUT_URL`）。
+- **独立模式 × `bearer`（企业 IAM 单点登录 SSO）**：双模支持 **内置 OAuth2 / OIDC 授权码 + PKCE 直连**（在 `.env` 通过 `XCAD_SSO_CAPABILITY_MAP` 与 `XCAD_SSO_CAPABILITIES_CLAIM` 直配权限能力清单映射）与 **轻量外部 SSO 桥接**（`XCAD_SSO_LOGIN_URL` / `XCAD_SSO_LOGOUT_URL`）。
 
 完整部署、升级、数据热备、Nginx HTTPS 反代与 SSO 配置步骤请参阅 [docs/xcad_deployment_guide.md](docs/xcad_deployment_guide.md)。
 
