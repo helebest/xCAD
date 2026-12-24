@@ -215,7 +215,7 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
   });
 
   describe('Slice 3: DisplaySettingsPanel.vue', () => {
-    it('removes diagnostics disclosure in full mode, makes diagnostic props optional, and unifies numeric readouts to font-sans tabular-nums', () => {
+    it('removes diagnostics disclosure, all 3 sliders, and duplicate readouts while keeping core display controls with font-sans tabular-nums rotation buttons', () => {
       const wrapper = mount(DisplaySettingsPanel, {
         props: {
           open: true,
@@ -223,48 +223,33 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
           themePreference: 'dark',
           resolvedTheme: 'dark',
           showLineweight: true,
-          lineweightScale: 1.0,
           viewRotationDeg: 0,
           watermarkEnabled: true,
-          watermarkOpacity: 0.16,
-          watermarkAngleDeg: -28,
         },
       });
 
-      // Diagnostics block completely removed
+      // Diagnostics block & all 3 sliders completely removed
       expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="diagnostics-toggle"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="diagnostics-section"]').exists()).toBe(false);
       expect(wrapper.text()).not.toContain('系统诊断与引擎状态');
+      expect(wrapper.find('[data-testid="lineweight-scale-slider"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="lineweight-scale-readout"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="watermark-opacity-slider"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="watermark-opacity-readout"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="watermark-angle-slider"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="watermark-angle-readout"]').exists()).toBe(false);
 
       // Core display controls remain intact
       expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="toggle-watermark"]').exists()).toBe(true);
 
-      // Numeric readouts (1.0x, 0°, 16%, -28°) use font-sans tabular-nums (no font-mono)
-      const lineweightReadout = wrapper.get('[data-testid="lineweight-scale-readout"]');
-      expect(lineweightReadout.text().trim()).toBe('1.0x');
-      expect(lineweightReadout.classes()).toContain('font-sans');
-      expect(lineweightReadout.classes()).toContain('tabular-nums');
-      expect(lineweightReadout.classes()).not.toContain('font-mono');
-
-      const rotationReadout = wrapper.findAll('span').find((s) => s.text().trim() === '0°');
-      expect(rotationReadout).toBeDefined();
-      expect(rotationReadout!.classes()).toContain('font-sans');
-      expect(rotationReadout!.classes()).toContain('tabular-nums');
-      expect(rotationReadout!.classes()).not.toContain('font-mono');
-
-      const opacityReadout = wrapper.get('[data-testid="watermark-opacity-readout"]');
-      expect(opacityReadout.text().trim()).toBe('16%');
-      expect(opacityReadout.classes()).toContain('font-sans');
-      expect(opacityReadout.classes()).toContain('tabular-nums');
-      expect(opacityReadout.classes()).not.toContain('font-mono');
-
-      const angleReadout = wrapper.get('[data-testid="watermark-angle-readout"]');
-      expect(angleReadout.text().trim()).toBe('-28°');
-      expect(angleReadout.classes()).toContain('font-sans');
-      expect(angleReadout.classes()).toContain('tabular-nums');
-      expect(angleReadout.classes()).not.toContain('font-mono');
+      // Rotation segmented buttons use font-sans tabular-nums (no font-mono, no duplicate 0° readout)
+      const rot0 = wrapper.get('[data-testid="view-rotation-0"]');
+      expect(rot0.text().trim()).toBe('0°');
+      expect(rot0.classes()).toContain('font-sans');
+      expect(rot0.classes()).toContain('tabular-nums');
+      expect(rot0.classes()).not.toContain('font-mono');
 
       wrapper.unmount();
     });

@@ -1,18 +1,24 @@
 <script setup lang="ts">
 import { CadCamera, type BackgroundTheme } from '@xcad/sdk';
-import { onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { readSemanticTokenColor } from '../search-highlight';
 
 const MINIMAP_WIDTH = 192;
 const MINIMAP_HEIGHT = 144;
 
-const props = defineProps<{
-  visible: boolean;
-  thumbnailUrl: string | null;
-  sceneExtents: readonly [number, number, number, number] | null;
-  cameraViewBounds: readonly [number, number, number, number] | null;
-  theme: BackgroundTheme;
-}>();
+const props = withDefaults(
+  defineProps<{
+    visible: boolean;
+    thumbnailUrl: string | null;
+    sceneExtents: readonly [number, number, number, number] | null;
+    cameraViewBounds: readonly [number, number, number, number] | null;
+    theme: BackgroundTheme;
+    viewRotationDeg?: number;
+  }>(),
+  {
+    viewRotationDeg: 0,
+  },
+);
 
 const emit = defineEmits<{
   navigate: [worldX: number, worldY: number];
@@ -22,10 +28,41 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 let isDragging = false;
 let activePointerId: number | null = null;
 
+const normalizedRotationDeg = computed(() => {
+  const raw = Number.isFinite(props.viewRotationDeg) ? props.viewRotationDeg : 0;
+  return ((raw % 360) + 360) % 360;
+});
+
+const thumbnailTransformStyle = computed<Record<string, string> | undefined>(() => {
+  const deg = normalizedRotationDeg.value;
+  if (deg === 0) return undefined;
+  let scaleRatio = 1;
+  if (deg === 90 || deg === 270) {
+    if (props.sceneExtents) {
+      const cam0 = new CadCamera();
+      cam0.setViewport(MINIMAP_WIDTH, MINIMAP_HEIGHT, 1);
+      cam0.fitExtents(props.sceneExtents, 0.06);
+      const camRot = new CadCamera();
+      camRot.setViewport(MINIMAP_WIDTH, MINIMAP_HEIGHT, 1);
+      camRot.setRotationRad((deg * Math.PI) / 180);
+      camRot.fitExtents(props.sceneExtents, 0.06);
+      if (cam0.scale > 0 && Number.isFinite(camRot.scale / cam0.scale)) {
+        scaleRatio = camRot.scale / cam0.scale;
+      }
+    } else {
+      scaleRatio = MINIMAP_HEIGHT / MINIMAP_WIDTH;
+    }
+  }
+  return {
+    transform: `rotate(${-deg}deg) scale(${scaleRatio.toFixed(6)})`,
+  };
+});
+
 function buildMinimapCamera(width: number, height: number): CadCamera | null {
   if (!props.sceneExtents) return null;
   const cam = new CadCamera();
   cam.setViewport(Math.max(1, width), Math.max(1, height), 1);
+  cam.setRotationRad((normalizedRotationDeg.value * Math.PI) / 180);
   cam.fitExtents(props.sceneExtents, 0.06);
   return cam;
 }
@@ -61,13 +98,19 @@ function drawViewportRect(): void {
   }
 
   const [vMinX, vMinY, vMaxX, vMaxY] = props.cameraViewBounds;
-  const [x0, y0] = thumbCam.worldToScreen(vMinX, vMaxY);
-  const [x1, y1] = thumbCam.worldToScreen(vMaxX, vMinY);
+  const corners: Array<[number, number]> = [
+    thumbCam.worldToScreen(vMinX, vMinY),
+    thumbCam.worldToScreen(vMaxX, vMinY),
+    thumbCam.worldToScreen(vMaxX, vMaxY),
+    thumbCam.worldToScreen(vMinX, vMaxY),
+  ];
+  const xs = corners.map((c) => c[0]);
+  const ys = corners.map((c) => c[1]);
 
-  const minX = Math.max(1, Math.min(cssW - 1, Math.min(x0, x1)));
-  const maxX = Math.max(1, Math.min(cssW - 1, Math.max(x0, x1)));
-  const minY = Math.max(1, Math.min(cssH - 1, Math.min(y0, y1)));
-  const maxY = Math.max(1, Math.min(cssH - 1, Math.max(y0, y1)));
+  const minX = Math.max(1, Math.min(cssW - 1, Math.min(...xs)));
+  const maxX = Math.max(1, Math.min(cssW - 1, Math.max(...xs)));
+  const minY = Math.max(1, Math.min(cssH - 1, Math.min(...ys)));
+  const maxY = Math.max(1, Math.min(cssH - 1, Math.max(...ys)));
 
   const rw = Math.max(6, Math.min(cssW - 2, maxX - minX));
   const rh = Math.max(6, Math.min(cssH - 2, maxY - minY));
@@ -136,7 +179,14 @@ function handlePointerEnd(): void {
 }
 
 watch(
-  () => [props.visible, props.sceneExtents, props.cameraViewBounds, props.theme, props.thumbnailUrl],
+  () => [
+    props.visible,
+    props.sceneExtents,
+    props.cameraViewBounds,
+    props.theme,
+    props.thumbnailUrl,
+    normalizedRotationDeg.value,
+  ],
   () => {
     drawViewportRect();
   },
@@ -160,6 +210,7 @@ onMounted(() => {
         v-if="thumbnailUrl"
         :src="thumbnailUrl"
         alt="全图缩略图"
+        :style="thumbnailTransformStyle"
         class="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
         draggable="false"
       />

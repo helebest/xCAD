@@ -619,12 +619,62 @@ const measureLedgerOpen = makePanelFlag('measure');
 const comparePanelOpen = makePanelFlag('compare');
 const activeTool = ref<ViewerTool>('pan');
 const isFullscreen = ref<boolean>(false);
-const showLineweight = ref<boolean>(true);
+const DISPLAY_SETTINGS_STORAGE_KEY = 'xcad-display-settings-v1';
+
+interface PersistedDisplaySettings {
+  showLineweight: boolean;
+  showMinimap: boolean;
+  showUcsIcon: boolean;
+}
+
+function loadPersistedDisplaySettings(): PersistedDisplaySettings {
+  const defaults: PersistedDisplaySettings = {
+    showLineweight: true,
+    showMinimap: true,
+    showUcsIcon: true,
+  };
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return defaults;
+    const raw = window.localStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      showLineweight:
+        typeof parsed.showLineweight === 'boolean'
+          ? parsed.showLineweight
+          : defaults.showLineweight,
+      showMinimap:
+        typeof parsed.showMinimap === 'boolean' ? parsed.showMinimap : defaults.showMinimap,
+      showUcsIcon:
+        typeof parsed.showUcsIcon === 'boolean' ? parsed.showUcsIcon : defaults.showUcsIcon,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+const initialDisplaySettings = loadPersistedDisplaySettings();
+const showLineweight = ref<boolean>(initialDisplaySettings.showLineweight);
 const lineweightScale = ref<number>(1.0);
 const showText = ref<boolean>(true);
-const showMinimap = ref<boolean>(true);
-const showUcsIcon = ref<boolean>(true);
+const showMinimap = ref<boolean>(initialDisplaySettings.showMinimap);
+const showUcsIcon = ref<boolean>(initialDisplaySettings.showUcsIcon);
 const viewRotationDeg = ref<number>(0);
+const docViewRotationDegMap = new Map<string, number>();
+
+watch([showLineweight, showMinimap, showUcsIcon], ([lw, minimap, ucs]) => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        DISPLAY_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ showLineweight: lw, showMinimap: minimap, showUcsIcon: ucs }),
+      );
+    }
+  } catch {
+    // Ignore storage quota / private-browsing errors cleanly
+  }
+});
 const windowZoomRect = ref<ScreenRect | null>(null);
 const contextMenu = ref<{ open: boolean; x: number; y: number }>({ open: false, x: 0, y: 0 });
 
@@ -5974,19 +6024,6 @@ function setShowLineweight(next: boolean): void {
   }
 }
 
-function handleLineweightScaleInput(factor: number): void {
-  lineweightScale.value = factor;
-  if (viewer && !viewer.isDisposed()) {
-    viewer.setLineweightScale(factor);
-  }
-}
-
-function handleLineweightScaleCommit(): void {
-  if (viewer && !viewer.isDisposed()) {
-    viewer.commitLineweightScale();
-  }
-}
-
 function setShowText(next: boolean): void {
   showText.value = next;
   if (viewer && !viewer.isDisposed()) {
@@ -6008,8 +6045,23 @@ function setShowUcsIcon(next: boolean): void {
 function setViewRotationDeg(deg: number): void {
   const normalized = ((deg % 360) + 360) % 360;
   viewRotationDeg.value = normalized;
+  if (activeDocId.value) {
+    docViewRotationDegMap.set(activeDocId.value, normalized);
+  }
   if (viewer && !viewer.isDisposed()) {
     viewer.setViewRotationRad((normalized * Math.PI) / 180);
+    syncCameraSnapshot();
+  }
+}
+
+function syncViewRotationForDoc(docId: string | null): void {
+  const nextDeg = docId ? (docViewRotationDegMap.get(docId) ?? 0) : 0;
+  if (viewRotationDeg.value !== nextDeg) {
+    viewRotationDeg.value = nextDeg;
+  }
+  const nextRad = (nextDeg * Math.PI) / 180;
+  if (viewer && !viewer.isDisposed() && Math.abs(viewer.getViewRotationRad() - nextRad) > 1e-9) {
+    viewer.setViewRotationRad(nextRad);
   }
 }
 
@@ -8069,6 +8121,9 @@ async function activateDrawingLayout(
   if (!isDocStillOpen()) return false;
 
   if (!forceReload && viewer && !viewer.isDisposed() && loadedSceneKeys.has(sceneKey)) {
+    if (reqId === loadRequestSeq && isDocStillOpen()) {
+      syncViewRotationForDoc(doc.docId);
+    }
     const cached = viewer.switchScene(sceneKey);
     if (cached && reqId === loadRequestSeq && isDocStillOpen()) {
       const committedDoc = resolveLatestRevisionSnapshot(doc);
@@ -8162,7 +8217,12 @@ async function activateDrawingLayout(
       if (reqId !== loadRequestSeq) {
         return false;
       }
+      const prevRotationRad = viewer.getViewRotationRad();
+      syncViewRotationForDoc(doc.docId);
       viewer.switchScene(sceneKey);
+      if (Math.abs(prevRotationRad - viewer.getViewRotationRad()) > 1e-9) {
+        viewer.fitExtents();
+      }
       completedThumbnailScenes.delete(sceneKey);
       evictSearchIndexKey(sceneKey);
       const committedDoc = resolveLatestRevisionSnapshot(doc);
@@ -8198,6 +8258,7 @@ async function activateDrawingLayout(
     activeDocId.value = committedDoc.docId;
     activeLayoutId.value = layout.layoutId;
     docLastLayoutMap.set(doc.docId, layout.layoutId);
+    syncViewRotationForDoc(committedDoc.docId);
     resetSearchForSceneChange();
     if (searchPanelOpen.value) {
       void ensureSearchIndexAndRun();
@@ -8346,6 +8407,7 @@ async function uploadFileBatch(
       } else if (reqId === loadRequestSeq) {
         activeDocId.value = lastDetail.docId;
         activeLayoutId.value = null;
+        syncViewRotationForDoc(lastDetail.docId);
       }
     }
     pendingCompareFileOpen = false;
@@ -8454,6 +8516,7 @@ async function closeDrawing(docId: string): Promise<void> {
   const closingDoc = drawings.value[idx]!;
   drawings.value.splice(idx, 1);
   docLastLayoutMap.delete(docId);
+  docViewRotationDegMap.delete(docId);
 
   const nextThumbs = { ...thumbnailsBySceneKey.value };
   const closedKeys = new Set<string>();
@@ -8646,6 +8709,7 @@ async function closeDrawing(docId: string): Promise<void> {
     }
     activeDocId.value = null;
     activeLayoutId.value = null;
+    syncViewRotationForDoc(null);
     sceneSummary.value = null;
     layers.value = [];
     sceneExtents.value = null;
@@ -12167,6 +12231,7 @@ onUnmounted(() => {
       :compare-panel-open="comparePanelOpen"
       :print-active="printDialogOpen || printCropActive"
       :settings-open="settingsOpen"
+      :has-display-override="hasActiveDrawing && (!showText || viewRotationDeg !== 0)"
       :show-workbench-tools="hasActiveDrawing"
       :enable-legacy-compare="legacyTopbarFeatures.compare"
       :enable-legacy-revision-menu="legacyTopbarFeatures.revisions"
@@ -12421,6 +12486,7 @@ onUnmounted(() => {
       :scene-extents="sceneExtents"
       :camera-view-bounds="cameraViewBounds"
       :theme="resolvedTheme"
+      :view-rotation-deg="viewRotationDeg"
       @navigate="handleMinimapNavigate"
     />
 
@@ -12550,33 +12616,20 @@ onUnmounted(() => {
       :theme-preference="themePreference"
       :resolved-theme="resolvedTheme"
       :show-lineweight="showLineweight"
-      :lineweight-scale="lineweightScale"
       :show-text="showText"
       :show-minimap="showMinimap"
       :show-ucs-icon="showUcsIcon"
       :view-rotation-deg="viewRotationDeg"
       :watermark-enabled="watermarkEnabled"
       :watermark-enforced="watermarkEnforced"
-      :watermark-opacity="watermarkOpacity"
-      :watermark-angle-deg="watermarkAngleDeg"
-      :wasm-handshake="wasmHandshake"
-      :wasm-error="wasmError"
-      :server-health="serverHealth"
-      :server-error="serverError"
-      :webgl-error="webglError"
-      :sdk-version="SDK_VERSION"
       @close="settingsOpen = false"
       @update:theme-preference="setThemePreference"
       @update:show-lineweight="setShowLineweight"
-      @update:lineweight-scale="handleLineweightScaleInput"
-      @commit-lineweight-scale="handleLineweightScaleCommit"
       @update:show-text="setShowText"
       @update:show-minimap="setShowMinimap"
       @update:show-ucs-icon="setShowUcsIcon"
       @update:view-rotation-deg="setViewRotationDeg"
       @update:watermark-enabled="handleSetWatermarkEnabled"
-      @update:watermark-opacity="handleSetWatermarkOpacity"
-      @update:watermark-angle-deg="handleSetWatermarkAngleDeg"
     />
 
     <!-- Native Modal Engineering Print & Export Dialog (M4d: O-02 / O-04 / B-17) -->

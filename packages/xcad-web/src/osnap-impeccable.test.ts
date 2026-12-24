@@ -439,7 +439,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(track.classes()).toContain('h-5');
     expect(track.classes()).toContain('rounded-sm');
     expect(track.classes()).toContain('bg-focus-accent-border');
-    expect(track.classes()).toContain('peer-focus-visible:outline-accent');
+    expect(track.classes()).toContain('peer-focus-visible:outline-focus-accent-border');
     expect(track.classes()).toContain('forced-colors:bg-[Highlight]');
     const thumb = sw.get('[data-switch-thumb="true"]');
     expect(thumb.classes()).toContain('forced-colors:bg-[HighlightText]');

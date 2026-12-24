@@ -2,7 +2,6 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { XCadClient, type DrawingSummaryDto } from '@xcad/sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App, { resolveInitialActiveView } from './App.vue';
-import DisplaySettingsDialog from './components/DisplaySettingsDialog.vue';
 import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import MiddleEllipsisText from './components/MiddleEllipsisText.vue';
@@ -221,18 +220,12 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
   });
 
   describe('Slice 2: Library Topbar 显示设置 & DisplaySettingsPanel dual mode (F9)', () => {
-    it('renames theme section to 外观主题 without subtitle in both full and theme-only modes (and in DisplaySettingsDialog), hides canvas sections in theme-only mode, and layers at z-[35]', () => {
+    it('renames theme section to 外观主题 without subtitle in both full and theme-only modes, hides canvas sections in theme-only mode, and layers at z-[35]', () => {
       const baseProps = {
         open: true,
         themePreference: 'dark' as const,
         resolvedTheme: 'dark' as const,
         showLineweight: true,
-        wasmHandshake: 'XCF1:v1',
-        wasmError: null,
-        serverHealth: null,
-        serverError: null,
-        webglError: null,
-        sdkVersion: '0.1.0',
       };
 
       const fullWrap = mount(DisplaySettingsPanel, {
@@ -265,14 +258,6 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(themeOnlyWrap.find('[data-testid="toggle-watermark"]').exists()).toBe(false);
       expect(themeOnlyWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       themeOnlyWrap.unmount();
-
-      const dialogWrap = mount(DisplaySettingsDialog, {
-        props: baseProps,
-      });
-      const dialogEl = dialogWrap.get('[data-testid="display-settings-dialog"]');
-      expect(dialogEl.text()).toContain('外观主题');
-      expect(dialogEl.text()).not.toContain('界面主题');
-      dialogWrap.unmount();
     });
 
     it('exposes 显示设置 in library and empty workbench as theme-only without calling health diagnostics, transitioning to full mode once a drawing is active', async () => {

@@ -9,7 +9,7 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import DrawingTabStrip from './components/DrawingTabStrip.vue';
-import DisplaySettingsDialog from './components/DisplaySettingsDialog.vue';
+import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import GridOverviewPanel, { type GridOverviewItem } from './components/GridOverviewPanel.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
@@ -178,22 +178,15 @@ describe('M2d GridOverviewPanel (B-02) & DisplaySettingsDialog (B-07/B-10)', () 
     wrapper.unmount();
   });
 
-  it('exposes eye-care gray theme, lineweight scale input/change, showText switch, and showMinimap switch in DisplaySettingsDialog', async () => {
-    const wrapper = mount(DisplaySettingsDialog, {
+  it('exposes eye-care gray theme, showLineweight switch, showText switch, and showMinimap switch in DisplaySettingsPanel', async () => {
+    const wrapper = mount(DisplaySettingsPanel, {
       props: {
         open: true,
         themePreference: 'dark',
         resolvedTheme: 'dark',
         showLineweight: true,
-        lineweightScale: 1.0,
         showText: true,
         showMinimap: true,
-        wasmHandshake: 'XCF1:v1',
-        wasmError: null,
-        serverHealth: { status: 'ok', engine: 'xcad', xcfVersion: 1 },
-        serverError: null,
-        webglError: null,
-        sdkVersion: '0.1.0',
       },
     });
 
@@ -203,14 +196,11 @@ describe('M2d GridOverviewPanel (B-02) & DisplaySettingsDialog (B-07/B-10)', () 
     await grayBtn.trigger('click');
     expect(wrapper.emitted('update:themePreference')?.[0]).toEqual(['gray']);
 
-    // Lineweight scale slider: @input -> update:lineweightScale, @change -> commitLineweightScale
-    expect(wrapper.get('[data-testid="lineweight-scale-readout"]').text()).toBe('1.0x');
-    const slider = wrapper.get('[data-testid="lineweight-scale-slider"]');
-    await slider.setValue('2.2');
-    await slider.trigger('input');
-    await slider.trigger('change');
-    expect(wrapper.emitted('update:lineweightScale')?.at(-1)).toEqual([2.2]);
-    expect(wrapper.emitted('commitLineweightScale')?.length).toBeGreaterThanOrEqual(1);
+    // Show lineweight toggle (replaces removed lineweight-scale-slider)
+    expect(wrapper.find('[data-testid="lineweight-scale-slider"]').exists()).toBe(false);
+    const lwtSwitch = wrapper.get('[data-testid="toggle-lineweight"]');
+    await lwtSwitch.setValue(false);
+    expect(wrapper.emitted('update:showLineweight')?.[0]).toEqual([false]);
 
     // Show text toggle
     const textSwitch = wrapper.get('[data-testid="toggle-show-text"]');

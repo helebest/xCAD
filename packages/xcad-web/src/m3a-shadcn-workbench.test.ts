@@ -437,7 +437,8 @@ describe('M3a Form & Collection primitives (Tabs, ToggleGroup, Select, Input, Ba
       },
     });
     const tgWrap = mount(ToggleHost);
-    expect(tgWrap.get('[data-testid="tg-dark"]').attributes('aria-pressed')).toBe('true');
+    expect(tgWrap.get('[data-testid="tg-dark"]').attributes('role')).toBe('radio');
+    expect(tgWrap.get('[data-testid="tg-dark"]').attributes('aria-checked')).toBe('true');
     await tgWrap.get('[data-testid="tg-light"]').trigger('click');
     expect(onTheme).toHaveBeenCalledWith('light');
     tgWrap.unmount();
