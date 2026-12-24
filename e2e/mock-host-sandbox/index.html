@@ -413,11 +413,21 @@
         throw lastErr || new Error('Conversion submission failed');
       }
 
-      async function syncJobFromOpenApiStatus(jobId, extDataFallback) {
+      async function syncJobFromOpenApiStatus(jobId, deadlineMs, extDataFallback) {
+        var remainingMs = typeof deadlineMs === 'number' ? deadlineMs - Date.now() : 10000;
+        if (remainingMs <= 0) return false;
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = ctrl
+          ? setTimeout(function () {
+              ctrl.abort();
+            }, Math.min(remainingMs, 15000))
+          : null;
         try {
+          var fetchOpts = { cache: 'no-store' };
+          if (ctrl) fetchOpts.signal = ctrl.signal;
           var resp = await fetch(
             XCAD_ORIGIN + '/openapi/v1/conversions/' + encodeURIComponent(jobId),
-            { cache: 'no-store' },
+            fetchOpts,
           );
           if (!resp.ok) return false;
           var job = await resp.json();
@@ -427,14 +437,24 @@
           if (job.extData === undefined && extDataFallback !== undefined) {
             job.extData = extDataFallback;
           }
-          await fetch('/biz-api/webhook/xcad', {
+          var postOpts = {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Xcad-Webhook-Source': 'browser-poll',
+            },
             body: JSON.stringify(job),
-          });
-          return true;
+          };
+          if (ctrl) postOpts.signal = ctrl.signal;
+          var postResp = await fetch('/biz-api/webhook/xcad', postOpts);
+          await postResp.text();
+          return postResp.ok;
         } catch (_pollErr) {
           return false;
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
         }
       }
 
@@ -583,8 +603,8 @@
           var deadline = Date.now() + 120000;
           var switchPollTicks = 0;
           while (Date.now() < deadline) {
-            if (usedPollingOnly || switchPollTicks >= 3) {
-              await syncJobFromOpenApiStatus(jobId, extDataPayload);
+            if (usedPollingOnly || switchPollTicks >= 16) {
+              await syncJobFromOpenApiStatus(jobId, deadline, extDataPayload);
             }
             switchPollTicks += 1;
             await refreshDrawings();
@@ -726,8 +746,8 @@
           var deadline = Date.now() + 120000;
           var uploadPollTicks = 0;
           while (Date.now() < deadline) {
-            if (usedPollingOnly || uploadPollTicks >= 3) {
-              await syncJobFromOpenApiStatus(jobId);
+            if (usedPollingOnly || uploadPollTicks >= 16) {
+              await syncJobFromOpenApiStatus(jobId, deadline);
             }
             uploadPollTicks += 1;
             await refreshDrawings();

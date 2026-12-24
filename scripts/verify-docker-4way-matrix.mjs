@@ -188,34 +188,57 @@ async function verifyDwgConversionAndStream({
     }
   }
 
-  // Wait for real push webhook delivery on mock-host AND verify .xcf 206 Range + 200 stream proxy
+  // Wait for real server-push webhook delivery on mock-host AND verify both .xcf 206 Range + 200 stream proxy modes
   const deadline = Date.now() + 20_000;
   let drawing = null;
-  let webhookCount = 0;
+  let pushWebhookCount = 0;
   while (Date.now() < deadline) {
     const stateRes = await fetch(`${browserMockOrigin}/biz-api/drawings`);
     const stateJson = await stateRes.json();
-    webhookCount = Array.isArray(stateJson.webhookEvents) ? stateJson.webhookEvents.length : 0;
-    if (webhookCount > 0 && Array.isArray(stateJson.drawings) && stateJson.drawings.length > 0) {
+    const events = Array.isArray(stateJson.webhookEvents) ? stateJson.webhookEvents : [];
+    const pushEvents = events.filter((ev) => ev && ev._deliverySource === 'server-push');
+    pushWebhookCount = pushEvents.length;
+    if (pushWebhookCount > 0 && Array.isArray(stateJson.drawings) && stateJson.drawings.length > 0) {
       drawing = stateJson.drawings[0];
       break;
     }
     await new Promise((r) => setTimeout(r, 200));
   }
   if (!drawing || !Array.isArray(drawing.layouts) || drawing.layouts.length === 0) {
-    throw new Error(`[${label}] webhook did not populate drawings on mock-host (${browserMockOrigin})`);
+    throw new Error(
+      `[${label}] real server-push webhook did not populate drawings on mock-host (${browserMockOrigin}); pushWebhooks=${pushWebhookCount}`,
+    );
   }
 
   const fileUrl = `${browserMockOrigin}${drawing.layouts[0].fileUrl}`;
   const rangeRes = await fetch(fileUrl, { headers: { Range: 'bytes=0-3' } });
-  if (rangeRes.status !== 206 && rangeRes.status !== 200) {
-    throw new Error(`[${label}] expected 206/200 on .xcf Range fetch, got ${rangeRes.status}`);
+  if (rangeRes.status !== 206) {
+    throw new Error(`[${label}] expected 206 Partial Content on .xcf Range fetch, got ${rangeRes.status}`);
   }
-  const magic = Buffer.from(await rangeRes.arrayBuffer()).subarray(0, 4).toString('ascii');
+  const contentRange = rangeRes.headers.get('content-range') || '';
+  if (!/^bytes 0-3\/\d+$/.test(contentRange)) {
+    throw new Error(`[${label}] expected Content-Range "bytes 0-3/<total>", got "${contentRange}"`);
+  }
+  const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+  if (rangeBuf.byteLength !== 4) {
+    throw new Error(`[${label}] expected 4-byte Range slice, got ${rangeBuf.byteLength} bytes`);
+  }
+  const magic = rangeBuf.toString('ascii');
   if (magic !== 'XCF1') {
-    throw new Error(`[${label}] expected XCF1 magic from ${fileUrl}, got "${magic}"`);
+    throw new Error(`[${label}] expected XCF1 magic from Range ${fileUrl}, got "${magic}"`);
   }
-  console.log(`[PASS] ${label} (webhooks=${webhookCount}, xcfMagic=${magic})`);
+
+  const streamRes = await fetch(fileUrl);
+  if (streamRes.status !== 200) {
+    throw new Error(`[${label}] expected 200 OK on full .xcf stream fetch, got ${streamRes.status}`);
+  }
+  const streamBuf = Buffer.from(await streamRes.arrayBuffer());
+  if (streamBuf.byteLength <= 4 || streamBuf.subarray(0, 4).toString('ascii') !== 'XCF1') {
+    throw new Error(`[${label}] invalid full .xcf stream payload (${streamBuf.byteLength} bytes)`);
+  }
+  console.log(
+    `[PASS] ${label} (pushWebhooks=${pushWebhookCount}, range=206, streamBytes=${streamBuf.byteLength}, xcfMagic=${magic})`,
+  );
 }
 
 async function main() {

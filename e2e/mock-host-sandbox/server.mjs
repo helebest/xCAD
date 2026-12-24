@@ -10,7 +10,7 @@ const INDEX_HTML_PATH = path.join(__dirname, 'index.html');
 
 function parseCliArgs(argv) {
   let port = Number(process.env.XCAD_MOCK_HOST_PORT || 8095);
-  let bindHost = String(process.env.XCAD_MOCK_HOST_BIND || '0.0.0.0').trim() || '0.0.0.0';
+  let bindHost = String(process.env.XCAD_MOCK_HOST_BIND || '127.0.0.1').trim() || '127.0.0.1';
   let xcadOrigin = String(process.env.XCAD_SERVER_ORIGIN || 'http://127.0.0.1:8090').replace(/\/+$/, '');
   let xcadInternalOrigin = String(process.env.XCAD_INTERNAL_ORIGIN || '').replace(/\/+$/, '');
   let webhookOrigin = String(process.env.XCAD_WEBHOOK_ORIGIN || '').replace(/\/+$/, '');
@@ -96,6 +96,7 @@ export function createMockHostSandbox(options = {}) {
   const xcfUpstreams = new Map();
   const sourceBlobs = new Map();
   const annotations = new Map();
+  const ingestedJobIds = new Set();
   const webhookEvents = [];
   let failNextSave = false;
   let annSeq = 0;
@@ -111,7 +112,7 @@ export function createMockHostSandbox(options = {}) {
         res.writeHead(204, {
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Content-Type, Range, Authorization',
+          'Access-Control-Allow-Headers': 'Content-Type, Range, Authorization, X-Xcad-Webhook-Source',
         });
         res.end();
         return;
@@ -148,6 +149,7 @@ export function createMockHostSandbox(options = {}) {
           xcfUpstreams.clear();
           sourceBlobs.clear();
           annotations.clear();
+          ingestedJobIds.clear();
           webhookEvents.length = 0;
           failNextSave = false;
           annSeq = 0;
@@ -164,9 +166,20 @@ export function createMockHostSandbox(options = {}) {
       if (method === 'POST' && pathname === '/biz-api/webhook/xcad') {
         const raw = await readBodyBuffer(req, 4 * 1024 * 1024);
         const payload = JSON.parse(raw.toString('utf8') || '{}');
-        webhookEvents.push(payload);
-
+        const deliverySource =
+          req.headers['x-xcad-webhook-source'] === 'browser-poll' ? 'browser-poll' : 'server-push';
         const jobId = String(payload.jobId || payload.fileId || `job-${++fileSeq}`);
+        const isDuplicateJob = ingestedJobIds.has(jobId);
+        webhookEvents.push({
+          ...payload,
+          _deliverySource: deliverySource,
+          _duplicate: isDuplicateJob,
+        });
+        if (isDuplicateJob) {
+          sendJson(res, 200, { ok: true, fileId: jobId, duplicate: true });
+          return;
+        }
+        ingestedJobIds.add(jobId);
         const layoutsOut = [];
         const rawLayouts = Array.isArray(payload.artifacts) && payload.artifacts.length > 0
           ? payload.artifacts

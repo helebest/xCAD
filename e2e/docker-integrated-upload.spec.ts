@@ -109,8 +109,11 @@ async function stopChild(proc: ChildProcess | null, dataDir: string): Promise<vo
   }
 }
 
-test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated upload & webhook regression', () => {
-  test('covers all 4 deployment topologies (HostxHost, DockerxHost, HostxDocker, DockerxDocker) with real DWG & multi-layout DXF', async ({
+// Host-level cross-platform Playwright WebGL2 E2E coverage for the 4 front-channel / back-channel
+// origin-routing & SSRF-fallback modes (real Linux Docker container network namespace coverage runs
+// in `scripts/verify-docker-4way-matrix.mjs`).
+test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (host-level E2E)', () => {
+  test('covers strict SSRF polling fallback + 3 split front-channel/back-channel webhook & .xcf proxy routing modes with real DWG & multi-layout DXF', async ({
     page,
   }) => {
     const bin = resolveServerBinary();
@@ -182,9 +185,9 @@ test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated
     }
 
     // =========================================================================
-    // Case 2: Docker xcad-server x Host mock-host
-    // Browser accesses Host mock-host at 127.0.0.1:<mockPort> and Docker xcad at 127.0.0.1:<apiPort>,
-    // while Docker xcad calls back to Host mock-host via distinct bridge authority (`localhost:<mockPort>`).
+    // Case 2: Split webhook authority (models Docker xcad-server -> Host mock-host webhookOrigin routing)
+    // Browser accesses mock-host at 127.0.0.1:<mockPort> and xcad-server at 127.0.0.1:<apiPort>,
+    // while xcad-server delivers webhooks via distinct authority (`localhost:<mockPort>`).
     // =========================================================================
     {
       const mockPort = await getFreePort();
@@ -232,10 +235,11 @@ test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated
         await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
 
         const stateJson = (await (await fetch(`${browserMockOrigin}/biz-api/drawings`)).json()) as {
-          webhookEvents: Array<{ status?: string }>;
+          webhookEvents: Array<{ status?: string; _deliverySource?: string }>;
         };
         expect(stateJson.webhookEvents.length).toBe(1);
         expect(stateJson.webhookEvents[0]?.status).toBe('succeeded');
+        expect(stateJson.webhookEvents[0]?._deliverySource).toBe('server-push');
       } finally {
         await sandbox.stop();
         await stopChild(proc, dataDir);
@@ -243,10 +247,9 @@ test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated
     }
 
     // =========================================================================
-    // Case 3: Host xcad-server x Docker mock-host
-    // Browser front-channel uses `xcadOrigin = 127.0.0.1:<apiPort>`, while containerized mock-host
-    // back-channel fetches `.xcf` artifacts via separate `xcadInternalOrigin = localhost:<apiPort>`
-    // (because container loopback 127.0.0.1:<apiPort> inside mock-host container is unreachable).
+    // Case 3: Split .xcf proxy authority (models Host xcad-server <- containerized mock-host xcadInternalOrigin routing)
+    // Browser front-channel uses `xcadOrigin = 127.0.0.1:<apiPort>`, while mock-host server-side
+    // back-channel fetches `.xcf` artifacts via separate `xcadInternalOrigin = localhost:<apiPort>`.
     // =========================================================================
     {
       const mockPort = await getFreePort();
@@ -295,10 +298,11 @@ test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated
         await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
 
         const stateJson = (await (await fetch(`${browserMockOrigin}/biz-api/drawings`)).json()) as {
-          webhookEvents: Array<{ status?: string }>;
+          webhookEvents: Array<{ status?: string; _deliverySource?: string }>;
         };
         expect(stateJson.webhookEvents.length).toBe(1);
         expect(stateJson.webhookEvents[0]?.status).toBe('succeeded');
+        expect(stateJson.webhookEvents[0]?._deliverySource).toBe('server-push');
       } finally {
         await sandbox.stop();
         await stopChild(proc, dataDir);
@@ -306,9 +310,9 @@ test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated
     }
 
     // =========================================================================
-    // Case 4: Docker xcad-server x Docker mock-host (4-origin split: front-channel vs container DNS back-channel)
-    // Browser front-channel uses `127.0.0.1:<apiPort>` & `127.0.0.1:<mockPort>`, while container-to-container
-    // back-channel uses completely distinct authorities for BOTH `webhookOrigin` AND `xcadInternalOrigin`.
+    // Case 4: 4-origin split (models front-channel vs internal service-DNS back-channel for both directions)
+    // Browser front-channel uses `127.0.0.1:<apiPort>` & `127.0.0.1:<mockPort>`, while server-to-server
+    // back-channel uses distinct authorities for BOTH `webhookOrigin` AND `xcadInternalOrigin`.
     // =========================================================================
     {
       const mockPort = await getFreePort();
@@ -359,10 +363,11 @@ test.describe('EI-16: 2x2 (Host / Docker) x (xcad-server / mock-host) integrated
         await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
 
         const stateJson = (await (await fetch(`${browserMockOrigin}/biz-api/drawings`)).json()) as {
-          webhookEvents: Array<{ status?: string }>;
+          webhookEvents: Array<{ status?: string; _deliverySource?: string }>;
         };
         expect(stateJson.webhookEvents.length).toBe(1);
         expect(stateJson.webhookEvents[0]?.status).toBe('succeeded');
+        expect(stateJson.webhookEvents[0]?._deliverySource).toBe('server-push');
       } finally {
         await sandbox.stop();
         await stopChild(proc, dataDir);
