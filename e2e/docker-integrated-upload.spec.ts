@@ -113,15 +113,10 @@ async function stopChild(proc: ChildProcess | null, dataDir: string): Promise<vo
 // origin-routing & SSRF-fallback modes (real Linux Docker container network namespace coverage runs
 // in `scripts/verify-docker-4way-matrix.mjs`).
 test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (host-level E2E)', () => {
-  test('covers strict SSRF polling fallback + 3 split front-channel/back-channel webhook & .xcf proxy routing modes with real DWG & multi-layout DXF', async ({
+  test('[1/4] strict SSRF polling fallback + multi-layout on-demand conversion', async ({
     page,
   }) => {
     const bin = resolveServerBinary();
-    const dwgBuffer = fs.readFileSync(SAMPLE_DWG_PATH);
-
-    // =========================================================================
-    // Case 1: Host xcad-server x Host mock-host (strict SSRF fallback + multi-layout switch)
-    // =========================================================================
     {
       const mockPort = await getFreePort();
       const mockOrigin = `http://127.0.0.1:${mockPort}`;
@@ -141,7 +136,7 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
           XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY: '0',
           XCAD_OPENAPI_ALLOWED_HOSTS: '',
         },
-        stdio: 'pipe',
+        stdio: 'ignore',
       });
       const sandbox = createMockHostSandbox({ xcadOrigin: apiOrigin, autoRenderLatest: true });
       await sandbox.start(mockPort, '127.0.0.1');
@@ -183,12 +178,13 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
         await stopChild(proc, dataDir);
       }
     }
+  });
 
-    // =========================================================================
-    // Case 2: Split webhook authority (models Docker xcad-server -> Host mock-host webhookOrigin routing)
-    // Browser accesses mock-host at 127.0.0.1:<mockPort> and xcad-server at 127.0.0.1:<apiPort>,
-    // while xcad-server delivers webhooks via distinct authority (`localhost:<mockPort>`).
-    // =========================================================================
+  test('[2/4] split webhook authority (webhookOrigin separate from browser front-channel)', async ({
+    page,
+  }) => {
+    const bin = resolveServerBinary();
+    const dwgBuffer = fs.readFileSync(SAMPLE_DWG_PATH);
     {
       const mockPort = await getFreePort();
       const browserMockOrigin = `http://127.0.0.1:${mockPort}`;
@@ -209,7 +205,7 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
           XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY: '0',
           XCAD_OPENAPI_ALLOWED_HOSTS: `localhost:${mockPort}`,
         },
-        stdio: 'pipe',
+        stdio: 'ignore',
       });
       const sandbox = createMockHostSandbox({
         xcadOrigin: browserApiOrigin,
@@ -245,12 +241,13 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
         await stopChild(proc, dataDir);
       }
     }
+  });
 
-    // =========================================================================
-    // Case 3: Split .xcf proxy authority (models Host xcad-server <- containerized mock-host xcadInternalOrigin routing)
-    // Browser front-channel uses `xcadOrigin = 127.0.0.1:<apiPort>`, while mock-host server-side
-    // back-channel fetches `.xcf` artifacts via separate `xcadInternalOrigin = localhost:<apiPort>`.
-    // =========================================================================
+  test('[3/4] split .xcf proxy authority (xcadInternalOrigin separate from browser front-channel)', async ({
+    page,
+  }) => {
+    const bin = resolveServerBinary();
+    const dwgBuffer = fs.readFileSync(SAMPLE_DWG_PATH);
     {
       const mockPort = await getFreePort();
       const browserMockOrigin = `http://127.0.0.1:${mockPort}`;
@@ -272,7 +269,7 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
           XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY: '0',
           XCAD_OPENAPI_ALLOWED_HOSTS: `127.0.0.1:${mockPort}`,
         },
-        stdio: 'pipe',
+        stdio: 'ignore',
       });
       const sandbox = createMockHostSandbox({
         xcadOrigin: browserApiOrigin,
@@ -308,12 +305,13 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
         await stopChild(proc, dataDir);
       }
     }
+  });
 
-    // =========================================================================
-    // Case 4: 4-origin split (models front-channel vs internal service-DNS back-channel for both directions)
-    // Browser front-channel uses `127.0.0.1:<apiPort>` & `127.0.0.1:<mockPort>`, while server-to-server
-    // back-channel uses distinct authorities for BOTH `webhookOrigin` AND `xcadInternalOrigin`.
-    // =========================================================================
+  test('[4/4] 4-origin split (distinct front-channel vs internal service-DNS back-channel for both directions)', async ({
+    page,
+  }) => {
+    const bin = resolveServerBinary();
+    const dwgBuffer = fs.readFileSync(SAMPLE_DWG_PATH);
     {
       const mockPort = await getFreePort();
       const browserMockOrigin = `http://127.0.0.1:${mockPort}`;
@@ -336,7 +334,7 @@ test.describe('EI-16: Integrated upload origin-routing & SSRF-fallback matrix (h
           XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY: '0',
           XCAD_OPENAPI_ALLOWED_HOSTS: `localhost:${mockPort}`,
         },
-        stdio: 'pipe',
+        stdio: 'ignore',
       });
       const sandbox = createMockHostSandbox({
         xcadOrigin: browserApiOrigin,

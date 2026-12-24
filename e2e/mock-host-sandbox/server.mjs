@@ -579,7 +579,12 @@ export function createMockHostSandbox(options = {}) {
       });
     },
     stop() {
-      return new Promise((resolve) => server.close(() => resolve()));
+      return new Promise((resolve) => {
+        server.close(() => resolve());
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
+      });
     },
   };
 }
