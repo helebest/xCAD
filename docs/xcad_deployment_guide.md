@@ -142,6 +142,7 @@ node scripts/bump-version.mjs --check --require-tag
 ```
 
 - **版本与 Git Tag 绑定**：若 `HEAD` 存在 `v*` Tag（或启用 `--require-tag`），去掉 `v` 前缀后的版本号必须与代码版本号完全一致，否则立即阻断构建。
+- **GitHub Release Tag 自动发版流水线**：向 GitHub 推送 `v<X.Y.Z>` Tag（如 `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`）会自动触发 `.github/workflows/release.yml`，在三台原生架构 Runner（`ubuntu-latest`、`ubuntu-24.04-arm`、`windows-latest`）上并行编译并通过独立冒烟探活后，将 `linux-x86_64`、`linux-arm64`、`windows-x86_64` 三份正式发行包、`amd64`/`arm64` 两份离线 Docker 部署包以及汇总 `SHA256SUMS.txt` 自动挂载到对应的 GitHub Release（全程不推送任何公共镜像仓库）。
 - **日常试打包溯源**：未打 Tag 的提交也可正常本地试打包，构建脚本会自动将精确 Commit SHA 写入 `BUILD_INFO.json` 与二进制编译期变量 `XCAD_GIT_SHA`。
 - **现场核验版本**：在目标服务器执行 `./xcad-server --version`（Windows 为 `.\xcad-server.exe --version`），输出格式示例：`xcad-server 0.1.0 (57998fc)`。
 
