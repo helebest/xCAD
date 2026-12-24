@@ -46,12 +46,11 @@ jobs:
       - name: Verify release tag & workspace version parity
         shell: bash
         env:
-          GITHUB_REF_TYPE: tag
-          GITHUB_REF_NAME: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-            echo "ERROR: Release tag '${GITHUB_REF_NAME}' must match SemVer v<MAJOR>.<MINOR>.<PATCH>" >&2
+          if [[ ! "${XCAD_RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "ERROR: Release tag '${XCAD_RELEASE_TAG}' must match SemVer v<MAJOR>.<MINOR>.<PATCH>" >&2
             exit 1
           fi
           node scripts/bump-version.mjs --check --require-tag
@@ -135,8 +134,7 @@ jobs:
       - name: Package native host release bundle (${{ matrix.target }})
         shell: bash
         env:
-          GITHUB_REF_TYPE: tag
-          GITHUB_REF_NAME: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
         run: node scripts/package-release.mjs --target host --require-tag
 
       - name: Smoke-test detached Linux release archive
@@ -234,8 +232,7 @@ jobs:
         if: matrix.docker_arch != ''
         shell: bash
         env:
-          GITHUB_REF_TYPE: tag
-          GITHUB_REF_NAME: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
         run: |
           set -euo pipefail
           node scripts/package-docker-offline.mjs --arch "${{ matrix.docker_arch }}" --require-tag
@@ -266,8 +263,7 @@ jobs:
       - name: Verify release tag & workspace version parity
         shell: bash
         env:
-          GITHUB_REF_TYPE: tag
-          GITHUB_REF_NAME: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
+          XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
         run: node scripts/bump-version.mjs --check --require-tag
 
       - name: Download all matrix release archives
@@ -332,10 +328,28 @@ jobs:
             process.stdout.write(lines.join("\n"));
           ')"
 
+          TAG_NO_BUILD="${TAG%%+*}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; uploading assets with --clobber..."
-            gh release upload "${TAG}" dist-release/* --clobber
-          elif [[ "${TAG}" == *-* ]]; then
+            IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq .isDraft)"
+            if [ "${IS_DRAFT}" = "true" ]; then
+              echo "ERROR: Release ${TAG} exists as an unpublished draft; publish or delete the draft before re-running." >&2
+              exit 1
+            fi
+            EXISTING_ASSETS="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+            MISSING_FILES=()
+            for asset in dist-release/*; do
+              base="$(basename "${asset}")"
+              if ! printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "${base}"; then
+                MISSING_FILES+=("${asset}")
+              fi
+            done
+            if [ "${#MISSING_FILES[@]}" -gt 0 ]; then
+              echo "Uploading ${#MISSING_FILES[@]} missing asset(s) to existing release ${TAG} without clobbering published files..."
+              gh release upload "${TAG}" "${MISSING_FILES[@]}"
+            else
+              echo "Release ${TAG} already contains all expected published assets; preserving immutable assets."
+            fi
+          elif [[ "${TAG_NO_BUILD}" == *-* ]]; then
             gh release create "${TAG}" dist-release/* \
               --verify-tag \
               --title "xCAD ${TAG}" \

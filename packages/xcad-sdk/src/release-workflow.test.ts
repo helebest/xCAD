@@ -10,8 +10,14 @@ describe('GitHub Release Tag automated packaging workflow (.github/workflows/rel
     expect(fs.existsSync(RELEASE_WORKFLOW_PATH)).toBe(true);
     const raw = fs.readFileSync(RELEASE_WORKFLOW_PATH, 'utf8');
 
-    // Must be LF-clean
+    // Must be LF-clean and protected by .gitattributes eol=lf on Windows checkouts
+    const gitattributes = fs.readFileSync(path.join(REPO_ROOT, '.gitattributes'), 'utf8');
+    expect(gitattributes).toContain('.github/workflows/*.yml text eol=lf');
     expect(raw.includes('\r\n')).toBe(false);
+
+    // Non-reserved tag variable for workflow_dispatch + push
+    expect(raw).toContain('XCAD_RELEASE_TAG');
+    expect(raw).not.toContain('GITHUB_REF_NAME:');
 
     // Tag push + manual dispatch triggers
     expect(raw).toContain('tags:');
