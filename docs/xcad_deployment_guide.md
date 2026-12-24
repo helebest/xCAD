@@ -521,7 +521,7 @@ v2.<hex_claims_json>.<exp_unix_secs>.<hex_mac>
 - `role_label` 可选：仅用于 `@xcad/web` 顶栏身份胶囊展示，不参与服务端鉴权判定。
 - 业务后端也可用持有未限定范围 `system:admin` 的管理 Token 调用 `POST /openapi/v1/sessions/token` 签发短期子令牌（子令牌不可提权且永不授予 `system:admin`）。若前端需访问受保护的**受信任** `.xcf` URL，可在调用 `sdk.render(url)` 前通过 `sdk.setAccessToken(token)` 注入（注意：`sdk.render()` 会向所有字符串 URL 自动附带该 `Authorization: Bearer` 头；若渲染外部/第三方存储 URL，切勿调用 `setAccessToken`，应先单独拉取字节后向 `sdk.render(...)` 传入 `ArrayBuffer`/`Uint8Array`/`Blob`）；`iframe` 场景下则通过 `XCadEmbedBridge` `postMessage` 动态注入。详细接口规范参见 [xCAD 外部系统集成技术规范](./xcad_external_integration_spec.md)。
 
-#### `8+1` 原子 `Capability` 完整参考表
+#### 权限能力清单（`Capability` 参考表）
 
 | 能力名称 | 所属分组 | 授权范围 |
 | :--- | :--- | :--- |
@@ -554,7 +554,7 @@ sequenceDiagram
     U->>IAM: 企业统一身份认证
     IAM-->>U: 302 回调 GET /api/v1/auth/sso/callback?code=...&state=...
     S->>IAM: 后端 TLS 直连 Token (+ UserInfo) 端点换取 Claims
-    Note over S: 按 .env 规则映射纯 8+1 Capability 并签发 v2. Token
+    Note over S: 按 .env 规则映射权限能力清单并签发 v2. Token
     S-->>U: 302 回跳 /?docId=doc_1#xcad_token=<v2_token>
   else 模式二：轻量外部 SSO 桥接 (XCAD_SSO_LOGIN_URL)
     U->>IAM: 前端存 sessionStorage state，跳转 XCAD_SSO_LOGIN_URL?redirect_uri=...&state=...
