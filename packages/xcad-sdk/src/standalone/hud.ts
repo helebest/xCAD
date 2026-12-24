@@ -5,13 +5,15 @@ import type {
   MarkupTextBorderStyle,
   StampPresetId,
 } from '../markup/types.js';
+import type { XCadViewer } from '../viewer.js';
 import { buildStampGrid } from './annotation-popovers.js';
 import {
   SDK_ANNOTATION_COLORS,
   SDK_ANNOTATION_LINE_WIDTHS,
+  type XCadAnnotationsEngine,
   isStageActiveForDoc,
 } from './annotations-engine.js';
-import { createRemixIconSvg, type RemixIconName } from './icons.js';
+import { REMIX_ICON_PATHS, createRemixIconSvg, type RemixIconName } from './icons.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type {
   XCadBackgroundMode,
@@ -26,26 +28,14 @@ import type {
 
 export interface HudCallbacks {
   _onPan(): void;
-  _onFit(): void;
-  _onToggleWindowZoom(): boolean;
   _onFullscreen(): void;
   _onCycleBackground(): XCadBackgroundMode;
   _onSelectMeasureTool(tool: XCadMeasureToolKind | null): void;
   _onSetProportion(value: number): number;
   _onToggleAnnotationsVisible(): boolean;
-  _onSelectAnnotationTool(kind: MarkupKind | null): void;
-  _onSelectAnnotationColor(color: string): void;
-  _onSelectAnnotationLineWidth(px: number): void;
-  _onSelectReviewShape?(shape: MarkupReviewRegionShape): void;
-  _onSelectReviewBorder?(style: MarkupTextBorderStyle): void;
-  _onSelectStampPreset?(data: XCadStampData): void;
-  _getStampCatalog?(): readonly XCadStampCatalogItem[];
   _onScreenshot(): void;
-  _onPrint(): void;
   _onSearchText(query: string): Promise<TextSearchMatch[]>;
-  _onFlyToSearchMatch(match: TextSearchMatch): void;
   _onAddBookmark(): { name: string; centerX: number; centerY: number; scale: number };
-  _onGotoBookmark(bm: { centerX: number; centerY: number; scale: number }): void;
   _onToggleLayer(layerId: number, visible: boolean): void;
   _onToggleAllLayers(visible: boolean): void;
   _onSelectLayout(layout: XCadLayoutInfo): void;
@@ -59,6 +49,8 @@ export interface HudConfig {
   _isHideMarks: boolean;
   _isHideToolbar: boolean;
   _getProportion: () => number;
+  _viewer: XCadViewer;
+  _ann: XCadAnnotationsEngine;
   _callbacks: HudCallbacks;
 }
 
@@ -95,6 +87,19 @@ export function createDomEl<K extends keyof HTMLElementTagNameMap>(
     }
   }
   return node;
+}
+
+export function createDomBtn(
+  doc: Document,
+  className: string,
+  attrs: Record<string, string> | undefined,
+  children: readonly DomChild[],
+  onClick: (ev: MouseEvent) => void,
+): HTMLButtonElement {
+  const btn = createDomEl(doc, 'button', className, attrs, children);
+  btn.type = 'button';
+  btn.addEventListener('click', onClick);
+  return btn;
 }
 
 function clearElement(node: HTMLElement): void {
@@ -281,10 +286,7 @@ export class XCadSdkHud {
     children: readonly DomChild[],
     onClick: () => void,
   ): HTMLButtonElement {
-    const button = this._el('button', className, attrs, children);
-    button.type = 'button';
-    button.addEventListener('click', onClick);
-    return button;
+    return createDomBtn(this._doc, className, attrs, children, onClick);
   }
 
   private _radioBtn(
@@ -321,8 +323,11 @@ export class XCadSdkHud {
       [this._icon(iconName), label],
       () => {
         if (this._disposed) return;
+        if (command === 'fullscreen' || command === 'fit' || command === 'bgColor') {
+          button.blur?.();
+        }
         this._config._callbacks._onCommandTrigger(group, command);
-        onClick();
+        if (!this._disposed) onClick();
       },
     );
     button.title = title;
@@ -381,14 +386,16 @@ export class XCadSdkHud {
     pushIfVisible(viewportBtns, 'viewport', 'fullscreen', 'fullscreen', s.fullscreen, () =>
       cb._onFullscreen(),
     );
-    pushIfVisible(viewportBtns, 'viewport', 'fit', 'fit', s.fit, () => cb._onFit());
+    pushIfVisible(viewportBtns, 'viewport', 'fit', 'fit', s.fit, () => this._config._viewer.fitExtents());
     pushIfVisible(viewportBtns, 'viewport', 'zoomWindow', 'zoomWindow', s.zoomWindow, () => {
       if (this._activeMeasureTool !== null) this._setActiveMeasureTool(null);
       if (this._activeAnnotationTool !== null) this._setActiveAnnotationTool(null);
       if (this._activePopover === 'measures' || this._activePopover === 'annotations') {
         this._closePopover();
       }
-      this._windowZoomActive = cb._onToggleWindowZoom();
+      const next = this._config._viewer.getTool() === 'zoom-window' ? 'pan' : 'zoom-window';
+      this._config._viewer.setTool(next);
+      this._windowZoomActive = next === 'zoom-window';
       this._syncActiveStates();
     });
     this._appendRailGroup(rail, viewportBtns, 'viewport');
@@ -434,9 +441,7 @@ export class XCadSdkHud {
                 : s.bgGray;
           bgBtn.title = `${s.bgColor}: ${modeLabel}`;
           bgBtn.setAttribute('data-xcad-bg-mode', this._bgMode);
-          clearElement(bgBtn);
-          bgBtn.appendChild(this._icon(themeModeIcon(this._bgMode)));
-          bgBtn.appendChild(this._el('span', undefined, [s.bgColor]));
+          bgBtn.children[0]?.children[0]?.setAttribute('d', REMIX_ICON_PATHS[themeModeIcon(this._bgMode)]);
         },
       );
       bgBtn.setAttribute('data-xcad-bg-mode', this._bgMode);
@@ -515,7 +520,7 @@ export class XCadSdkHud {
     if (this._activeAnnotationTool !== null) {
       this._activeAnnotationTool = null;
       this._selectedStampId = null;
-      this._config._callbacks._onSelectAnnotationTool(null);
+      this._config._ann.setActiveTool(null);
     }
   }
 
@@ -614,10 +619,10 @@ export class XCadSdkHud {
     if (!this._stampPickerOpen || this._activePopover !== 'annotations' || this._config._isHideToolbar) {
       return;
     }
-    const { _strings: s, _callbacks: cb } = this._config;
-    const grid = buildStampGrid(this._doc, cb._getStampCatalog?.(), this._selectedStampId, (data) => {
+    const { _strings: s, _ann: ann } = this._config;
+    const grid = buildStampGrid(this._doc, ann.stampHooks.catalog ?? [], this._selectedStampId, (data) => {
       this._selectedStampId = data.stampPreset ?? null;
-      cb._onSelectStampPreset?.(data);
+      ann.setSelectedStamp(data);
       this._renderStampPopover();
     });
     const header = this._buildPopoverHeader(s.annStampTitle, 'stamp', 'close', () =>
@@ -670,6 +675,22 @@ export class XCadSdkHud {
     }
   }
 
+  _setFullscreen(active: boolean): void {
+    const btn = this._buttonRefs.get('viewport:fullscreen');
+    if (!btn) return;
+    const s = this._config._strings;
+    const tip = active ? s.exitFullscreen : s.fullscreen;
+    btn.setAttribute('data-xcad-fullscreen', active ? '1' : '0');
+    btn.setAttribute('aria-label', tip);
+    btn.title = tip;
+    btn.classList.remove('is-active');
+    btn.children[0]?.children[0]?.setAttribute(
+      'd',
+      REMIX_ICON_PATHS[active ? 'fullscreenExit' : 'fullscreen'],
+    );
+    btn.blur?.();
+  }
+
   _setWindowZoomActive(active: boolean): void {
     this._windowZoomActive = active;
     this._syncActiveStates();
@@ -697,7 +718,7 @@ export class XCadSdkHud {
       this._windowZoomActive = false;
       this._clearMeasureState(true);
     }
-    this._config._callbacks._onSelectAnnotationTool(kind);
+    this._config._ann.setActiveTool(kind);
     this._refreshIfOpen('annotations');
   }
 
@@ -986,7 +1007,7 @@ export class XCadSdkHud {
               [dot],
               () => {
                 this._activeAnnotationColor = colorKey;
-                cb._onSelectAnnotationColor(colorKey);
+                this._config._ann.setColor(colorKey);
                 this._renderPopover('annotations');
               },
             ),
@@ -1005,7 +1026,7 @@ export class XCadSdkHud {
               [`${px}px`],
               () => {
                 this._activeLineWidth = px;
-                cb._onSelectAnnotationLineWidth(px);
+                this._config._ann.setLineWidth(px);
                 this._renderPopover('annotations');
               },
             ),
@@ -1026,7 +1047,7 @@ export class XCadSdkHud {
               [this._icon(iconName, iconClass), s.annReviewShapes[shapeId] ?? shapeId],
               () => {
                 this._reviewShape = shapeId;
-                cb._onSelectReviewShape?.(shapeId);
+                this._config._ann.setReviewShape(shapeId);
                 this._renderPopover('annotations');
               },
             ),
@@ -1042,7 +1063,7 @@ export class XCadSdkHud {
               [s.annReviewBorders[borderStyle] ?? borderStyle],
               () => {
                 this._reviewBorder = borderStyle;
-                cb._onSelectReviewBorder?.(borderStyle);
+                this._config._ann.setReviewBorderStyle(borderStyle);
                 this._renderPopover('annotations');
               },
             ),
@@ -1072,7 +1093,7 @@ export class XCadSdkHud {
       const grid = this._el('div', 'xcad-sdk-grid-2');
       const saveActions: ReadonlyArray<[string, RemixIconName, string, () => void]> = [
         ['screenshot', 'camera', s.screenshot, () => cb._onScreenshot()],
-        ['print', 'save', s.print, () => cb._onPrint()],
+        ['print', 'save', s.print, () => typeof window !== 'undefined' && window.print?.()],
       ];
       for (const [cmd, iconName, label, action] of saveActions) {
         if (!this._isItemHidden('save', cmd)) {
@@ -1107,7 +1128,11 @@ export class XCadSdkHud {
               { 'data-xcad-search-hit': String(hit.runIndex) },
               [hit.text],
             );
-            row.addEventListener('click', () => cb._onFlyToSearchMatch(hit));
+            row.addEventListener('click', () => {
+              if (!this._disposed) {
+                void this._config._viewer.flyToRteBbox(hit.runBboxRte, { durationMs: 160, padding: 2 });
+              }
+            });
             resultsEl.appendChild(row);
           }
         };
@@ -1144,7 +1169,11 @@ export class XCadSdkHud {
         ]);
         for (const bm of this._bookmarks) {
           const row = this._el('div', 'xcad-sdk-row', [bm.name]);
-          row.addEventListener('click', () => cb._onGotoBookmark(bm));
+          row.addEventListener('click', () => {
+            if (!this._disposed) {
+              this._config._viewer.setCameraView(bm.centerX, bm.centerY, bm.scale);
+            }
+          });
           section.appendChild(row);
         }
         body.appendChild(section);

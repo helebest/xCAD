@@ -68,7 +68,7 @@ type RailEmitEvent =
   | 'toggle-bookmarks';
 
 function handleRailClick(ev: MouseEvent, eventName: RailEmitEvent): void {
-  if (ev.detail > 0 && ev.currentTarget instanceof HTMLElement) {
+  if ((eventName === 'toggle-fullscreen' || ev.detail > 0) && ev.currentTarget instanceof HTMLElement) {
     ev.currentTarget.blur();
   }
   switch (eventName) {
@@ -151,8 +151,7 @@ onBeforeUnmount(() => {
     <Button
       variant="rail"
       size="rail"
-      active-tone="focus"
-      :pressed="isFullscreen"
+      :data-fullscreen="isFullscreen ? 'true' : 'false'"
       :aria-label="isFullscreen ? '退出全屏' : '全屏'"
       data-testid="tool-fullscreen"
       @click="handleRailClick($event, 'toggle-fullscreen')"

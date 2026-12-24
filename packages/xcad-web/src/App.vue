@@ -10585,8 +10585,17 @@ function handleToggleZoomWindow(): void {
   }
 }
 
+function blurFullscreenToolButton(): void {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active.getAttribute('data-testid') === 'tool-fullscreen') {
+    active.blur();
+  }
+}
+
 async function handleToggleFullscreen(): Promise<void> {
   if (typeof document === 'undefined') return;
+  blurFullscreenToolButton();
   try {
     if (!document.fullscreenElement) {
       await document.documentElement.requestFullscreen?.();
@@ -10595,6 +10604,8 @@ async function handleToggleFullscreen(): Promise<void> {
     }
   } catch {
     // Fullscreen may be blocked in headless or iframe contexts.
+  } finally {
+    blurFullscreenToolButton();
   }
 }
 
@@ -11047,6 +11058,7 @@ function handleWindowPointerDown(ev: PointerEvent): void {
 
 function handleFullscreenChange(): void {
   isFullscreen.value = Boolean(document.fullscreenElement);
+  blurFullscreenToolButton();
 }
 
 function handleWindowResize(): void {

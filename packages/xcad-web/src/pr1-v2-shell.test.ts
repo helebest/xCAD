@@ -294,6 +294,58 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
 
       wrapper.unmount();
     });
+
+    it('treats tool-fullscreen as a transient viewport action: swaps outward/inward icon & aria-label, omits aria-pressed & amber highlight, and blurs on click', async () => {
+      const wrapper = mount(AppLeftToolRail, {
+        props: {
+          isFullscreen: false,
+          activeTool: 'pan',
+        },
+        attachTo: document.body,
+      });
+
+      const fsBtn = wrapper.get('[data-testid="tool-fullscreen"]');
+      const panBtn = wrapper.get('[data-testid="tool-pan"]');
+      const fsEl = fsBtn.element as HTMLButtonElement;
+
+      // Default non-fullscreen: outward icon, aria-label="全屏", data-fullscreen="false", zero aria-pressed / amber highlight
+      expect(fsBtn.text().trim()).toBe('全屏');
+      expect(fsBtn.attributes('aria-label')).toBe('全屏');
+      expect(fsBtn.attributes('aria-pressed')).toBeUndefined();
+      expect(fsBtn.attributes('data-fullscreen')).toBe('false');
+      expect(fsBtn.attributes('data-active-tone')).toBeUndefined();
+      expect(fsBtn.classes().join(' ')).not.toContain('bg-focus-accent-surface');
+      expect(fsBtn.classes().join(' ')).not.toContain('text-focus-accent');
+      expect(fsBtn.get('svg path').attributes('d')).toContain('M8 3V5H4V9H2V3H8Z');
+
+      // Clicking fullscreen (even keyboard-triggered click with detail=0) immediately blurs the button
+      fsEl.focus();
+      expect(document.activeElement).toBe(fsEl);
+      await fsBtn.trigger('click', { detail: 0 });
+      expect(wrapper.emitted('toggle-fullscreen')).toHaveLength(1);
+      expect(document.activeElement).not.toBe(fsEl);
+
+      // Entering fullscreen: inward RiFullscreenExitLine icon, aria-label="退出全屏", data-fullscreen="true", STILL zero aria-pressed / amber highlight, while 平移 stays amber active
+      await wrapper.setProps({ isFullscreen: true });
+      expect(fsBtn.text().trim()).toBe('全屏');
+      expect(fsBtn.attributes('aria-label')).toBe('退出全屏');
+      expect(fsBtn.attributes('aria-pressed')).toBeUndefined();
+      expect(fsBtn.attributes('data-fullscreen')).toBe('true');
+      expect(fsBtn.attributes('data-active-tone')).toBeUndefined();
+      expect(fsBtn.classes().join(' ')).not.toContain('bg-focus-accent-surface');
+      expect(fsBtn.classes().join(' ')).not.toContain('text-focus-accent');
+      expect(fsBtn.get('svg path').attributes('d')).toContain('M18 7H22V9H16V3H18V7Z');
+      expect(panBtn.attributes('aria-pressed')).toBe('true');
+      expect(panBtn.classes().join(' ')).toContain('bg-focus-accent-surface');
+
+      // Exiting fullscreen restores outward RiFullscreenLine icon and aria-label="全屏"
+      await wrapper.setProps({ isFullscreen: false });
+      expect(fsBtn.attributes('aria-label')).toBe('全屏');
+      expect(fsBtn.attributes('data-fullscreen')).toBe('false');
+      expect(fsBtn.get('svg path').attributes('d')).toContain('M8 3V5H4V9H2V3H8Z');
+
+      wrapper.unmount();
+    });
   });
 
   describe('AppBottomTelemetryBar.vue', () => {
