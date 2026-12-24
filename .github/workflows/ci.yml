@@ -320,10 +320,17 @@ jobs:
           set -euo pipefail
           cleanup() {
             docker rm -f xcad-smoke >/dev/null 2>&1 || true
+            if [ -n "${WEBHOOK_PID:-}" ]; then
+              kill "${WEBHOOK_PID}" >/dev/null 2>&1 || true
+            fi
           }
           trap cleanup EXIT
 
-          docker run -d --name xcad-smoke -p 18090:8090 xcad:ci-smoke
+          docker run -d --name xcad-smoke \
+            --add-host=host.docker.internal:host-gateway \
+            -e XCAD_OPENAPI_ALLOWED_HOSTS=host.docker.internal:18095 \
+            -p 18090:8090 \
+            xcad:ci-smoke
 
           UID_ACTUAL="$(docker exec xcad-smoke id -u)"
           if [ "${UID_ACTUAL}" != "10001" ]; then
@@ -423,6 +430,59 @@ jobs:
             exit 1
           fi
 
+          # 5b. Cross-container OpenAPI conversion + host.docker.internal webhook callback + signed .xcf download
+          rm -f /tmp/ci-webhook.json
+          node -e '
+            const fs = require("node:fs");
+            const http = require("node:http");
+            const srv = http.createServer((req, res) => {
+              const chunks = [];
+              req.on("data", (c) => chunks.push(c));
+              req.on("end", () => {
+                fs.writeFileSync("/tmp/ci-webhook.json", Buffer.concat(chunks));
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end("{\"ok\":true}");
+                setTimeout(() => srv.close(), 50);
+              });
+            });
+            srv.listen(18095, "0.0.0.0");
+          ' &
+          WEBHOOK_PID=$!
+          sleep 0.5
+
+          CONV_CODE="$(curl -sS -o /tmp/conv.json -w "%{http_code}" \
+            -H "Host: 10.20.30.40:18090" \
+            -F "file=@/tmp/smoke.dxf" \
+            -F "scope=single" \
+            -F "notifyUrl=http://host.docker.internal:18095/biz-api/webhook/xcad" \
+            http://127.0.0.1:18090/openapi/v1/conversions)"
+          if [ "${CONV_CODE}" != "202" ]; then
+            echo "ERROR: Expected 202 for /openapi/v1/conversions with host.docker.internal notifyUrl, got ${CONV_CODE}: $(cat /tmp/conv.json)" >&2
+            exit 1
+          fi
+          for _ in $(seq 1 40); do
+            [ -s /tmp/ci-webhook.json ] && break
+            sleep 0.25
+          done
+          if [ ! -s /tmp/ci-webhook.json ]; then
+            echo "ERROR: Container did not deliver conversion webhook to host.docker.internal:18095" >&2
+            docker logs xcad-smoke >&2
+            exit 1
+          fi
+          XCF_REL="$(node -e '
+            const p = JSON.parse(require("node:fs").readFileSync("/tmp/ci-webhook.json", "utf8"));
+            if (p.status !== "succeeded" || !Array.isArray(p.artifacts) || !p.artifacts[0]?.xcfUrl) {
+              console.error("Unexpected webhook payload:", p);
+              process.exit(1);
+            }
+            process.stdout.write(p.artifacts[0].xcfUrl);
+          ')"
+          XCF_MAGIC="$(curl -fsS -H "Host: 10.20.30.40:18090" "http://127.0.0.1:18090${XCF_REL}" | head -c 4)"
+          if [ "${XCF_MAGIC}" != "XCF1" ]; then
+            echo "ERROR: Expected XCF1 magic on artifact download, got ${XCF_MAGIC}" >&2
+            exit 1
+          fi
+
           # 6. Clean SIGTERM shutdown
           docker stop xcad-smoke
           EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' xcad-smoke)"
@@ -511,3 +571,8 @@ jobs:
             curl -fsS http://127.0.0.1:18091/ >/dev/null
             curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
           )
+
+          # Verify all 4 (2x2: Host/Docker x xcad-server/mock-host) real container + DWG conversion & .xcf stream topologies
+          node scripts/verify-docker-4way-matrix.mjs \
+            --xcad-image xcad:ci-smoke \
+            --xcad-bin "${PKG_DIR}/xcad-server"

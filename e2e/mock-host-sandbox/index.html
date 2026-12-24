@@ -84,6 +84,8 @@
   <script>
     (function () {
       var XCAD_ORIGIN = '{{XCAD_SERVER_ORIGIN}}';
+      var RAW_WEBHOOK_ORIGIN = '{{XCAD_WEBHOOK_ORIGIN}}';
+      var WEBHOOK_ORIGIN = RAW_WEBHOOK_ORIGIN.indexOf('{{') === 0 ? '' : RAW_WEBHOOK_ORIGIN;
       var AUTO_RENDER_LATEST = {{AUTO_RENDER_LATEST}};
       var sdk = null;
       var activeFileId = '';
@@ -327,6 +329,15 @@
             if (xhr.status < 200 || xhr.status >= 300) {
               var httpErr = new Error('HTTP ' + xhr.status);
               httpErr.httpStatus = xhr.status;
+              try {
+                var errJson = JSON.parse(xhr.responseText || '{}');
+                if (errJson && typeof errJson.error === 'string') {
+                  httpErr.errorCode = errJson.error;
+                }
+                if (errJson && typeof errJson.message === 'string') {
+                  httpErr.serverMessage = errJson.message;
+                }
+              } catch (_ignoreErrJson) {}
               reject(httpErr);
               return;
             }
@@ -347,6 +358,104 @@
           };
           xhr.send(form);
         });
+      }
+
+      function buildConversionFormData(sourceFile, meta, notifyUrl) {
+        var form = new FormData();
+        form.append('file', sourceFile, sourceFile.name);
+        form.append('scope', meta.scope || 'single');
+        if (meta.layout) {
+          form.append('layout', meta.layout);
+        }
+        form.append('includeSearch', meta.includeSearch || 'false');
+        if (notifyUrl) {
+          form.append('notifyUrl', notifyUrl);
+        }
+        if (meta.extData) {
+          form.append('extData', meta.extData);
+        }
+        return form;
+      }
+
+      function candidateNotifyUrls() {
+        if (WEBHOOK_ORIGIN) {
+          return [WEBHOOK_ORIGIN + '/biz-api/webhook/xcad'];
+        }
+        var urls = [window.location.origin + '/biz-api/webhook/xcad'];
+        var hn = String(window.location.hostname || '').toLowerCase();
+        if (hn === '127.0.0.1' || hn === 'localhost') {
+          var portPart = window.location.port ? ':' + window.location.port : '';
+          urls.push(window.location.protocol + '//host.docker.internal' + portPart + '/biz-api/webhook/xcad');
+        }
+        // Final fallback when container runs with strict SSRF policy and no webhook allowlist: omit notifyUrl and poll OpenAPI status
+        urls.push('');
+        return urls;
+      }
+
+      async function submitConversionWithFallback(sourceFile, meta, onProgress) {
+        var candidates = candidateNotifyUrls();
+        var lastErr = null;
+        for (var i = 0; i < candidates.length; i += 1) {
+          var notifyUrl = candidates[i];
+          var form = buildConversionFormData(sourceFile, meta, notifyUrl);
+          try {
+            var submitted = await postConversionWithProgress(form, onProgress);
+            return { submitted: submitted, usedPollingOnly: !notifyUrl };
+          } catch (err) {
+            lastErr = err;
+            var isSsrfBlocked =
+              err && err.httpStatus === 400 && err.errorCode === 'ssrf_blocked';
+            if (!isSsrfBlocked || i + 1 >= candidates.length) {
+              throw err;
+            }
+          }
+        }
+        throw lastErr || new Error('Conversion submission failed');
+      }
+
+      async function syncJobFromOpenApiStatus(jobId, deadlineMs, extDataFallback) {
+        var remainingMs = typeof deadlineMs === 'number' ? deadlineMs - Date.now() : 10000;
+        if (remainingMs <= 0) return false;
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer = ctrl
+          ? setTimeout(function () {
+              ctrl.abort();
+            }, Math.min(remainingMs, 15000))
+          : null;
+        try {
+          var fetchOpts = { cache: 'no-store' };
+          if (ctrl) fetchOpts.signal = ctrl.signal;
+          var resp = await fetch(
+            XCAD_ORIGIN + '/openapi/v1/conversions/' + encodeURIComponent(jobId),
+            fetchOpts,
+          );
+          if (!resp.ok) return false;
+          var job = await resp.json();
+          if (!job || (job.status !== 'succeeded' && job.status !== 'failed')) {
+            return false;
+          }
+          if (job.extData === undefined && extDataFallback !== undefined) {
+            job.extData = extDataFallback;
+          }
+          var postOpts = {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Xcad-Webhook-Source': 'browser-poll',
+            },
+            body: JSON.stringify(job),
+          };
+          if (ctrl) postOpts.signal = ctrl.signal;
+          var postResp = await fetch('/biz-api/webhook/xcad', postOpts);
+          await postResp.text();
+          return postResp.ok;
+        } catch (_pollErr) {
+          return false;
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
       }
 
       async function renderFileUrl(url, options) {
@@ -435,25 +544,27 @@
         }
 
         try {
-          var form = new FormData();
-          form.append('file', sourceFile, sourceFile.name);
-          form.append('scope', 'single');
-          form.append('layout', requestedLayout);
-          form.append('includeSearch', 'false');
-          form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
-          form.append('extData', JSON.stringify({ appendToFileId: targetFileId }));
-
-          var submitted;
+          var extDataPayload = JSON.stringify({ appendToFileId: targetFileId });
+          var submittedWrap;
           try {
-            submitted = await postConversionWithProgress(form, function (ratio) {
-              var nextPct = Math.min(45, Math.max(2, Math.round(2 + ratio * 43)));
-              if (nextPct > pct) {
-                pct = nextPct;
-                if (ownsSwitchOverlay()) {
-                  sdk.Tips.showProgress(progressLabel, pct);
+            submittedWrap = await submitConversionWithFallback(
+              sourceFile,
+              {
+                scope: 'single',
+                layout: requestedLayout,
+                includeSearch: 'false',
+                extData: extDataPayload,
+              },
+              function (ratio) {
+                var nextPct = Math.min(45, Math.max(2, Math.round(2 + ratio * 43)));
+                if (nextPct > pct) {
+                  pct = nextPct;
+                  if (ownsSwitchOverlay()) {
+                    sdk.Tips.showProgress(progressLabel, pct);
+                  }
                 }
-              }
-            });
+              },
+            );
           } catch (upErr) {
             var httpStatus = upErr && upErr.httpStatus;
             setStatus(
@@ -472,6 +583,8 @@
             return;
           }
 
+          var submitted = submittedWrap && submittedWrap.submitted;
+          var usedPollingOnly = Boolean(submittedWrap && submittedWrap.usedPollingOnly);
           var jobId = submitted && submitted.jobId;
           if (!jobId) {
             setStatus('layout-switch-no-job-id');
@@ -488,7 +601,12 @@
           }
 
           var deadline = Date.now() + 120000;
+          var switchPollTicks = 0;
           while (Date.now() < deadline) {
+            if (usedPollingOnly || switchPollTicks >= 16) {
+              await syncJobFromOpenApiStatus(jobId, deadline, extDataPayload);
+            }
+            switchPollTicks += 1;
             await refreshDrawings();
             if (activeFileId !== targetFileId) {
               return;
@@ -562,22 +680,21 @@
         var uploadPct = 2;
         sdk.Tips.showProgress('正在上传 ' + file.name, uploadPct);
         try {
-          var form = new FormData();
-          form.append('file', file, file.name);
-          form.append('scope', 'single');
-          form.append('includeSearch', 'false');
-          form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
-          var submitted;
+          var submittedWrap;
           try {
-            submitted = await postConversionWithProgress(form, function (ratio) {
-              var nextPct = Math.min(45, Math.max(2, Math.round(2 + ratio * 43)));
-              if (nextPct > uploadPct) {
-                uploadPct = nextPct;
-                if (sdk && !sdk.isDisposed()) {
-                  sdk.Tips.showProgress('正在上传 ' + file.name, uploadPct);
+            submittedWrap = await submitConversionWithFallback(
+              file,
+              { scope: 'single', includeSearch: 'false' },
+              function (ratio) {
+                var nextPct = Math.min(45, Math.max(2, Math.round(2 + ratio * 43)));
+                if (nextPct > uploadPct) {
+                  uploadPct = nextPct;
+                  if (sdk && !sdk.isDisposed()) {
+                    sdk.Tips.showProgress('正在上传 ' + file.name, uploadPct);
+                  }
                 }
-              }
-            });
+              },
+            );
           } catch (upErr) {
             var httpStatus = upErr && upErr.httpStatus;
             if (httpStatus) {
@@ -596,6 +713,8 @@
             return;
           }
 
+          var submitted = submittedWrap && submittedWrap.submitted;
+          var usedPollingOnly = Boolean(submittedWrap && submittedWrap.usedPollingOnly);
           var jobId = submitted && submitted.jobId;
           if (!jobId) {
             setStatus('upload-no-job-id');
@@ -625,7 +744,12 @@
           }
 
           var deadline = Date.now() + 120000;
+          var uploadPollTicks = 0;
           while (Date.now() < deadline) {
+            if (usedPollingOnly || uploadPollTicks >= 16) {
+              await syncJobFromOpenApiStatus(jobId, deadline);
+            }
+            uploadPollTicks += 1;
             await refreshDrawings();
             var ready = findDrawingById(jobId);
             if (ready && ready.status === 'failed') {

@@ -724,8 +724,7 @@ where
     let mut current = ParsedHttpUrl::parse(notify_url)?;
     for hop in 0..=policy.max_redirects {
         let addrs = resolve_and_validate_with(&current, policy, resolver).await?;
-        let pinned_addr = addrs[0];
-        let (status, location) = send_single_http_post(&current, pinned_addr, json_body).await?;
+        let (status, location) = send_single_http_post(&current, &addrs, json_body).await?;
         if matches!(status, 301 | 302 | 307 | 308) {
             if hop >= policy.max_redirects {
                 return Err(SsrfError::Blocked(format!(
@@ -749,14 +748,27 @@ where
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
+async fn connect_any_validated(pinned_addrs: &[SocketAddr]) -> Result<TcpStream, SsrfError> {
+    let mut last_err: Option<String> = None;
+    for &addr in pinned_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => {
+                last_err = Some(format!("TCP connect to {addr} failed: {e}"));
+            }
+        }
+    }
+    Err(SsrfError::DeliveryFailed(last_err.unwrap_or_else(|| {
+        "no validated webhook socket addresses available".to_string()
+    })))
+}
+
 async fn send_single_http_post(
     url: &ParsedHttpUrl,
-    pinned_addr: SocketAddr,
+    pinned_addrs: &[SocketAddr],
     json_body: &[u8],
 ) -> Result<(u16, Option<String>), SsrfError> {
-    let tcp = TcpStream::connect(pinned_addr).await.map_err(|e| {
-        SsrfError::DeliveryFailed(format!("TCP connect to {pinned_addr} failed: {e}"))
-    })?;
+    let tcp = connect_any_validated(pinned_addrs).await?;
     let mut stream: Pin<Box<dyn AsyncReadWrite>> = match url.scheme {
         HttpScheme::Http => Box::pin(tcp),
         HttpScheme::Https => {

@@ -132,6 +132,8 @@ if (-not (Test-Path $EnvFile)) {
     $hosts.Add("localhost:$port")
     $hosts.Add('127.0.0.1')
     $hosts.Add("127.0.0.1:$port")
+    $hosts.Add('host.docker.internal')
+    $hosts.Add("host.docker.internal:$port")
     if ($env:COMPUTERNAME) {
         $hosts.Add($env:COMPUTERNAME)
         $hosts.Add("$($env:COMPUTERNAME):$port")
