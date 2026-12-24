@@ -515,6 +515,22 @@ class MiniEl {
     this.dispatch('click', {});
   }
 
+  focus(): void {
+    this.ownerDocument.activeElement = this;
+  }
+
+  blur(): void {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = null;
+    }
+  }
+
+  requestFullscreen(): Promise<void> {
+    this.ownerDocument.fullscreenElement = this;
+    this.ownerDocument.dispatch('fullscreenchange');
+    return Promise.resolve();
+  }
+
   getBoundingClientRect() {
     return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
   }
@@ -699,6 +715,7 @@ class MiniDoc {
     dispatch: (type: string, ev?: Record<string, unknown>) => void;
   };
   activeElement: MiniEl | null = null;
+  fullscreenElement: MiniEl | null = null;
   private readonly glFactory: () => WebGL2RenderingContext;
 
   constructor(glFactory: () => WebGL2RenderingContext) {
@@ -761,6 +778,12 @@ class MiniDoc {
 
   querySelector(sel: string): MiniEl | null {
     return this.head.querySelector(sel) ?? this.body.querySelector(sel);
+  }
+
+  exitFullscreen(): Promise<void> {
+    this.fullscreenElement = null;
+    this.dispatch('fullscreenchange');
+    return Promise.resolve();
   }
 }
 
@@ -2002,5 +2025,82 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(0);
     expect(doc.defaultView.listeners.get('pointerup')?.size ?? 0).toBe(0);
     expect(doc.defaultView.listeners.get('pointercancel')?.size ?? 0).toBe(0);
+  });
+
+  it('unifies fullscreen rail button UX: swaps outward/inward icon & aria-label/title, never adds is-active, blurs on click & fullscreenchange exit, and cleans up listener on destroy', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    // Verify icon path and localized strings exist across zh-cn, en, zh-tw
+    expect((REMIX_ICON_PATHS as Record<string, string>).fullscreenExit).toBe(
+      'M18 7h4v2h-6V3h2v4zM8 9H2V7h4V3h2v6zm10 8v4h-2v-6h6v2h-4zM8 15v6H6v-4H2v-2h6z',
+    );
+    expect((getSdkStrings('zh-cn') as unknown as Record<string, string>).exitFullscreen).toBe('退出全屏');
+    expect((getSdkStrings('en') as unknown as Record<string, string>).exitFullscreen).toBe('Exit fullscreen');
+    expect((getSdkStrings('zh-tw') as unknown as Record<string, string>).exitFullscreen).toBe('退出全螢幕');
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      language: 'zh-cn',
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const fsBtn = stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'fullscreen')[0]!;
+    const panBtn = stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'pan')[0]!;
+    const getPathD = () => fsBtn.queryAll((el) => el.tagName === 'PATH')[0]?.getAttribute('d') ?? '';
+
+    // 1. Initial non-fullscreen state
+    expect(doc.listeners.get('fullscreenchange')?.size ?? 0).toBe(1);
+    expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('0');
+    expect(fsBtn.getAttribute('aria-label')).toBe('全屏');
+    expect(fsBtn.title).toBe('全屏');
+    expect(fsBtn.classList.contains('is-active')).toBe(false);
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    expect(getPathD()).toBe(REMIX_ICON_PATHS.fullscreen);
+
+    // 2. Focus + click -> enters fullscreen, swaps icon to inward fullscreenExit, updates labels, keeps zero is-active, blurs button, preserves pan is-active
+    fsBtn.focus();
+    expect(doc.activeElement).toBe(fsBtn);
+    fsBtn.click();
+    expect(doc.fullscreenElement).toBe(stage);
+    expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('1');
+    expect(fsBtn.getAttribute('aria-label')).toBe('退出全屏');
+    expect(fsBtn.title).toBe('退出全屏');
+    expect(fsBtn.queryAll((el) => el.tagName === 'SPAN')[0]?.textContent.trim()).toBe('全屏');
+    expect(fsBtn.classList.contains('is-active')).toBe(false);
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    expect(getPathD()).toBe((REMIX_ICON_PATHS as Record<string, string>).fullscreenExit);
+    expect(doc.activeElement).toBeNull();
+
+    // 3. Re-focus fullscreen button, then simulate Esc-triggered browser exit (fullscreenchange) -> restores outward icon & blurs
+    fsBtn.focus();
+    expect(doc.activeElement).toBe(fsBtn);
+    doc.fullscreenElement = null;
+    doc.dispatch('fullscreenchange');
+    expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('0');
+    expect(fsBtn.getAttribute('aria-label')).toBe('全屏');
+    expect(fsBtn.title).toBe('全屏');
+    expect(fsBtn.classList.contains('is-active')).toBe(false);
+    expect(getPathD()).toBe(REMIX_ICON_PATHS.fullscreen);
+    expect(doc.activeElement).toBeNull();
+
+    // 4. Re-enter via click then exit via second click -> exits cleanly and clears focus
+    fsBtn.click();
+    expect(doc.fullscreenElement).toBe(stage);
+    expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('1');
+    fsBtn.focus();
+    fsBtn.click();
+    expect(doc.fullscreenElement).toBeNull();
+    expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('0');
+    expect(getPathD()).toBe(REMIX_ICON_PATHS.fullscreen);
+    expect(doc.activeElement).toBeNull();
+
+    // 5. destroy() removes fullscreenchange listener cleanly
+    sdk.destroy();
+    expect(doc.listeners.get('fullscreenchange')?.size ?? 0).toBe(0);
   });
 });

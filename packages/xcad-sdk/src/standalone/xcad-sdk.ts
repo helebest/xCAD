@@ -282,6 +282,7 @@ export class XCadSDK {
   private readonly _handleMeasureDragMove: (ev: PointerEvent) => void;
   private readonly _handleMeasureDragEnd: (ev: PointerEvent) => void;
   private readonly _handleKeyDown: (ev: KeyboardEvent) => void;
+  private readonly _handleFullscreenChange: () => void;
 
   constructor(options: XCadSdkOptions) {
     this._options = { ...options };
@@ -385,6 +386,8 @@ export class XCadSDK {
       _isHideMarks: Boolean(options.isHideMarks),
       _isHideToolbar: Boolean(options.isHideToolbar),
       _getProportion: () => this._measureProportion,
+      _viewer: viewer,
+      _ann: annEngine,
       _callbacks: {
         _onPan: () => {
           if (this._disposed) return;
@@ -395,15 +398,6 @@ export class XCadSDK {
           this._suppressMeasureClick = false;
           annEngine.setActiveTool(null);
           this._redrawOverlay();
-        },
-        _onFit: () => {
-          if (!this._disposed) viewer.fitExtents();
-        },
-        _onToggleWindowZoom: () => {
-          if (this._disposed) return false;
-          const next = viewer.getTool() === 'zoom-window' ? 'pan' : 'zoom-window';
-          viewer.setTool(next);
-          return next === 'zoom-window';
         },
         _onFullscreen: () => this._toggleFullscreen(),
         _onCycleBackground: () => this._cycleBackgroundMode(),
@@ -421,23 +415,8 @@ export class XCadSDK {
           annEngine.setVisible(this._annotationsVisible);
           return this._annotationsVisible;
         },
-        _onSelectAnnotationTool: (kind) => annEngine.setActiveTool(kind),
-        _onSelectAnnotationColor: (color) => annEngine.setColor(color),
-        _onSelectAnnotationLineWidth: (px) => annEngine.setLineWidth(px),
-        _onSelectReviewShape: (shape) => annEngine.setReviewShape(shape),
-        _onSelectReviewBorder: (style) => annEngine.setReviewBorderStyle(style),
-        _onSelectStampPreset: (data) => annEngine.setSelectedStamp(data),
-        _getStampCatalog: () => annEngine.stampHooks.catalog ?? [],
         _onScreenshot: () => void this._exportScreenshot(strings.savedScreenshot),
-        _onPrint: () => {
-          if (!this._disposed && typeof window !== 'undefined') window.print?.();
-        },
         _onSearchText: (query) => this.searchText(query),
-        _onFlyToSearchMatch: (match) => {
-          if (!this._disposed) {
-            void viewer.flyToRteBbox(match.runBboxRte, { durationMs: 160, padding: 2 });
-          }
-        },
         _onAddBookmark: () => {
           const cam = viewer.getCamera();
           return {
@@ -446,9 +425,6 @@ export class XCadSDK {
             centerY: cam.centerY,
             scale: cam.scale,
           };
-        },
-        _onGotoBookmark: (bm) => {
-          if (!this._disposed) viewer.setCameraView(bm.centerX, bm.centerY, bm.scale);
         },
         _onToggleLayer: (layerId, visible) => {
           if (this._disposed) return;
@@ -559,6 +535,11 @@ export class XCadSDK {
       }
     };
     doc.addEventListener('keydown', this._handleKeyDown);
+    this._handleFullscreenChange = () => {
+      if (!this._disposed) this._hud._setFullscreen(Boolean(doc.fullscreenElement));
+    };
+    this._handleFullscreenChange();
+    doc.addEventListener('fullscreenchange', this._handleFullscreenChange);
 
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => {
@@ -812,7 +793,7 @@ export class XCadSDK {
 
   private _toggleFullscreen(): void {
     const doc = this._stageEl.ownerDocument ?? document;
-    if (doc.fullscreenElement === this._stageEl) {
+    if (doc.fullscreenElement) {
       void doc.exitFullscreen?.().catch(() => {});
     } else if (typeof this._stageEl.requestFullscreen === 'function') {
       void this._stageEl.requestFullscreen().catch(() => {});
@@ -1637,7 +1618,9 @@ export class XCadSDK {
     for (const [t, f, c] of this._canvasEvs) {
       this._canvasEl.removeEventListener(t, f, c ? { capture: true } : undefined);
     }
-    (this._stageEl.ownerDocument ?? document).removeEventListener('keydown', this._handleKeyDown);
+    const ownerDoc = this._stageEl.ownerDocument ?? document;
+    ownerDoc.removeEventListener('keydown', this._handleKeyDown);
+    ownerDoc.removeEventListener('fullscreenchange', this._handleFullscreenChange);
     this._hud.dispose();
     this._annEngine.dispose();
     this._tips.dispose();

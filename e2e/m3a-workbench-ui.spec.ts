@@ -213,4 +213,67 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(panel).not.toBeVisible();
     expect(pageErrors).toEqual([]);
   });
+
+  test('3. Unified Left Rail 全屏 transient action: outward/inward icon swap, zero amber highlight, and immediate focus release on enter & click/Esc exit', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/?view=workbench');
+    await uploadBuffer(page, 'm3a_ui_fullscreen_ux.dxf', buildMultiLayerDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('left-tool-rail')).toBeVisible();
+
+    const fsBtn = page.getByTestId('tool-fullscreen');
+    const panBtn = page.getByTestId('tool-pan');
+    const fsPath = fsBtn.locator('svg path');
+
+    // 1. Initial non-fullscreen state: outward corners icon, no aria-pressed, no amber highlight, pan stays active
+    await expect(fsBtn).toHaveText('全屏');
+    await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
+    await expect(fsBtn).toHaveAttribute('data-fullscreen', 'false');
+    await expect(fsBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    await expect(fsBtn).not.toHaveAttribute('data-active-tone', /.*/);
+    await expect(fsPath).toHaveAttribute('d', /M8 3V5H4V9H2V3H8Z/);
+    await expect(panBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // 2. Click 全屏 -> enters browser fullscreen, swaps to inward icon, zero amber highlight, focus released immediately
+    await fsBtn.click();
+    await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(true);
+    await expect(fsBtn).toHaveText('全屏');
+    await expect(fsBtn).toHaveAttribute('aria-label', '退出全屏');
+    await expect(fsBtn).toHaveAttribute('data-fullscreen', 'true');
+    await expect(fsBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    await expect(fsBtn).not.toHaveAttribute('data-active-tone', /.*/);
+    await expect(fsPath).toHaveAttribute('d', /M18 7H22V9H16V3H18V7Z/);
+    await expect(panBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(fsBtn).not.toBeFocused();
+
+    // 3. Focus button while fullscreen, then exit via browser Escape / exitFullscreen -> restores outward icon & blurs focus
+    await fsBtn.focus();
+    await expect(fsBtn).toBeFocused();
+    await page.evaluate(async () => {
+      if (document.fullscreenElement) await document.exitFullscreen();
+    });
+    await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(false);
+    await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
+    await expect(fsBtn).toHaveAttribute('data-fullscreen', 'false');
+    await expect(fsPath).toHaveAttribute('d', /M8 3V5H4V9H2V3H8Z/);
+    await expect(fsBtn).not.toBeFocused();
+    await expect(panBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // 4. Re-enter via click, then click 全屏 again to exit -> restores outward icon & blurs focus
+    await fsBtn.click();
+    await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(true);
+    await expect(fsBtn).toHaveAttribute('data-fullscreen', 'true');
+    await fsBtn.click();
+    await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(false);
+    await expect(fsBtn).toHaveAttribute('data-fullscreen', 'false');
+    await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
+    await expect(fsPath).toHaveAttribute('d', /M8 3V5H4V9H2V3H8Z/);
+    await expect(fsBtn).not.toBeFocused();
+
+    expect(pageErrors).toEqual([]);
+  });
 });

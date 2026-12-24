@@ -1,5 +1,5 @@
 import type { MarkupTextBorderStyle, StampPresetId } from '../markup/types.js';
-import { createDomEl } from './hud.js';
+import { createDomBtn, createDomEl } from './hud.js';
 import { createRemixIconSvg } from './icons.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type { XCadAnnotationAttachment, XCadStampCatalogItem, XCadStampData } from './types.js';
@@ -17,36 +17,15 @@ export const DEFAULT_SDK_STAMP_CATALOG: readonly XCadStampCatalogItem[] = (
   ] as const
 ).map(([id, label, color]) => ({ id, label, color }));
 
-const createEl = <K extends keyof HTMLElementTagNameMap>(
-  doc: Document,
-  tag: K,
-  className?: string,
-  text?: string,
-  attrs?: Record<string, string>,
-  children?: readonly (Node | string | null | undefined)[],
-): HTMLElementTagNameMap[K] =>
-  createDomEl(doc, tag, className, attrs, children ?? (text !== undefined ? [text] : undefined));
-
-function createButton(
-  doc: Document,
-  className: string,
-  text: string | undefined,
-  attrs: Record<string, string>,
-  onClick: (ev: MouseEvent) => void,
-  children?: readonly (Node | string | null | undefined)[],
-): HTMLButtonElement {
-  const b = createEl(doc, 'button', className, text, attrs, children);
-  b.type = 'button';
-  b.addEventListener('click', onClick);
-  return b;
-}
+const el = createDomEl;
+const btn = createDomBtn;
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(Math.max(min, value), Math.max(min, max));
 
 export const clampFontPx = (px: number, min = 10): number => clamp(Math.round(px), min, 48);
 
-const MARKUP_FONT = '"Inter","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif';
+export const MARKUP_FONT = '"Inter","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif';
 
 export const makeMarkupFont = (sizePx: number, weight = 500, minPx = 10): string =>
   `${weight} ${clampFontPx(sizePx, minPx)}px ${MARKUP_FONT}`;
@@ -151,23 +130,22 @@ export function buildStampGrid(
   onPick: (data: XCadStampData) => void,
 ): HTMLDivElement {
   const items = catalog?.length ? catalog : DEFAULT_SDK_STAMP_CATALOG;
-  return createEl(
+  return el(
     doc,
     'div',
     'xcad-sdk-stamp-grid',
     undefined,
-    undefined,
     items.map((item) => {
       const active = selectedId === item.id;
-      return createButton(
+      return btn(
         doc,
         `xcad-sdk-stamp-card${active ? ' is-active' : ''}`,
-        undefined,
         {
           'aria-pressed': String(active),
           'data-xcad-stamp-id': item.id,
           'data-xcad-stamp-label': item.label,
         },
+        [createStampPreviewSvg(doc, item), el(doc, 'span', undefined, undefined, [item.label])],
         () =>
           onPick({
             stampPreset: item.id,
@@ -176,7 +154,6 @@ export function buildStampGrid(
             ...(item.color ? { color: item.color } : {}),
             stampDate: new Date().toISOString().slice(0, 10),
           }),
-        [createStampPreviewSvg(doc, item), createEl(doc, 'span', undefined, item.label)],
       );
     }),
   );
@@ -290,10 +267,6 @@ export class XCadAnnotationPopovers {
     return this._cardEl !== null || this._inlineWrapEl !== null;
   }
 
-  _hasOpenInlineEditor(): boolean {
-    return this._inlineWrapEl !== null;
-  }
-
   _hasOpenLightbox(): boolean {
     return this._lightboxEl !== null;
   }
@@ -335,13 +308,12 @@ export class XCadAnnotationPopovers {
 
   private _openCard(kind: string, anchor: [number, number], height: number, title: string): HTMLDivElement {
     this._closeCard();
-    const card = createEl(
+    const card = el(
       this._doc,
       'div',
       'xcad-sdk-ann-card',
-      undefined,
       { 'data-xcad-ann-popover': kind },
-      [createEl(this._doc, 'div', 'xcad-sdk-popover-title', title)],
+      [el(this._doc, 'div', 'xcad-sdk-popover-title', undefined, [title])],
     );
     this._positionEl(card, anchor[0] + 8, anchor[1] + 8, 264, height);
     this._stageEl.appendChild(card);
@@ -364,38 +336,34 @@ export class XCadAnnotationPopovers {
       act: string,
       fn: () => void,
     ) => {
-      const b = createButton(
+      const b = btn(
         doc,
         cls,
-        undefined,
         { 'data-xcad-ann-action': act },
+        [
+          el(doc, 'span', 'xcad-sdk-cap-ico', { 'aria-hidden': 'true' }, [createRemixIconSvg(doc, icon)]),
+          el(doc, 'span', undefined, undefined, [txt]),
+        ],
         (ev) => {
           ev.stopPropagation();
           fn();
         },
-        [
-          createEl(doc, 'span', 'xcad-sdk-cap-ico', undefined, { 'aria-hidden': 'true' }, [
-            createRemixIconSvg(doc, icon),
-          ]),
-          createEl(doc, 'span', undefined, txt),
-        ],
       );
       b.addEventListener('pointerdown', (ev) => ev.stopPropagation());
       return b;
     };
-    const capsule = createEl(
+    const capsule = el(
       doc,
       'div',
       'xcad-sdk-ann-capsule',
-      undefined,
       {
         'data-xcad-ann-capsule': '1',
         role: 'toolbar',
         'aria-label': opts._kindLabel,
       },
       [
-        createEl(doc, 'span', 'xcad-sdk-cap-label', opts._kindLabel),
-        createEl(doc, 'span', 'xcad-sdk-cap-sep', undefined, { 'aria-hidden': 'true' }),
+        el(doc, 'span', 'xcad-sdk-cap-label', undefined, [opts._kindLabel]),
+        el(doc, 'span', 'xcad-sdk-cap-sep', { 'aria-hidden': 'true' }),
         opts._showViewPhoto
           ? makeBtn('xcad-sdk-cap-btn', 'image', this._strings.annViewPhoto, 'inspect', opts._onInspect)
           : null,
@@ -419,7 +387,7 @@ export class XCadAnnotationPopovers {
 
   _openInlineTextEditor(opts: InlineTextEditorOptions): InlineEditorLayout {
     this._closeCard();
-    const textarea = createEl(this._doc, 'textarea', 'xcad-sdk-inline-textarea', undefined, {
+    const textarea = el(this._doc, 'textarea', 'xcad-sdk-inline-textarea', {
       'data-xcad-ann-text-input': '1',
       'data-border-style': opts._border,
       'aria-label': opts._placeholder,
@@ -427,11 +395,10 @@ export class XCadAnnotationPopovers {
     });
     textarea.placeholder = opts._placeholder;
     textarea.value = opts._defaultText ?? '';
-    const wrap = createEl(
+    const wrap = el(
       this._doc,
       'div',
       'xcad-sdk-inline-editor',
-      undefined,
       { 'data-xcad-inline-editor': opts._kind, 'data-border-style': opts._border },
       [textarea],
     );
@@ -488,28 +455,26 @@ export class XCadAnnotationPopovers {
     const s = this._strings;
     this._closeCard();
     const isCol = typeof opts._collinearTop === 'number';
-    const card = createEl(
+    const card = el(
       doc,
       'div',
       isCol ? 'xcad-sdk-stamp-popover' : 'xcad-sdk-ann-card',
-      undefined,
       { 'data-xcad-ann-popover': 'stamp', 'data-xcad-stamp-popover': '1' },
       [
-        createEl(doc, 'div', 'xcad-sdk-popover-header', undefined, undefined, [
-          createEl(doc, 'div', 'xcad-sdk-popover-title-wrap', undefined, undefined, [
+        el(doc, 'div', 'xcad-sdk-popover-header', undefined, [
+          el(doc, 'div', 'xcad-sdk-popover-title-wrap', undefined, [
             createRemixIconSvg(doc, 'stamp', 'xcad-sdk-popover-title-icon'),
-            createEl(doc, 'div', 'xcad-sdk-popover-title', s.annStampTitle),
+            el(doc, 'div', 'xcad-sdk-popover-title', undefined, [s.annStampTitle]),
           ]),
-          createButton(
+          btn(
             doc,
             'xcad-sdk-icon-btn',
-            undefined,
             { 'aria-label': s.close, 'data-xcad-ann-cancel': '1' },
+            [createRemixIconSvg(doc, 'close')],
             () => {
               this._closeCard();
               opts._onCancel();
             },
-            [createRemixIconSvg(doc, 'close')],
           ),
         ]),
         buildStampGrid(doc, opts._catalog, opts._selectedId, (data) => {
@@ -535,20 +500,18 @@ export class XCadAnnotationPopovers {
     const card = this._openCard('photo-pin', opts._anchor, 220, s.annPhotoTitle);
     this._activeCancel = opts._onCancel;
     const picked: XCadAnnotationAttachment[] = [];
-    const thumbGrid = createEl(doc, 'div', 'xcad-sdk-photo-grid');
+    const thumbGrid = el(doc, 'div', 'xcad-sdk-photo-grid');
     let pendingReads = 0;
 
-    const captionInput = createEl(doc, 'input', 'xcad-sdk-input', undefined, {
-      'data-xcad-photo-caption': '1',
-    });
+    const captionInput = el(doc, 'input', 'xcad-sdk-input', { 'data-xcad-photo-caption': '1' });
     captionInput.type = 'text';
     captionInput.placeholder = s.annPhotoCaption;
 
-    const confirmBtn = createButton(
+    const confirmBtn = btn(
       doc,
       'xcad-sdk-btn xcad-sdk-btn-primary',
-      s.annConfirm,
       { 'data-xcad-ann-confirm': '1' },
+      [s.annConfirm],
       () => {
         if (pendingReads > 0) return;
         const result = picked.map((item) => ({ ...item }));
@@ -557,7 +520,7 @@ export class XCadAnnotationPopovers {
       },
     );
 
-    const fileInput = createEl(doc, 'input', undefined, undefined, { 'data-xcad-photo-input': '1' });
+    const fileInput = el(doc, 'input', undefined, { 'data-xcad-photo-input': '1' });
     fileInput.type = 'file';
     fileInput.accept = 'image/*';
     fileInput.multiple = true;
@@ -571,7 +534,7 @@ export class XCadAnnotationPopovers {
           for (const item of items) {
             if (!item.imageUrl) continue;
             picked.push(item);
-            const img = createEl(doc, 'img', 'xcad-sdk-photo-thumb');
+            const img = el(doc, 'img', 'xcad-sdk-photo-thumb');
             img.src = item.imageUrl;
             img.alt = item.caption ?? '';
             thumbGrid.appendChild(img);
@@ -583,8 +546,8 @@ export class XCadAnnotationPopovers {
         });
     });
 
-    const actions = createEl(doc, 'div', 'xcad-sdk-ann-actions', undefined, undefined, [
-      createButton(doc, 'xcad-sdk-btn', s.annCancel, { 'data-xcad-ann-cancel': '1' }, () => {
+    const actions = el(doc, 'div', 'xcad-sdk-ann-actions', undefined, [
+      btn(doc, 'xcad-sdk-btn', { 'data-xcad-ann-cancel': '1' }, [s.annCancel], () => {
         this._closeCard();
         opts._onCancel();
       }),
@@ -602,26 +565,25 @@ export class XCadAnnotationPopovers {
     const doc = this._doc;
     this._closeLightbox();
     let idx = clamp(startIndex, 0, attachments.length - 1);
-    const titleEl = createEl(doc, 'span');
-    const imgEl = createEl(doc, 'img', 'xcad-sdk-lightbox-img', undefined, { 'data-xcad-lightbox-img': '1' });
+    const titleEl = el(doc, 'span');
+    const imgEl = el(doc, 'img', 'xcad-sdk-lightbox-img', { 'data-xcad-lightbox-img': '1' });
     const render = () => {
       const cur = attachments[idx]!;
       imgEl.src = resolveAttachmentSrc(cur);
       imgEl.alt = cur.caption ?? fallbackTitle;
       titleEl.textContent = `${cur.caption || fallbackTitle || this._strings.annPhotoTitle} (${idx + 1}/${attachments.length})`;
     };
-    const headerRow = createEl(doc, 'div', 'xcad-sdk-row', undefined, undefined, [
+    const headerRow = el(doc, 'div', 'xcad-sdk-row', undefined, [
       titleEl,
-      createButton(doc, 'xcad-sdk-btn', '×', { 'data-xcad-lightbox-close': '1' }, () => this._closeLightbox()),
+      btn(doc, 'xcad-sdk-btn', { 'data-xcad-lightbox-close': '1' }, ['×'], () => this._closeLightbox()),
     ]);
     headerRow.style.justifyContent = 'space-between';
     const navRow =
       attachments.length > 1
-        ? createEl(
+        ? el(
             doc,
             'div',
             'xcad-sdk-ann-actions',
-            undefined,
             undefined,
             (
               [
@@ -629,20 +591,19 @@ export class XCadAnnotationPopovers {
                 ['›', 'data-xcad-lightbox-next', 1],
               ] as const
             ).map(([sym, attr, d]) =>
-              createButton(doc, 'xcad-sdk-btn', sym, { [attr]: '1' }, () => {
+              btn(doc, 'xcad-sdk-btn', { [attr]: '1' }, [sym], () => {
                 idx = (idx + d + attachments.length) % attachments.length;
                 render();
               }),
             ),
           )
         : null;
-    const backdrop = createEl(
+    const backdrop = el(
       doc,
       'div',
       'xcad-sdk-lightbox',
-      undefined,
       { 'data-xcad-ann-lightbox': '1' },
-      [createEl(doc, 'div', 'xcad-sdk-lightbox-card', undefined, undefined, [headerRow, imgEl, navRow])],
+      [el(doc, 'div', 'xcad-sdk-lightbox-card', undefined, [headerRow, imgEl, navRow])],
     );
     backdrop.addEventListener('click', (ev) => {
       if (ev.target === backdrop) this._closeLightbox();

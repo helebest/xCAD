@@ -736,4 +736,87 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     appWrap.unmount();
     client.dispose();
   });
+
+  it('unifies tool-fullscreen transient action UX in App.vue: swaps icon, never highlights amber, and blurs focus on click and Esc/fullscreenchange exit', async () => {
+    const client = createStubClient();
+    const appWrap = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await openStubDrawingInApp(appWrap);
+
+    let fakeFullscreenEl: Element | null = null;
+    const origFsDesc = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
+    const origReqFs = document.documentElement.requestFullscreen;
+    const origExitFs = document.exitFullscreen;
+
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => fakeFullscreenEl,
+    });
+    document.documentElement.requestFullscreen = vi.fn(async () => {
+      fakeFullscreenEl = document.documentElement;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+    document.exitFullscreen = vi.fn(async () => {
+      fakeFullscreenEl = null;
+      document.dispatchEvent(new Event('fullscreenchange'));
+    });
+
+    try {
+      const fsBtn = appWrap.get('[data-testid="tool-fullscreen"]');
+      const panBtn = appWrap.get('[data-testid="tool-pan"]');
+      const fsEl = fsBtn.element as HTMLButtonElement;
+
+      expect(fsBtn.attributes('aria-pressed')).toBeUndefined();
+      expect(fsBtn.attributes('aria-label')).toBe('全屏');
+      expect(fsBtn.get('svg path').attributes('d')).toContain('M8 3V5H4V9H2V3H8Z');
+
+      // 1. Focus + click -> enters fullscreen, swaps to inward icon, omits amber highlight, blurs button, keeps pan active
+      fsEl.focus();
+      await fsBtn.trigger('click');
+      await nextTick();
+      expect(document.documentElement.requestFullscreen).toHaveBeenCalledTimes(1);
+      expect(fsBtn.attributes('aria-label')).toBe('退出全屏');
+      expect(fsBtn.attributes('data-fullscreen')).toBe('true');
+      expect(fsBtn.attributes('aria-pressed')).toBeUndefined();
+      expect(fsBtn.classes().join(' ')).not.toContain('bg-focus-accent-surface');
+      expect(fsBtn.get('svg path').attributes('d')).toContain('M18 7H22V9H16V3H18V7Z');
+      expect(document.activeElement).not.toBe(fsEl);
+      expect(panBtn.attributes('aria-pressed')).toBe('true');
+
+      // 2. If user re-focuses fullscreen button then exits via Esc (browser fires fullscreenchange), focus MUST be cleared and outward icon restored
+      fsEl.focus();
+      expect(document.activeElement).toBe(fsEl);
+      fakeFullscreenEl = null;
+      document.dispatchEvent(new Event('fullscreenchange'));
+      await nextTick();
+      expect(fsBtn.attributes('aria-label')).toBe('全屏');
+      expect(fsBtn.attributes('data-fullscreen')).toBe('false');
+      expect(fsBtn.get('svg path').attributes('d')).toContain('M8 3V5H4V9H2V3H8Z');
+      expect(document.activeElement).not.toBe(fsEl);
+
+      // 3. Re-enter fullscreen then click fullscreen button again to exit cleanly with zero focus ring
+      await fsBtn.trigger('click');
+      await nextTick();
+      expect(fsBtn.attributes('data-fullscreen')).toBe('true');
+      fsEl.focus();
+      await fsBtn.trigger('click');
+      await nextTick();
+      expect(document.exitFullscreen).toHaveBeenCalledTimes(1);
+      expect(fsBtn.attributes('data-fullscreen')).toBe('false');
+      expect(fsBtn.attributes('aria-label')).toBe('全屏');
+      expect(document.activeElement).not.toBe(fsEl);
+    } finally {
+      if (origFsDesc) {
+        Object.defineProperty(document, 'fullscreenElement', origFsDesc);
+      } else {
+        delete (document as unknown as Record<string, unknown>).fullscreenElement;
+      }
+      document.documentElement.requestFullscreen = origReqFs;
+      document.exitFullscreen = origExitFs;
+      appWrap.unmount();
+      client.dispose();
+    }
+  });
 });

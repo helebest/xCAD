@@ -1871,4 +1871,94 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
     expect(pin?.attachments?.length).toBe(1);
     expect(pin?.attachments?.[0]?.snapshotHashHex).toBeTruthy();
   });
+
+  test('EI-14: Embedded XCadSDK.js 全屏 transient action matches standalone UX (outward/inward icon swap, zero is-active, immediate blur on enter & click/Esc exit)', async ({
+    page,
+  }) => {
+    const { job, buffersByGlobalName } = await convertTestDxfAllLayouts();
+    const modelArt = job.artifacts.find((a) => a.layoutGlobalName === '*Model_Space')!;
+    const modelBase64 = Buffer.from(buffersByGlobalName.get(modelArt.layoutGlobalName)!).toString(
+      'base64',
+    );
+
+    const host = await startBlankCrossOriginHost();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      await page.goto(host.origin);
+      await page.addScriptTag({ url: `${API_ORIGIN}/statics/XCadSDK.js` });
+
+      await page.evaluate(async (b64: string) => {
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) u8[i] = bin.charCodeAt(i);
+        const stageHost = document.createElement('div');
+        stageHost.id = 'sdk-fs-host';
+        stageHost.style.cssText = 'width:960px;height:640px;';
+        document.body.appendChild(stageHost);
+        const XCadSDKCtor = (
+          window as unknown as {
+            XCadSDK: new (opts: Record<string, unknown>) => {
+              render: (buf: ArrayBuffer) => Promise<void>;
+            };
+          }
+        ).XCadSDK;
+        const sdk = new XCadSDKCtor({ container: stageHost, language: 'zh-cn' });
+        await sdk.render(u8.buffer.slice(0));
+      }, modelBase64);
+
+      const fsBtn = page.locator('[data-xcad-entry="fullscreen"]');
+      const panBtn = page.locator('[data-xcad-entry="pan"]');
+      const fsPath = fsBtn.locator('svg path');
+
+      // 1. Default non-fullscreen state
+      await expect(fsBtn).toBeVisible();
+      await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '0');
+      await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
+      await expect(fsBtn).toHaveAttribute('title', '全屏');
+      await expect(fsBtn).not.toHaveClass(/\bis-active\b/);
+      await expect(panBtn).toHaveClass(/\bis-active\b/);
+      await expect(fsPath).toHaveAttribute('d', /^M8 3v2H4v4H2V3h6z/);
+
+      // 2. Click 全屏 -> enters browser fullscreen, swaps icon to inward fullscreenExit, zero is-active, blurs button
+      await fsBtn.click();
+      await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(true);
+      await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '1');
+      await expect(fsBtn).toHaveAttribute('aria-label', '退出全屏');
+      await expect(fsBtn).toHaveAttribute('title', '退出全屏');
+      await expect(fsBtn).not.toHaveClass(/\bis-active\b/);
+      await expect(panBtn).toHaveClass(/\bis-active\b/);
+      await expect(fsPath).toHaveAttribute('d', /^M18 7h4v2h-6V3h2v4z/);
+      await expect(fsBtn).not.toBeFocused();
+
+      // 3. Re-focus button then exit via Esc / exitFullscreen -> restores outward icon & blurs focus
+      await fsBtn.focus();
+      await expect(fsBtn).toBeFocused();
+      await page.evaluate(async () => {
+        if (document.fullscreenElement) await document.exitFullscreen();
+      });
+      await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(false);
+      await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '0');
+      await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
+      await expect(fsBtn).toHaveAttribute('title', '全屏');
+      await expect(fsPath).toHaveAttribute('d', /^M8 3v2H4v4H2V3h6z/);
+      await expect(fsBtn).not.toBeFocused();
+      await expect(panBtn).toHaveClass(/\bis-active\b/);
+
+      // 4. Re-enter via click then exit via second click -> restores outward icon & clears focus
+      await fsBtn.click();
+      await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(true);
+      await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '1');
+      await fsBtn.click();
+      await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(false);
+      await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '0');
+      await expect(fsPath).toHaveAttribute('d', /^M8 3v2H4v4H2V3h6z/);
+      await expect(fsBtn).not.toBeFocused();
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
 });
