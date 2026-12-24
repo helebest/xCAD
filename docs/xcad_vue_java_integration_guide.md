@@ -124,7 +124,7 @@ services:
   - `claims.capabilities` 为**必填数组**（缺少该字段会导致反序列化失败并返回 `401`）；`roleLabel` 为可选纯展示字段（`<= 32` 字符，不参与服务端鉴权）。
   - `POST /openapi/v1/conversions` 要求 `docScope` 为 `null` 且包含 `drawing:upload`。
   - `GET /openapi/v1/conversions/{jobId}`（以及不带 `?exp=&sig=` 的产物下载）要求 `docScope` 为 `null` 且包含 `drawing:read` 或 `drawing:upload`。
-  - 全部 9 个原子能力值为：`drawing:read`、`drawing:upload`、`drawing:delete`、`drawing:export`、`bookmark:manage`、`annotation:create`、`annotation:reply`、`annotation:manage`、`system:admin`（转换服务推荐最小集：`["drawing:read", "drawing:upload"]`）。
+  - 全部 9 个原子能力值为：`drawing:read`、`drawing:upload`、`drawing:delete`、`drawing:export`、`bookmark:manage`、`annotation:create`、`annotation:reply`、`annotation:manage`、`system:admin`（转换服务推荐最小集：`["drawing:upload"]`；**不要**在转换服务令牌中额外附带 `drawing:read`，否则该无作用域令牌还能列出托管图纸列表）。
 
 ```java
 package com.example.cad.xcad;
@@ -371,7 +371,7 @@ public class CadConversionService {
     String bearer = tokenSigner.issueServiceToken(
         "biz-java-svc",
         "Biz Java Service",
-        List.of("drawing:read", "drawing:upload"),
+        List.of("drawing:upload"),
         "转换服务",
         600);
     return restClient.post()
@@ -402,7 +402,7 @@ public class CadConversionService {
     String bearer = tokenSigner.issueServiceToken(
         "biz-java-svc",
         "Biz Java Service",
-        List.of("drawing:read", "drawing:upload"),
+        List.of("drawing:upload"),
         "转换服务",
         300);
     return restClient.get()
@@ -427,7 +427,7 @@ public class CadConversionService {
     String bearer = tokenSigner.issueServiceToken(
         "biz-java-svc",
         "Biz Java Service",
-        List.of("drawing:read", "drawing:upload"),
+        List.of("drawing:upload"),
         "转换服务",
         300);
     restClient.get()
@@ -665,7 +665,7 @@ export interface XCadSdkOptions {
   isHideMarks?: boolean;
   /** 为 true 时隐藏全部 HUD 工具栏与胶囊。 */
   isHideToolbar?: boolean;
-  /** 是否允许选中并拖拽/修改已有批注（默认 false）。 */
+  /** 是否允许拖拽夹点修改已有批注（默认 false；注意仅阻止夹点拖拽，不会阻止选中或交互删除，选中权限需单独通过 annotations.canSelectAnnotation 控制）。 */
   allowAnnotationModify?: boolean;
   /** 为 true 时，调用 render() 前必须先通过 setAccessToken() 注入非空令牌。 */
   requireAuth?: boolean;
@@ -711,7 +711,7 @@ export interface XCadAnnotationEnvelope {
     color?: string;
     lineWidthPx?: number;
     attachments?: Array<{ imageUrl?: string; image?: string; caption?: string }>;
-    /** 兼容字段：与 attachments 等价，SDK 均支持读取。 */
+    /** 兼容字段：仅在 attachments 为 null 或未传时生效；若 attachments 为空数组 []，将优先使用 attachments 且不会回退读取 photos（导致照片灯箱不打开）。 */
     photos?: Array<{ imageUrl?: string; image?: string; caption?: string }>;
     [key: string]: unknown;
   };

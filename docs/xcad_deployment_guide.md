@@ -428,7 +428,7 @@ Set-Location D:\xcad-docker
 | 运行模式 \ 鉴权模式 | `XCAD_AUTH_MODE=open`（内网免签直连） | `XCAD_AUTH_MODE=bearer`（HMAC-SHA256 强鉴权） |
 | :--- | :--- | :--- |
 | **独立模式**<br>（浏览器直连 `:8090` `@xcad/web` 工作台） | **象限 1：开箱默认**<br>浏览器直开 `http://<服务器IP>:8090` 直接管理图纸、测量批注与协同（`system:admin` 永久禁用）。 | **象限 4：企业 IAM 单点登录（SSO）**<br>未登录或 Token 过期时自动跳往企业 IAM，认证通过后携带 `v2.` Token 自动回跳原页面。双模支持 **内置 OAuth2/OIDC 直连（`.env` 纯能力映射）** 与 **外部 `XCAD_SSO_LOGIN_URL` 桥接**。 |
-| **集成模式**<br>（挂载 `/statics/XCadSDK.js`、`iframe` 嵌入或调 `/openapi/v1/*`） | **象限 2：内网免签嵌入**<br>配置 `XCAD_CORS_ALLOWED_ORIGINS`（`iframe` 再配 `XCAD_EMBED_ALLOWED_ORIGINS`），前端免传 `accessToken` 跨域嵌入。 | **象限 3：生产业务系统集成（推荐）**<br>业务后端持 `XCAD_AUTH_SECRET` 签发短期 `v2.` Bearer Token 调 `/openapi/v1/*`，前端通过 `sdk.setAccessToken(token)`（随后调用 `sdk.render(...)`）或 `XCadEmbedBridge` `postMessage` 注入凭证。 |
+| **集成模式**<br>（挂载 `/statics/XCadSDK.js`、`iframe` 嵌入或调 `/openapi/v1/*`） | **象限 2：内网免签嵌入**<br>配置 `XCAD_CORS_ALLOWED_ORIGINS`（`iframe` 再配 `XCAD_EMBED_ALLOWED_ORIGINS`），前端免传 `accessToken` 跨域嵌入。 | **象限 3：生产业务系统集成（推荐）**<br>业务后端持 `XCAD_AUTH_SECRET` 签发短期 `v2.` Bearer Token 调 `/openapi/v1/*`，前端通过 `sdk.setAccessToken(token)`（**仅用于受信任的 render URL**；加载第三方/外部存储 URL 时请先自行拉取字节再传入 `ArrayBuffer`/`Uint8Array`/`Blob`，避免令牌随 URL 发送）或 `XCadEmbedBridge` `postMessage` 注入凭证。 |
 
 ### 5.1 象限 1 & 2：内网 `open` 模式开箱直连与免签跨域嵌入
 
@@ -519,7 +519,7 @@ v2.<hex_claims_json>.<exp_unix_secs>.<hex_mac>
 
 - `doc_scope` 可选：填入后该 Token 仅允许访问指定单张图纸（用于外链审图或最小权限嵌入式预览）。
 - `role_label` 可选：仅用于 `@xcad/web` 顶栏身份胶囊展示，不参与服务端鉴权判定。
-- 业务后端也可用持有未限定范围 `system:admin` 的管理 Token 调用 `POST /openapi/v1/sessions/token` 签发短期子令牌（子令牌不可提权且永不授予 `system:admin`），前端在调用 `sdk.render(...)` 前通过 `sdk.setAccessToken(token)` 注入，或在 `iframe` 场景下通过 `XCadEmbedBridge` `postMessage` 动态注入。详细接口规范参见 [xCAD 外部系统集成技术规范](./xcad_external_integration_spec.md)。
+- 业务后端也可用持有未限定范围 `system:admin` 的管理 Token 调用 `POST /openapi/v1/sessions/token` 签发短期子令牌（子令牌不可提权且永不授予 `system:admin`）。若前端需访问受保护的**受信任** `.xcf` URL，可在调用 `sdk.render(url)` 前通过 `sdk.setAccessToken(token)` 注入（注意：`sdk.render()` 会向所有字符串 URL 自动附带该 `Authorization: Bearer` 头；若渲染外部/第三方存储 URL，切勿调用 `setAccessToken`，应先单独拉取字节后向 `sdk.render(...)` 传入 `ArrayBuffer`/`Uint8Array`/`Blob`）；`iframe` 场景下则通过 `XCadEmbedBridge` `postMessage` 动态注入。详细接口规范参见 [xCAD 外部系统集成技术规范](./xcad_external_integration_spec.md)。
 
 #### `8+1` 原子 `Capability` 完整参考表
 
