@@ -176,33 +176,62 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     const toScreen = await calibrateWorldToScreen(page);
     const snapCanvas = page.getByTestId('snap-reticle-canvas');
+    const toggleBtn = page.getByTestId('btn-osnap-toggle');
+    const snapCapsule = page.getByTestId('snap-control-capsule');
+    const mainEl = page.locator('main');
+    const cadCanvas = page.getByTestId('cad-canvas');
 
-    // F9 Passive Pan Calm: hovering endpoints in Pan mode keeps canvas calm (zero amber reticle spam)
-    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
-    const calmOrigin = toScreen(0.4, 0.3);
-    await page.mouse.move(calmOrigin.sx, calmOrigin.sy);
-    await expect(snapCanvas).toHaveAttribute('data-snap-kind', '');
-    expect(await countNonZeroCanvasPixels(page, 'snap-reticle-canvas')).toBe(0);
-
-    // Holding Alt temporarily wakes OSnap preview in Pan mode; releasing Alt returns to passive calm
-    await page.keyboard.down('Alt');
+    // Unified Global Default-ON OSnap in Pan mode: amber focus visual (zero armed-dot), live reticle, grab cursor
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
-    await page.mouse.move(calmOrigin.sx + 0.2, calmOrigin.sy + 0.2);
+    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(toggleBtn).toHaveAttribute('data-active-tone', 'focus');
+    await expect(toggleBtn).toHaveAttribute('aria-label', /已开启 5 项/);
+    await expect(page.getByTestId('osnap-armed-dot')).toHaveCount(0);
+    expect(await mainEl.evaluate((el) => getComputedStyle(el).cursor)).toBe('grab');
+    expect(await cadCanvas.evaluate((el) => getComputedStyle(el).cursor)).toBe('grab');
+
+    const panOrigin = toScreen(0.4, 0.3);
+    await page.mouse.move(panOrigin.sx, panOrigin.sy);
     await expect(snapCanvas).toHaveAttribute('data-snap-kind', 'endpoint');
-    await page.keyboard.up('Alt');
+    expect(await countNonZeroCanvasPixels(page, 'snap-reticle-canvas')).toBeGreaterThan(20);
+
+    // Active pan drag switches both <main> & <canvas> to grabbing and temporarily pauses OSnap; release resumes grab + OSnap
+    await page.mouse.down();
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
+    expect(await mainEl.evaluate((el) => getComputedStyle(el).cursor)).toBe('grabbing');
+    expect(await cadCanvas.evaluate((el) => getComputedStyle(el).cursor)).toBe('grabbing');
+    await page.mouse.up();
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
+    expect(await mainEl.evaluate((el) => getComputedStyle(el).cursor)).toBe('grab');
+    expect(await cadCanvas.evaluate((el) => getComputedStyle(el).cursor)).toBe('grab');
+
+    // 0.0 px width stability on SnapControlCapsule between ON and OFF (F3 toggle)
+    const widthOn = (await snapCapsule.boundingBox())!.width;
+    await page.keyboard.press('F3');
+    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
     await expect(snapCanvas).toHaveAttribute('data-snap-kind', '');
+    const widthOff = (await snapCapsule.boundingBox())!.width;
+    expect(Math.abs(widthOn - widthOff)).toBeLessThanOrEqual(0.5);
+    // Re-enable OSnap via F3
+    await page.keyboard.press('F3');
+    await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(toggleBtn).toHaveAttribute('data-active-tone', 'focus');
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
 
-    // Enter Measure mode (`M`) to activate precision OSnap picking for all 7 modes
+    // Enter Measure mode (`M`): cursor switches to crosshair while OSnap stays unified ON
     await page.keyboard.press('m');
     await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
-    // Closing left sub-panel via × exits Measure mode back to 平移 & pauses OSnap picking
+    expect(await mainEl.evaluate((el) => getComputedStyle(el).cursor)).toBe('crosshair');
+    expect(await cadCanvas.evaluate((el) => getComputedStyle(el).cursor)).toBe('crosshair');
+    // Closing left sub-panel via × exits Measure mode back to 平移 while keeping unified OSnap ON
     await page.getByTestId('btn-measure-subpanel-collapse').click();
     await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
     await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
-    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
-    // Re-enter Measure mode (`M`) and click active 测量 rail button to fold sub-panel while keeping OSnap picking active
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
+    await expect(toggleBtn).toHaveAttribute('data-active-tone', 'focus');
+    // Re-enter Measure mode (`M`) and click active 测量 rail button to fold sub-panel while keeping Measure + OSnap active
     await page.keyboard.press('m');
     await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
     await page.getByTestId('tool-measure').click();

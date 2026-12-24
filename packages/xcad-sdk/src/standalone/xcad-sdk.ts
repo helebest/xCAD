@@ -495,17 +495,23 @@ export class XCadSDK {
       [
         'pointerdown',
         (ev) => {
+          const btn = (ev as PointerEvent).button;
           if (
             !this._disposed &&
-            (ev as PointerEvent).button === 0 &&
-            stageEl.getAttribute('data-xcad-cursor') !== 'crosshair'
+            !this._measureDrag &&
+            (btn === 1 || (btn === 0 && stageEl.getAttribute('data-xcad-cursor') !== 'crosshair'))
           ) {
             stageEl.setAttribute('data-xcad-panning', '1');
+            if (this._hoverSnap) {
+              this._setHoverSnap(null);
+              this._redrawOverlay();
+            }
           }
         },
       ],
       ['pointerup', endPan],
       ['pointercancel', endPan],
+      ['lostpointercapture', endPan],
       [
         'pointerleave',
         () => {
@@ -1273,7 +1279,9 @@ export class XCadSDK {
     }
     let dirty = false;
     const snapActive =
-      this._viewer.getSnapSettings().enabled && (this._hud._isSnapPickingActive() || ev.altKey);
+      this._viewer.getSnapSettings().enabled &&
+      this._stageEl.getAttribute('data-xcad-panning') !== '1' &&
+      this._hud._isSnapPickingActive();
     if (snapActive) {
       const rect = this._canvasEl.getBoundingClientRect();
       const raw = this._viewer.screenToWcs(ev.clientX - rect.left, ev.clientY - rect.top);

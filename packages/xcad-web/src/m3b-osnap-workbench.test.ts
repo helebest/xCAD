@@ -372,13 +372,13 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
     });
 
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain(
-      '已就绪 5 项',
+      '已开启 5 项',
     );
     const nearestSwitch = wrapper.get('[data-testid="osnap-mode-nearest"]');
     (nearestSwitch.element as HTMLInputElement).checked = true;
     await nearestSwitch.trigger('change');
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain(
-      '已就绪 6 项',
+      '已开启 6 项',
     );
 
     const slider = wrapper.get('[data-testid="osnap-aperture-slider"]');

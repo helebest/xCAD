@@ -15,7 +15,6 @@ const props = withDefaults(
     hasBasePoint?: boolean;
     basePointText?: string | null;
     hasActiveDrawing?: boolean;
-    pickingActive?: boolean;
     hasRightPanelOpen?: boolean;
     open?: boolean | null;
   }>(),
@@ -23,7 +22,6 @@ const props = withDefaults(
     hasBasePoint: false,
     basePointText: null,
     hasActiveDrawing: true,
-    pickingActive: true,
     hasRightPanelOpen: false,
     open: null,
   },
@@ -85,18 +83,14 @@ const activeModeCount = computed(() =>
 const isStandby = computed(() => !props.hasActiveDrawing);
 const hasSelectedModes = computed(() => activeModeCount.value > 0);
 const isEmptyMask = computed(() => props.enabled && !hasSelectedModes.value);
-const isArmedCalm = computed(
-  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value && !props.pickingActive,
-);
 const showAmberActive = computed(
-  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value && props.pickingActive,
+  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value,
 );
 
 const fullStatusText = computed(() => {
   if (!props.enabled) return '已关闭';
   if (!hasSelectedModes.value) return '未选模式';
   if (isStandby.value) return '待机';
-  if (isArmedCalm.value) return `已就绪 ${activeModeCount.value} 项`;
   return `已开启 ${activeModeCount.value} 项`;
 });
 
@@ -179,19 +173,13 @@ watch(
       data-testid="snap-control-capsule"
     >
       <Button
-        :variant="isStandby || isEmptyMask || isArmedCalm ? 'subtle' : 'ghost'"
+        :variant="isStandby || isEmptyMask ? 'subtle' : 'ghost'"
         :active-tone="showAmberActive ? 'focus' : 'accent'"
         size="md"
         :pressed="enabled"
         :data-standby="isStandby ? 'true' : undefined"
-        :data-armed-calm="isArmedCalm ? 'true' : undefined"
         :data-empty-mask="isEmptyMask ? 'true' : undefined"
         :aria-label="`对象捕捉 (F3)：${fullStatusText}`"
-        :title="
-          isArmedCalm
-            ? '对象捕捉已就绪（进入测量/批注或按住 Alt 时自动吸附，F3 切换）'
-            : undefined
-        "
         class="min-h-7 max-[640px]:min-h-9 [@media(pointer:coarse)]:min-h-10 px-2 py-0.5 gap-1.5"
         data-testid="btn-osnap-toggle"
         @click="emit('update:enabled', !enabled)"
@@ -202,12 +190,6 @@ watch(
           class="w-[7px] h-[7px] rounded-[2px] border-[1.5px] border-status-warning bg-transparent shrink-0"
           aria-hidden="true"
           data-testid="osnap-empty-warning-dot"
-        />
-        <span
-          v-else-if="isArmedCalm"
-          class="w-1.5 h-1.5 rounded-sm bg-focus-accent shrink-0"
-          aria-hidden="true"
-          data-testid="osnap-armed-dot"
         />
         <span>捕捉</span>
       </Button>
@@ -273,7 +255,6 @@ watch(
           <SnapSettingsPanel
             embedded
             :standby="isStandby"
-            :picking-active="Boolean(pickingActive)"
             :open="popoverOpen"
             :enabled="enabled"
             :mask="mask"

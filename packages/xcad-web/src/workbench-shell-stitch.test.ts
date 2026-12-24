@@ -524,7 +524,7 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(coordX.classes()).toContain('text-right');
       expect(coordX.classes()).toContain('overflow-hidden');
       expect(coordX.classes()).toContain('text-ellipsis');
-      expect(coordX.attributes('title')).toBe('1234.23');
+      expect(coordX.attributes('title')).toBeUndefined();
       expect(coordY.text().trim()).toBe('8230.11');
       expect(coordY.classes()).toContain('w-[12.5ch]');
       expect(coordY.classes()).toContain('font-sans');
@@ -533,7 +533,11 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(coordY.classes()).toContain('text-right');
       expect(coordY.classes()).toContain('overflow-hidden');
       expect(coordY.classes()).toContain('text-ellipsis');
+      expect(coordY.attributes('title')).toBeUndefined();
+      await wrapper.get('[data-testid="coord-readout"]').trigger('mouseenter');
+      expect(coordX.attributes('title')).toBe('1234.23');
       expect(coordY.attributes('title')).toBe('8230.11');
+      await wrapper.get('[data-testid="coord-readout"]').trigger('mouseleave');
 
       const zoom = wrapper.get('[data-testid="zoom-readout"]');
       expect(zoom.text().trim()).toBe('125%');
@@ -583,15 +587,17 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
         wrapper.get('[data-testid="tile-progress-readout"]').element.parentElement?.className,
       ).toContain('max-[1380px]:hidden');
       expect(wrapper.find('[data-testid="measure-space-badge"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="coord-readout"]').trigger('mouseenter');
       expect(wrapper.get('[data-testid="coord-x-readout"]').attributes('title')).toBe('1234.23 mm');
       expect(wrapper.get('[data-testid="coord-y-readout"]').attributes('title')).toBe('8230.11 mm');
+      await wrapper.get('[data-testid="coord-readout"]').trigger('mouseleave');
       expect(wrapper.get('[data-testid="coord-readout"]').attributes('aria-label')).toBe(
         '坐标（单位：mm）',
       );
       expect(wrapper.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="coord-unit-readout"]').exists()).toBe(false);
 
-      // Extreme survey coordinates, zoom >= 10000%, prim >= 1,000,000 keep full title while clipped
+      // Extreme survey coordinates (>12 chars bind title unhovered; <=12 chars bind lazily on hover), zoom >= 10000%, prim >= 1,000,000 keep full title while clipped
       await wrapper.setProps({
         coordXText: '-1234567.89',
         coordYText: '123456.123456',
@@ -601,12 +607,18 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
         tileMounted: 123,
         tileTotal: 456,
       });
+      expect(wrapper.get('[data-testid="coord-x-readout"]').attributes('title')).toBeUndefined();
+      expect(wrapper.get('[data-testid="coord-y-readout"]').attributes('title')).toBe(
+        '123456.123456',
+      );
+      await wrapper.get('[data-testid="coord-readout"]').trigger('mouseenter');
       expect(wrapper.get('[data-testid="coord-x-readout"]').attributes('title')).toBe(
         '-1234567.89',
       );
       expect(wrapper.get('[data-testid="coord-y-readout"]').attributes('title')).toBe(
         '123456.123456',
       );
+      await wrapper.get('[data-testid="coord-readout"]').trigger('mouseleave');
       expect(wrapper.get('[data-testid="zoom-readout"]').text().trim()).toBe('1.25e4%');
       expect(wrapper.get('[data-testid="zoom-readout"]').attributes('title')).toBe('12500%');
       expect(wrapper.get('[data-testid="prim-readout"]').attributes('title')).toBe('1,234,567');

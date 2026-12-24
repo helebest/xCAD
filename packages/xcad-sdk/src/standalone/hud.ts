@@ -752,12 +752,7 @@ export class XCadSdkHud {
   }
 
   _isSnapPickingActive(): boolean {
-    return (
-      this._activePopover === 'measures' ||
-      this._activeMeasureTool !== null ||
-      this._activePopover === 'annotations' ||
-      this._activeAnnotationTool !== null
-    );
+    return !this._windowZoomActive;
   }
 
   private _syncActiveStates(): void {

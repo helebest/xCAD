@@ -35,7 +35,6 @@ const props = withDefaults(
     open: boolean;
     embedded?: boolean;
     standby?: boolean;
-    pickingActive?: boolean;
     enabled: boolean;
     mask: number;
     aperturePx: number;
@@ -43,7 +42,6 @@ const props = withDefaults(
   {
     embedded: false,
     standby: false,
-    pickingActive: true,
   },
 );
 

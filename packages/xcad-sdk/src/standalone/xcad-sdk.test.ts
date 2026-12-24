@@ -1350,25 +1350,32 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const stage = sdk.getStageElement() as unknown as MiniEl;
     const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
 
-    // 1. Scoped CSS exposes grab/grabbing for Pan and crosshair for Zoom/Measure/Markup
+    // 1. Scoped CSS exposes stage-level grab/grabbing/crosshair and isolates floating overlays to cursor:default
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage{');
     expect(XCAD_SDK_SCOPED_CSS).toContain('cursor:grab');
-    expect(XCAD_SDK_SCOPED_CSS).toContain('cursor:grabbing');
-    expect(XCAD_SDK_SCOPED_CSS).toContain('[data-xcad-cursor="crosshair"]');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage[data-xcad-panning="1"]{cursor:grabbing}');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage[data-xcad-cursor="crosshair"]{cursor:crosshair}');
+    for (const overlaySel of [
+      '.xcad-sdk-left-rail',
+      '.xcad-sdk-top-right',
+      '.xcad-sdk-popover',
+      '.xcad-sdk-stamp-popover',
+      '.xcad-sdk-ann-capsule',
+      '.xcad-sdk-ann-card',
+      '.xcad-sdk-progress',
+      '.xcad-sdk-error-card',
+      '.xcad-sdk-lightbox',
+    ]) {
+      expect(XCAD_SDK_SCOPED_CSS).toContain(overlaySel);
+    }
+    expect(XCAD_SDK_SCOPED_CSS).toContain('cursor:default');
 
-    // 2. Default Pan mode: cursor=grab, pointerdown sets data-xcad-panning="1", pointerup clears
-    expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
-    canvasEl.dispatch('pointerdown', { button: 0, clientX: 50, clientY: 50 });
-    expect(stage.getAttribute('data-xcad-panning')).toBe('1');
-    canvasEl.dispatch('pointerup', { button: 0, clientX: 60, clientY: 60 });
-    expect(stage.getAttribute('data-xcad-panning')).toBeNull();
-
-    // 3. Default OSnap enabled with 5 precision modes (endpoint|midpoint|intersection|perpendicular|center = 29, no nearest)
+    // 2. Default OSnap enabled with 5 precision modes (endpoint|midpoint|intersection|perpendicular|center = 29, no nearest)
     expect(stage.getAttribute('data-xcad-snap')).toBe('1');
     expect(viewer.getSnapSettings().enabled).toBe(true);
     expect(viewer.getSnapSettings().mask & (1 | 2 | 4 | 16 | 32)).toBe(1 | 2 | 4 | 16 | 32);
     expect(viewer.getSnapSettings().mask & 64).toBe(0);
 
-    // 4. Clicking 测量 auto-selects length and switches cursor to crosshair; hovering probes OSnap immediately
     vi.spyOn(viewer, 'querySnapAtWorld').mockImplementation(() =>
       viewer.getSnapSettings().enabled
         ? {
@@ -1386,6 +1393,23 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
           }
         : null,
     );
+
+    // 3. Default Pan mode: cursor=grab, hovering immediately probes OSnap; left-drag sets data-xcad-panning="1" & pauses OSnap until pointerup
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
+    canvasEl.dispatch('pointermove', { clientX: 70, clientY: 70 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBe('intersection');
+
+    canvasEl.dispatch('pointerdown', { button: 0, clientX: 50, clientY: 50 });
+    expect(stage.getAttribute('data-xcad-panning')).toBe('1');
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+    canvasEl.dispatch('pointermove', { clientX: 55, clientY: 55 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+    canvasEl.dispatch('pointerup', { button: 0, clientX: 60, clientY: 60 });
+    expect(stage.getAttribute('data-xcad-panning')).toBeNull();
+    canvasEl.dispatch('pointermove', { clientX: 75, clientY: 75 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBe('intersection');
+
+    // 4. Clicking 测量 auto-selects length, switches cursor to crosshair, keeps OSnap active, and middle-drag pauses OSnap cleanly
     stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
     expect(stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
     expect(
@@ -1394,6 +1418,13 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
         .classList.contains('is-active'),
     ).toBe(true);
     canvasEl.dispatch('pointermove', { clientX: 80, clientY: 80 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBe('intersection');
+    canvasEl.dispatch('pointerdown', { button: 1, clientX: 80, clientY: 80 });
+    expect(stage.getAttribute('data-xcad-panning')).toBe('1');
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+    canvasEl.dispatch('pointerup', { button: 1, clientX: 85, clientY: 85 });
+    expect(stage.getAttribute('data-xcad-panning')).toBeNull();
+    canvasEl.dispatch('pointermove', { clientX: 82, clientY: 82 });
     expect(stage.getAttribute('data-xcad-snap-hit')).toBe('intersection');
 
     // 5. F3 toggles OSnap OFF -> clears snap hit & sets data-xcad-snap="0"; second F3 re-enables OSnap
@@ -1476,10 +1507,20 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(annEvents).toHaveLength(1);
     expect(annEvents[0]!.content.params.slice(0, 2)).toEqual([10, 20]);
 
-    // 7. Clicking 平移 returns cursor to grab and clears active hover snap marker
+    // 7. Clicking 平移 returns cursor to grab while preserving global OSnap enabled & live hover snap; zoom-window pauses OSnap
     stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.click();
     expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
+    expect(viewer.getSnapSettings().enabled).toBe(true);
+    expect(stage.getAttribute('data-xcad-snap')).toBe('1');
+    canvasEl.dispatch('pointermove', { clientX: 78, clientY: 78 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBe('intersection');
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'zoomWindow')[0]!.click();
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
     expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+    canvasEl.dispatch('pointermove', { clientX: 79, clientY: 79 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+    expect(viewer.getSnapSettings().enabled).toBe(true);
 
     sdk.destroy();
   });
