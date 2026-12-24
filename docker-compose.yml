@@ -1,0 +1,61 @@
+services:
+  xcad:
+    image: ${XCAD_IMAGE:-xcad:latest}
+    build:
+      context: .
+      args:
+        XCAD_GIT_SHA: "${XCAD_GIT_SHA:-unknown}"
+    container_name: xcad-server
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${XCAD_PORT:-8090}:8090"
+    volumes:
+      - xcad_data:/var/lib/xcad/data
+      # To bind-mount a host directory instead of a Docker named volume, replace the line above with:
+      # - /var/lib/xcad/data:/var/lib/xcad/data
+      # Optional: mount additional customer-licensed fonts into /app/assets/fonts-open/custom
+      # - /opt/xcad/custom-fonts:/app/assets/fonts-open/custom:ro
+    environment:
+      - XCAD_ADDR=0.0.0.0:8090
+      - XCAD_DATA_DIR=/var/lib/xcad/data
+      - XCAD_STATIC_DIR=/app/web-dist
+      - XCAD_ASSETS_DIR=/app/assets
+      - XCAD_AUTH_MODE=${XCAD_AUTH_MODE:-open}
+      - XCAD_ALLOW_INSECURE_OPEN=${XCAD_ALLOW_INSECURE_OPEN:-1}
+      - XCAD_AUTH_SECRET
+      - XCAD_ALLOWED_HOSTS=${XCAD_ALLOWED_HOSTS:-localhost:${XCAD_PORT:-8090},127.0.0.1:${XCAD_PORT:-8090},[::1]:${XCAD_PORT:-8090}}
+      - XCAD_PUBLIC_ORIGIN
+      - XCAD_CORS_ALLOWED_ORIGINS
+      - XCAD_EMBED_ALLOWED_ORIGINS
+      - XCAD_OPENAPI_ALLOWED_HOSTS
+      - XCAD_MAX_CONCURRENCY
+      - XCAD_WATERMARK_FORCE
+      # Built-in OAuth2 / OIDC Enterprise IAM SSO
+      - XCAD_SSO_AUTH_URL
+      - XCAD_SSO_TOKEN_URL
+      - XCAD_SSO_USERINFO_URL
+      - XCAD_SSO_CLIENT_ID
+      - XCAD_SSO_CLIENT_SECRET
+      - XCAD_SSO_SCOPES
+      - XCAD_SSO_REDIRECT_URI
+      - XCAD_SSO_CA_CERT_PATH
+      - XCAD_SSO_TOKEN_TTL_SECS
+      - XCAD_SSO_SUB_CLAIM
+      - XCAD_SSO_NAME_CLAIM
+      - XCAD_SSO_ROLE_LABEL_CLAIM
+      - XCAD_SSO_CAPABILITIES_CLAIM
+      - XCAD_SSO_GROUP_CLAIM
+      - XCAD_SSO_CAPABILITY_MAP
+      - XCAD_SSO_DEFAULT_CAPABILITIES
+      # External SSO Bridge Mode
+      - XCAD_SSO_LOGIN_URL
+      - XCAD_SSO_LOGOUT_URL
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  xcad_data:

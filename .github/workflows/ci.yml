@@ -274,3 +274,238 @@ jobs:
 
       - name: Run real browser WebGL2 E2E tests (0 failed, 0 skipped)
         run: pnpm test:e2e
+
+  release-and-docker-smoke:
+    name: Release Package & Docker Smoke (push=false)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Verify workspace version & Git tag parity
+        run: node scripts/bump-version.mjs --check
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production Docker image (push=false)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: xcad:ci-smoke
+          build-args: |
+            XCAD_GIT_SHA=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run non-root Docker container black-box smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f xcad-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name xcad-smoke -p 18090:8090 xcad:ci-smoke
+
+          UID_ACTUAL="$(docker exec xcad-smoke id -u)"
+          if [ "${UID_ACTUAL}" != "10001" ]; then
+            echo "ERROR: Expected container UID 10001, got ${UID_ACTUAL}" >&2
+            exit 1
+          fi
+
+          HEALTHY=0
+          for _ in $(seq 1 60); do
+            STATUS="$(docker inspect --format '{{.State.Health.Status}}' xcad-smoke)"
+            if [ "${STATUS}" = "healthy" ]; then
+              HEALTHY=1
+              break
+            fi
+            if [ "${STATUS}" = "unhealthy" ]; then
+              docker logs xcad-smoke >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "${HEALTHY}" -ne 1 ]; then
+            echo "ERROR: Container did not become healthy in time" >&2
+            docker logs xcad-smoke >&2
+            exit 1
+          fi
+
+          # 1. /healthz
+          HEALTH_BODY="$(curl -fsS -H "Host: 10.20.30.40:18090" http://127.0.0.1:18090/healthz)"
+          echo "healthz: ${HEALTH_BODY}"
+          echo "${HEALTH_BODY}" | grep -q '"status":"ok"'
+
+          # 2. Workbench index.html + precompressed .js asset with Accept-Encoding: gzip
+          HTML_BODY="$(curl -fsS -H "Host: 10.20.30.40:18090" http://127.0.0.1:18090/)"
+          JS_PATH="$(printf '%s' "${HTML_BODY}" | grep -oE '/assets/[^"]+\.js' | head -n1)"
+          if [ -z "${JS_PATH}" ]; then
+            echo "ERROR: Could not find /assets/*.js reference in index.html" >&2
+            exit 1
+          fi
+          curl -fsS -D /tmp/js.headers -o /dev/null \
+            -H "Host: 10.20.30.40:18090" \
+            -H "Accept-Encoding: gzip" \
+            "http://127.0.0.1:18090${JS_PATH}"
+          grep -iq '^content-encoding:[[:space:]]*gzip' /tmp/js.headers
+
+          # 3. Standalone UMD SDK (/statics/XCadSDK.js)
+          curl -fsS -D /tmp/sdk.headers -o /dev/null \
+            -H "Host: 10.20.30.40:18090" \
+            -H "Accept-Encoding: gzip" \
+            http://127.0.0.1:18090/statics/XCadSDK.js
+          grep -iq '^content-encoding:[[:space:]]*gzip' /tmp/sdk.headers
+
+          # 4. Non-loopback literal IP Host allowed on /api/v1/drawings; unknown domain blocked (403)
+          DRAWINGS_CODE="$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Host: 10.20.30.40:18090" \
+            http://127.0.0.1:18090/api/v1/drawings)"
+          if [ "${DRAWINGS_CODE}" != "200" ]; then
+            echo "ERROR: Expected 200 for literal IP Host on /api/v1/drawings, got ${DRAWINGS_CODE}" >&2
+            exit 1
+          fi
+
+          REBIND_CODE="$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Host: evil.rebind.example:18090" \
+            http://127.0.0.1:18090/api/v1/drawings)"
+          if [ "${REBIND_CODE}" != "403" ]; then
+            echo "ERROR: Expected 403 for unapproved domain Host, got ${REBIND_CODE}" >&2
+            exit 1
+          fi
+
+          # 5. Minimal DXF multipart upload conversion (201)
+          cat <<'EOF' > /tmp/smoke.dxf
+          0
+          SECTION
+          2
+          ENTITIES
+          0
+          LINE
+          8
+          0
+          10
+          0.0
+          20
+          0.0
+          11
+          100.0
+          21
+          50.0
+          0
+          ENDSEC
+          0
+          EOF
+          UPLOAD_CODE="$(curl -sS -o /tmp/upload.json -w "%{http_code}" \
+            -H "Host: 10.20.30.40:18090" \
+            -F "file=@/tmp/smoke.dxf" \
+            http://127.0.0.1:18090/api/v1/drawings)"
+          if [ "${UPLOAD_CODE}" != "201" ]; then
+            echo "ERROR: Expected 201 for DXF upload, got ${UPLOAD_CODE}: $(cat /tmp/upload.json)" >&2
+            exit 1
+          fi
+
+          # 6. Clean SIGTERM shutdown
+          docker stop xcad-smoke
+          EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' xcad-smoke)"
+          if [ "${EXIT_CODE}" != "0" ]; then
+            echo "ERROR: Expected clean exit code 0 on docker stop, got ${EXIT_CODE}" >&2
+            exit 1
+          fi
+
+      - name: Install pinned Binaryen (wasm-opt) for release package smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          INSTALL_DIR="${RUNNER_TEMP}/binaryen"
+          mkdir -p "${INSTALL_DIR}"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${ASSET}" -o "${INSTALL_DIR}/${ASSET}"
+          tar -xzf "${INSTALL_DIR}/${ASSET}" -C "${INSTALL_DIR}"
+          echo "${INSTALL_DIR}/binaryen-${BINARYEN_VERSION}/bin" >> "${GITHUB_PATH}"
+
+      - name: Resolve wasm-bindgen version from Cargo.lock
+        id: wb
+        shell: bash
+        run: |
+          WB_VER=$(node -e '
+            const fs = require("node:fs");
+            const lock = fs.readFileSync("Cargo.lock", "utf8");
+            const m = lock.match(/\[\[package\]\]\r?\nname = "wasm-bindgen"\r?\nversion = "([^"]+)"/);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')
+          echo "version=$WB_VER" >> "$GITHUB_OUTPUT"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
+      - name: Install pinned wasm-bindgen-cli
+        shell: bash
+        run: cargo binstall --no-confirm "wasm-bindgen-cli@${{ steps.wb.outputs.version }}"
+
+      - name: Install pnpm dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package Linux host release archive & verify detached /tmp startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/package-release.mjs --target host
+          (cd dist-release && sha256sum -c SHA256SUMS.txt)
+
+          rm -rf /tmp/xcad-pkg-smoke
+          mkdir -p /tmp/xcad-pkg-smoke
+          ARCHIVE="$(ls dist-release/xcad-v*-linux-x86_64.tar.gz | head -n1)"
+          tar -xzf "${ARCHIVE}" -C /tmp/xcad-pkg-smoke
+          PKG_DIR="$(find /tmp/xcad-pkg-smoke -mindepth 1 -maxdepth 1 -type d | head -n1)"
+
+          # Verify executable mode bits preserved by pure-Node USTAR writer
+          test -x "${PKG_DIR}/xcad-server"
+          test -x "${PKG_DIR}/scripts/start.sh"
+
+          # Run completely detached from source tree with cwd=/tmp
+          (
+            cd /tmp
+            "${PKG_DIR}/xcad-server" --version
+            XCAD_ADDR="127.0.0.1:18091" \
+            XCAD_AUTH_MODE="open" \
+            XCAD_ALLOW_INSECURE_OPEN="1" \
+            XCAD_DATA_DIR="/tmp/xcad-pkg-smoke/data" \
+            "${PKG_DIR}/xcad-server" >/tmp/xcad-pkg-smoke/server.log 2>&1 &
+            SRV_PID=$!
+            trap 'kill -TERM "${SRV_PID}" 2>/dev/null || true; wait "${SRV_PID}" 2>/dev/null || true' EXIT
+
+            READY=0
+            for _ in $(seq 1 40); do
+              if XCAD_ADDR="127.0.0.1:18091" "${PKG_DIR}/xcad-server" --healthcheck; then
+                READY=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [ "${READY}" -ne 1 ]; then
+              cat /tmp/xcad-pkg-smoke/server.log >&2
+              exit 1
+            fi
+
+            curl -fsS http://127.0.0.1:18091/ >/dev/null
+            curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
+          )

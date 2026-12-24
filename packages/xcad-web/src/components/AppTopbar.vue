@@ -42,6 +42,7 @@ const props = withDefaults(
     identityOpen?: boolean | undefined;
     canUploadDrawing?: boolean;
     canExportDrawing?: boolean;
+    canSsoLogout?: boolean;
   }>(),
   {
     activeDrawingTitle: null,
@@ -62,6 +63,7 @@ const props = withDefaults(
     identityOpen: undefined,
     canUploadDrawing: true,
     canExportDrawing: true,
+    canSsoLogout: false,
   },
 );
 
@@ -74,6 +76,7 @@ const emit = defineEmits<{
   openPrint: [];
   openSettings: [];
   addDrawing: [];
+  logout: [];
 }>();
 
 const topbarRef = ref<HTMLElement | null>(null);
@@ -397,7 +400,9 @@ onUnmounted(() => {
         :peer-count="peerCount"
         :connection-state="connectionState"
         :in-collab-room="Boolean(inCollabRoom)"
+        :can-sso-logout="Boolean(canSsoLogout)"
         @update:open="emit('update:identityOpen', $event)"
+        @logout="emit('logout')"
       />
     </div>
   </header>

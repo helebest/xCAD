@@ -75,6 +75,7 @@ import {
   RiFileList2Line,
   RiFolderOpenLine,
   RiImageAddLine,
+  RiShieldKeyholeLine,
 } from '@remixicon/vue';
 import {
   AnnotationConflictError,
@@ -259,6 +260,22 @@ import {
 import { computeMatchFocusRteBbox, drawSearchHighlights } from './search-highlight';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { SNAP_KIND_LABELS, SNAP_MASK_RECOMMENDED, drawSnapReticle } from './snap-overlay';
+import {
+  buildSsoRedirectTarget,
+  clearExpectedSsoState,
+  clearPendingOidcLogin,
+  clearStoredSsoToken,
+  consumeStandaloneSsoHash,
+  describeSsoGateCopy,
+  isStandaloneSsoEligible,
+  isUnauthorizedHttpError,
+  navigateSso,
+  readStoredSsoToken,
+  writeExpectedSsoState,
+  writePendingOidcLogin,
+  type StandaloneSsoConfig,
+  type StandaloneSsoStatus,
+} from './sso-auth';
 
 const THEME_STORAGE_KEY = 'xcad-color-scheme';
 const THUMB_WIDTH = 256;
@@ -305,6 +322,119 @@ const watermarkEnforced = ref<boolean>(false);
 const watermarkOpacity = ref<number>(0.16);
 const watermarkAngleDeg = ref<number>(-28);
 const embedAllowedOrigins = ref<string[]>([]);
+const standaloneSsoEligible = ref<boolean>(false);
+const ssoConfig = ref<StandaloneSsoConfig>({
+  ssoMode: null,
+  ssoLoginUrl: null,
+  ssoLogoutUrl: null,
+});
+const ssoStatus = ref<StandaloneSsoStatus>(null);
+const hasStandaloneSsoSession = ref<boolean>(false);
+let ssoRedirectTriggered = false;
+let standaloneSsoTokenLoadedOnMount = false;
+
+const standaloneSsoGateCopy = computed(() =>
+  ssoStatus.value
+    ? describeSsoGateCopy(ssoStatus.value, Boolean(ssoConfig.value.ssoLoginUrl))
+    : null,
+);
+
+const showStandaloneSsoGate = computed<boolean>(
+  () =>
+    standaloneSsoEligible.value &&
+    authMode.value === 'bearer' &&
+    Boolean(standaloneSsoGateCopy.value) &&
+    !hasActiveDrawing.value,
+);
+
+function triggerStandaloneSsoRedirect(): boolean {
+  const loginUrl = ssoConfig.value.ssoLoginUrl;
+  if (!loginUrl || typeof window === 'undefined' || !window.location) return false;
+  if (ssoRedirectTriggered) return true;
+  ssoRedirectTriggered = true;
+  const target = buildSsoRedirectTarget(
+    { ssoMode: ssoConfig.value.ssoMode, ssoLoginUrl: loginUrl },
+    {
+      origin: window.location.origin,
+      pathname: window.location.pathname || '/',
+      search: window.location.search || '',
+    },
+  );
+  if (target.expectedState) {
+    writeExpectedSsoState(target.expectedState);
+    clearPendingOidcLogin();
+  } else {
+    clearExpectedSsoState();
+    writePendingOidcLogin();
+  }
+  navigateSso(target.url);
+  return true;
+}
+
+function handleStandaloneBearerUnauthorized(): boolean {
+  if (!standaloneSsoEligible.value || authMode.value !== 'bearer') return false;
+  clearStoredSsoToken();
+  if (!client.isDisposed() && typeof client.setAuthToken === 'function') {
+    client.setAuthToken(undefined);
+  }
+  collabClient?.disconnect();
+  hasStandaloneSsoSession.value = false;
+  sessionCapabilities.value = new Set();
+  libraryLoadError.value = null;
+  errorMessage.value = null;
+  if (
+    ssoStatus.value?.kind !== 'error' &&
+    ssoStatus.value?.kind !== 'logged-out' &&
+    ssoConfig.value.ssoLoginUrl
+  ) {
+    return triggerStandaloneSsoRedirect();
+  }
+  if (!ssoStatus.value) {
+    ssoStatus.value = { kind: 'auth-required' };
+  }
+  return true;
+}
+
+function handleRetryStandaloneSso(): void {
+  ssoStatus.value = null;
+  ssoRedirectTriggered = false;
+  clearStoredSsoToken();
+  triggerStandaloneSsoRedirect();
+}
+
+async function handleStandaloneSsoLogout(): Promise<void> {
+  clearStoredSsoToken();
+  clearExpectedSsoState();
+  clearPendingOidcLogin();
+  if (!client.isDisposed() && typeof client.setAuthToken === 'function') {
+    client.setAuthToken(undefined);
+  }
+  collabClient?.dispose();
+  collabClient = null;
+  hasStandaloneSsoSession.value = false;
+  sessionCapabilities.value = new Set();
+  embedSessionEpoch += 1;
+  embedSessionKey.value += 1;
+  loadRequestSeq += 1;
+  clearLoadingProgress();
+  serverDrawingSummaries.value = [];
+  knownFileSizeByDocId.value = {};
+  clearAllPersistedThumbnails();
+  errorMessage.value = null;
+  libraryLoadError.value = null;
+  if (drawings.value.length > 0) {
+    const openIds = drawings.value.map((d) => d.docId);
+    for (const openId of openIds) {
+      await closeDrawing(openId);
+    }
+  }
+  const logoutUrl = ssoConfig.value.ssoLogoutUrl;
+  if (logoutUrl) {
+    navigateSso(logoutUrl);
+    return;
+  }
+  ssoStatus.value = { kind: 'logged-out' };
+}
 const printDialogOpen = ref<boolean>(false);
 const printWindowCropBbox = ref<readonly [number, number, number, number] | null>(null);
 const printCropActive = ref<boolean>(false);
@@ -8500,6 +8630,9 @@ async function selectDrawing(
     await activateDrawingLayout(doc, targetLayout, reqId, false, loadingTitle);
   } catch (err) {
     if (reqId === loadRequestSeq) {
+      if (isUnauthorizedHttpError(err) && handleStandaloneBearerUnauthorized()) {
+        return;
+      }
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
   } finally {
@@ -8767,6 +8900,9 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
     await activateDrawingLayout(doc, layout, reqId, false, loadingTitle);
   } catch (err) {
     if (reqId === loadRequestSeq) {
+      if (isUnauthorizedHttpError(err) && handleStandaloneBearerUnauthorized()) {
+        return;
+      }
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
     if (rethrow) throw err;
@@ -9024,6 +9160,9 @@ async function refreshLibraryDrawings(): Promise<void> {
     syncPersistedLibraryThumbnails(serverDrawingSummaries.value, sessionEpoch);
   } catch (err) {
     if (seq !== libraryFetchSeq || sessionEpoch !== embedSessionEpoch) return;
+    if (isUnauthorizedHttpError(err) && handleStandaloneBearerUnauthorized()) {
+      return;
+    }
     libraryLoadError.value = err instanceof Error ? err.message : String(err);
   } finally {
     if (seq === libraryFetchSeq && sessionEpoch === embedSessionEpoch) {
@@ -9757,6 +9896,9 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
   } catch (err) {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       clearLoadingProgress();
+      if (isUnauthorizedHttpError(err) && handleStandaloneBearerUnauthorized()) {
+        return;
+      }
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
   } finally {
@@ -11010,6 +11152,8 @@ function applySessionMetadata(session: {
     sessionCapabilities.value = new Set(ALL_WORKBENCH_CAPABILITIES);
   }
   if (authMode.value === 'bearer') {
+    ssoStatus.value = null;
+    ssoRedirectTriggered = false;
     releaseOpenDemoIdentitySlot();
     if (session.roleLabel !== undefined) {
       const trimmed = session.roleLabel?.trim() ?? '';
@@ -11607,6 +11751,9 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
     }
   } catch (err) {
     if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
+      if (isUnauthorizedHttpError(err) && handleStandaloneBearerUnauthorized()) {
+        return;
+      }
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
     if (rethrow) throw err;
@@ -11762,14 +11909,45 @@ onMounted(() => {
       // WASM markup engine falls back gracefully in non-WASM unit test environments.
     });
 
-  const callerToken =
-    typeof client.getAuthToken === 'function' ? client.getAuthToken()?.trim() : '';
+  standaloneSsoEligible.value = isStandaloneSsoEligible();
+  let callerToken =
+    typeof client.getAuthToken === 'function' ? client.getAuthToken()?.trim() ?? '' : '';
+  if (standaloneSsoEligible.value) {
+    const hashOutcome = consumeStandaloneSsoHash();
+    if (hashOutcome.kind === 'token') {
+      if (typeof client.setAuthToken === 'function') {
+        client.setAuthToken(hashOutcome.token);
+      }
+      callerToken = hashOutcome.token;
+      standaloneSsoTokenLoadedOnMount = true;
+      ssoStatus.value = null;
+    } else if (hashOutcome.kind === 'error') {
+      if (typeof client.setAuthToken === 'function') {
+        client.setAuthToken(undefined);
+      }
+      callerToken = '';
+      standaloneSsoTokenLoadedOnMount = false;
+      ssoStatus.value = { kind: 'error', reason: hashOutcome.reason };
+    } else if (!callerToken) {
+      const storedToken = readStoredSsoToken();
+      if (storedToken) {
+        if (typeof client.setAuthToken === 'function') {
+          client.setAuthToken(storedToken);
+        }
+        callerToken = storedToken;
+        standaloneSsoTokenLoadedOnMount = true;
+      }
+    }
+  }
+
   const callerIdentity =
     typeof client.getUserIdentity === 'function' ? client.getUserIdentity() : {};
   callerConfiguredIdentityOnMount = Boolean(
-    callerToken || callerIdentity.userSub?.trim() || callerIdentity.userName?.trim(),
+    callerToken ||
+      callerIdentity.userSub?.trim() ||
+      callerIdentity.userName?.trim(),
   );
-  if (!callerConfiguredIdentityOnMount) {
+  if (!callerConfiguredIdentityOnMount && ssoStatus.value === null) {
     ensureOpenDemoIdentitySlot();
   } else {
     reviewerAvatarText.value = null;
@@ -11782,6 +11960,24 @@ onMounted(() => {
     }
   }
 
+  const initialSearchParams =
+    typeof window !== 'undefined' && window.location?.search
+      ? new URLSearchParams(window.location.search)
+      : null;
+  const initialDocId = initialSearchParams?.get('docId')?.trim() || '';
+  const initialRevId = initialSearchParams?.get('revId')?.trim() || undefined;
+  let initialContentLoadStarted = false;
+
+  const triggerInitialContentLoadIfNeeded = () => {
+    if (initialContentLoadStarted || componentUnmounted || client.isDisposed()) return;
+    initialContentLoadStarted = true;
+    if (activeView.value === 'library') {
+      void refreshLibraryDrawings();
+    } else if (initialDocId) {
+      void openDrawingById(initialDocId, initialRevId);
+    }
+  };
+
   const bootstrapSessionAndEmbed = async () => {
     let policyVerified = false;
     if (typeof client.getEmbedConfig === 'function') {
@@ -11790,9 +11986,20 @@ onMounted(() => {
         if (!componentUnmounted && !client.isDisposed()) {
           policyVerified = true;
           authMode.value = embedCfg.authMode;
+          ssoConfig.value = {
+            ssoMode: embedCfg.ssoMode ?? null,
+            ssoLoginUrl: embedCfg.ssoLoginUrl ?? null,
+            ssoLogoutUrl: embedCfg.ssoLogoutUrl ?? null,
+          };
           if (embedCfg.authMode === 'bearer') {
             releaseOpenDemoIdentitySlot();
             sessionCapabilities.value = new Set();
+          } else if (ssoStatus.value !== null) {
+            ssoStatus.value = null;
+            if (!callerConfiguredIdentityOnMount) {
+              ensureOpenDemoIdentitySlot();
+            }
+            triggerInitialContentLoadIfNeeded();
           }
           if (embedCfg.watermarkEnforced) {
             watermarkEnforced.value = true;
@@ -11806,11 +12013,41 @@ onMounted(() => {
       }
     }
 
+    if (
+      standaloneSsoEligible.value &&
+      authMode.value === 'bearer' &&
+      (ssoStatus.value?.kind === 'error' || ssoStatus.value?.kind === 'logged-out')
+    ) {
+      if (policyVerified && !componentUnmounted && !client.isDisposed()) {
+        initOrUpdateEmbedBridge();
+      }
+      return;
+    }
+
     try {
       const session = await client.getSession();
       if (componentUnmounted || client.isDisposed()) return;
       policyVerified = true;
       applySessionMetadata(session);
+      if (authMode.value === 'open' && ssoStatus.value !== null) {
+        ssoStatus.value = null;
+        triggerInitialContentLoadIfNeeded();
+      } else if (standaloneSsoEligible.value && authMode.value === 'bearer') {
+        hasStandaloneSsoSession.value = Boolean(
+          standaloneSsoTokenLoadedOnMount || readStoredSsoToken(),
+        );
+        ssoStatus.value = null;
+        if (activeView.value === 'library' && !libraryLoading.value && libraryLoadError.value) {
+          void refreshLibraryDrawings();
+        } else if (
+          activeView.value === 'workbench' &&
+          initialDocId &&
+          activeDocId.value !== initialDocId &&
+          !isLoadingDrawing.value
+        ) {
+          void openDrawingById(initialDocId, initialRevId);
+        }
+      }
       if (!collabClient) {
         initCollabClient();
       } else {
@@ -11822,14 +12059,28 @@ onMounted(() => {
       if (activeDocId.value) {
         collabClient?.connect(activeDocId.value, activeLayoutName.value);
       }
-    } catch {
+    } catch (err) {
       if (componentUnmounted || client.isDisposed()) return;
-      // Session endpoint is optional in isolated unit tests or pre-token Bearer iframe bootstrap.
-      if (!collabClient) {
-        initCollabClient();
-      }
-      if (activeDocId.value) {
-        collabClient?.connect(activeDocId.value, activeLayoutName.value);
+      if (standaloneSsoEligible.value && authMode.value === 'bearer') {
+        if (
+          isUnauthorizedHttpError(err) ||
+          (!standaloneSsoTokenLoadedOnMount && !readStoredSsoToken())
+        ) {
+          handleStandaloneBearerUnauthorized();
+        } else {
+          hasStandaloneSsoSession.value = Boolean(
+            standaloneSsoTokenLoadedOnMount || readStoredSsoToken(),
+          );
+          errorMessage.value = err instanceof Error ? err.message : String(err);
+        }
+      } else {
+        // Session endpoint is optional in isolated unit tests or pre-token Bearer iframe bootstrap.
+        if (!collabClient) {
+          initCollabClient();
+        }
+        if (activeDocId.value) {
+          collabClient?.connect(activeDocId.value, activeLayoutName.value);
+        }
       }
     }
 
@@ -11840,15 +12091,8 @@ onMounted(() => {
   };
   void bootstrapSessionAndEmbed();
 
-  if (activeView.value === 'library') {
-    void refreshLibraryDrawings();
-  } else if (typeof window !== 'undefined' && window.location?.search) {
-    const params = new URLSearchParams(window.location.search);
-    const initialDocId = params.get('docId')?.trim();
-    const initialRevId = params.get('revId')?.trim() || undefined;
-    if (initialDocId) {
-      void openDrawingById(initialDocId, initialRevId);
-    }
+  if (ssoStatus.value === null) {
+    triggerInitialContentLoadIfNeeded();
   }
 });
 
@@ -12162,7 +12406,7 @@ onUnmounted(() => {
 
       <!-- Subtle empty-state onboarding capsule when no drawing is open -->
       <div
-        v-if="activeView === 'workbench' && !hasActiveDrawing && !isLoadingDrawing"
+        v-if="activeView === 'workbench' && !hasActiveDrawing && !isLoadingDrawing && !showStandaloneSsoGate"
         class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-3 px-6 py-5 max-w-[calc(100vw-32px)] text-center bg-surface backdrop-blur-md border border-border rounded-lg shadow-window"
         data-testid="empty-prompt"
       >
@@ -12245,6 +12489,7 @@ onUnmounted(() => {
       :identity-open="identityPopoverOpen"
       :can-upload-drawing="canUploadDrawing"
       :can-export-drawing="canExportDrawing"
+      :can-sso-logout="hasStandaloneSsoSession"
       @update:active-view="handleSetActiveView"
       @update:identity-open="handleUpdateIdentityPopoverOpen"
       @toggle-layouts="handleToggleLayoutPanel"
@@ -12253,6 +12498,7 @@ onUnmounted(() => {
       @open-print="handleOpenPrintDialog"
       @open-settings="openDisplaySettings"
       @add-drawing="handleOpenUploadDialog"
+      @logout="handleStandaloneSsoLogout"
     >
       <template v-if="legacyTopbarFeatures.revisions" #revision-badge>
         <RevisionHistoryPopover
@@ -12274,6 +12520,34 @@ onUnmounted(() => {
         />
       </template>
     </AppTopbar>
+
+    <!-- Standalone Bearer Enterprise IAM SSO Status / Retry Gate -->
+    <div
+      v-if="showStandaloneSsoGate && standaloneSsoGateCopy"
+      class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[35] w-[min(400px,calc(100vw-32px))] px-6 py-5 bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window flex flex-col items-center gap-3 text-center"
+      role="status"
+      aria-live="polite"
+      data-testid="standalone-sso-gate"
+    >
+      <RiShieldKeyholeLine class="w-6 h-6 text-focus-accent shrink-0" aria-hidden="true" />
+      <div class="flex flex-col items-center gap-1">
+        <p class="m-0 text-section font-medium text-foreground">
+          {{ standaloneSsoGateCopy.title }}
+        </p>
+        <p class="m-0 text-body font-normal text-text-secondary">
+          {{ standaloneSsoGateCopy.detail }}
+        </p>
+      </div>
+      <Button
+        v-if="ssoConfig.ssoLoginUrl"
+        variant="primary"
+        size="lg"
+        data-testid="btn-sso-retry"
+        @click="handleRetryStandaloneSso"
+      >
+        重新单点登录
+      </Button>
+    </div>
 
     <!-- v2.0.0 Full Drawing Library Workspace (PR 2: Grid/List + Search + Pagination) -->
     <DrawingLibraryView

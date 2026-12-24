@@ -103,6 +103,41 @@ pub fn resolve_sdk_umd_path(
     None
 }
 
+/// Resolves the standalone single-file `XCadSDK.js` UMD bundle path including detached `exe_dir`
+/// fallbacks before the compile-time workspace fallback:
+/// 1. `resolve_sdk_umd_path(explicit_path, static_root, cwd)`
+/// 2. `<exe_dir>/web-dist/statics/XCadSDK.js`
+/// 3. `<exe_dir>/statics/XCadSDK.js`
+/// 4. `<exe_dir>/../web-dist/statics/XCadSDK.js`
+#[must_use]
+pub fn resolve_sdk_umd_path_with_exe(
+    explicit_path: Option<&Path>,
+    static_root: Option<&Path>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(found) = resolve_sdk_umd_path(explicit_path, static_root, cwd) {
+        return Some(found);
+    }
+    if let Some(ed) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let exe_web_dist = ed.join("web-dist").join("statics").join("XCadSDK.js");
+        if exe_web_dist.is_file() {
+            return Some(exe_web_dist);
+        }
+        let exe_direct = ed.join("statics").join("XCadSDK.js");
+        if exe_direct.is_file() {
+            return Some(exe_direct);
+        }
+        if let Some(parent) = ed.parent() {
+            let parent_web_dist = parent.join("web-dist").join("statics").join("XCadSDK.js");
+            if parent_web_dist.is_file() {
+                return Some(parent_web_dist);
+            }
+        }
+    }
+    None
+}
+
 fn accepts_gzip(headers: &HeaderMap) -> bool {
     let Some(raw) = headers
         .get(header::ACCEPT_ENCODING)
@@ -165,10 +200,14 @@ pub(crate) async fn serve_standalone_sdk_handler(
 
     let resolved_bundle = tokio::task::spawn_blocking(move || -> Option<CachedSdkBundle> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let path = resolve_sdk_umd_path(
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let path = resolve_sdk_umd_path_with_exe(
             explicit_sdk.as_deref().map(PathBuf::as_path),
             static_root.as_deref().map(PathBuf::as_path),
             &cwd,
+            exe_dir.as_deref(),
         )
         .or_else(|| {
             let manifest_workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -248,6 +287,56 @@ pub fn resolve_static_dir(explicit_env: Option<&str>, base_dir: &Path) -> Option
     } else {
         None
     }
+}
+
+/// Resolves the static frontend directory including detached executable-relative roots:
+/// 1. `explicit_env` (resolved against `cwd` or `exe_dir` if relative)
+/// 2. `<cwd>/web-dist`
+/// 3. `<exe_dir>/web-dist`
+/// 4. `<exe_dir>/../web-dist`
+#[must_use]
+pub fn resolve_static_dir_with_exe(
+    explicit_env: Option<&str>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p);
+            }
+            let cwd_cand = cwd.join(&p);
+            if cwd_cand.is_dir() {
+                return Some(cwd_cand);
+            }
+            if let Some(ed) = exe_dir.filter(|d| !d.as_os_str().is_empty()) {
+                let exe_cand = ed.join(&p);
+                if exe_cand.is_dir() {
+                    return Some(exe_cand);
+                }
+            }
+            return Some(p);
+        }
+    }
+    let cwd_dist = cwd.join("web-dist");
+    if cwd_dist.is_dir() {
+        return Some(cwd_dist);
+    }
+    if let Some(ed) = exe_dir.filter(|d| !d.as_os_str().is_empty()) {
+        let exe_dist = ed.join("web-dist");
+        if exe_dist.is_dir() {
+            return Some(exe_dist);
+        }
+        if let Some(parent) = ed.parent() {
+            let parent_dist = parent.join("web-dist");
+            if parent_dist.is_dir() {
+                return Some(parent_dist);
+            }
+        }
+    }
+    None
 }
 
 /// Validates and normalizes `XCAD_EMBED_ALLOWED_ORIGINS` / `XCAD_CORS_ALLOWED_ORIGINS` entries
@@ -478,11 +567,29 @@ fn cache_control_for_path(segments: &[String], mime: &str) -> &'static str {
     "public, max-age=300"
 }
 
+fn is_compressible_static_ext(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("js" | "mjs" | "css" | "wasm" | "svg" | "json")
+    )
+}
+
+fn sidecar_gz_path(canonical_file: &Path) -> PathBuf {
+    let mut os = canonical_file.as_os_str().to_os_string();
+    os.push(".gz");
+    PathBuf::from(os)
+}
+
 fn serve_file_response(
     canonical_root: &Path,
     candidate: &Path,
     segments: &[String],
     is_head: bool,
+    headers: &HeaderMap,
     embed_allowed_origins: &[String],
 ) -> Result<Response, StatusCode> {
     let canonical_file = std::fs::canonicalize(candidate).map_err(|_| StatusCode::NOT_FOUND)?;
@@ -496,12 +603,34 @@ fn serve_file_response(
 
     let mime = mime_for_path(&canonical_file);
     let cache_control = cache_control_for_path(segments, mime);
-    let len = meta.len();
+
+    let valid_gz: Option<(PathBuf, u64)> = if is_compressible_static_ext(&canonical_file) {
+        let gz_cand = sidecar_gz_path(&canonical_file);
+        std::fs::canonicalize(&gz_cand)
+            .ok()
+            .filter(|canon_gz| canon_gz.starts_with(canonical_root))
+            .and_then(|canon_gz| {
+                let gz_meta = std::fs::metadata(&canon_gz).ok()?;
+                if gz_meta.is_file() {
+                    Some((canon_gz, gz_meta.len()))
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let has_gz_sidecar = valid_gz.is_some();
+    let (serve_path, len, encoded_gzip) = match (accepts_gzip(headers), valid_gz) {
+        (true, Some((gz_path, gz_len))) => (gz_path, gz_len, true),
+        _ => (canonical_file, meta.len(), false),
+    };
 
     let body = if is_head {
         Body::empty()
     } else {
-        let bytes = std::fs::read(&canonical_file).map_err(|_| StatusCode::NOT_FOUND)?;
+        let bytes = std::fs::read(&serve_path).map_err(|_| StatusCode::NOT_FOUND)?;
         Body::from(bytes)
     };
 
@@ -510,6 +639,13 @@ fn serve_file_response(
         .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache_control)
         .header(header::CONTENT_LENGTH, len.to_string());
+
+    if encoded_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
+    if has_gz_sidecar {
+        builder = builder.header(header::VARY, "Accept-Encoding");
+    }
 
     if mime.starts_with("text/html") {
         let csp = build_frame_ancestors_csp(embed_allowed_origins);
@@ -524,8 +660,8 @@ fn serve_file_response(
 }
 
 /// Axum fallback handler serving single-binary static frontend assets with strict traversal
-/// guards, explicit `.wasm`/`.woff2` MIME + `immutable` caching, CSP `frame-ancestors`, and
-/// extensionless SPA `index.html` fallback (`S-01`).
+/// guards, explicit `.wasm`/`.woff2` MIME + `immutable` caching, offline `.gz` sidecar negotiation,
+/// CSP `frame-ancestors`, and extensionless SPA `index.html` fallback (`S-01`).
 pub(crate) async fn static_fallback_handler(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -550,11 +686,27 @@ pub(crate) async fn static_fallback_handler(
         Err(status) => return status.into_response(),
     };
 
+    // Never expose precompressed `.gz` sidecar files directly with `application/octet-stream`.
+    if segments
+        .last()
+        .is_some_and(|last| last.to_ascii_lowercase().ends_with(".gz"))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let req_headers = req.headers().clone();
     let origins = state.embed_allowed_origins.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Response, StatusCode> {
         if segments.is_empty() {
             let index_path = static_root.join("index.html");
-            return serve_file_response(&static_root, &index_path, &[], is_head, &origins);
+            return serve_file_response(
+                &static_root,
+                &index_path,
+                &[],
+                is_head,
+                &req_headers,
+                &origins,
+            );
         }
 
         let mut candidate = static_root.as_ref().clone();
@@ -563,7 +715,14 @@ pub(crate) async fn static_fallback_handler(
         }
 
         if candidate.is_file() {
-            return serve_file_response(&static_root, &candidate, &segments, is_head, &origins);
+            return serve_file_response(
+                &static_root,
+                &candidate,
+                &segments,
+                is_head,
+                &req_headers,
+                &origins,
+            );
         }
 
         // Extensionless navigation paths outside reserved prefixes fall back to `index.html`.
@@ -573,7 +732,14 @@ pub(crate) async fn static_fallback_handler(
         }
 
         let index_path = static_root.join("index.html");
-        serve_file_response(&static_root, &index_path, &[], is_head, &origins)
+        serve_file_response(
+            &static_root,
+            &index_path,
+            &[],
+            is_head,
+            &req_headers,
+            &origins,
+        )
     })
     .await;
 
