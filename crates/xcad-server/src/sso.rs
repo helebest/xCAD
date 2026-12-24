@@ -49,8 +49,18 @@ const DEFAULT_SSO_TOKEN_TTL_SECS: u64 = 28_800;
 const MIN_SSO_TOKEN_TTL_SECS: u64 = 60;
 const MAX_SSO_TOKEN_TTL_SECS: u64 = 86_400 * 7;
 const SSO_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SSO_HTTP_HEADERS_BYTES: usize = 16 * 1024;
 const MAX_SSO_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_RETURN_TO_BYTES: usize = 2048;
+const MAX_CLIENT_STATE_BYTES: usize = 128;
+
+/// Token endpoint client authentication method (`XCAD_SSO_TOKEN_AUTH_METHOD`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SsoTokenAuthMethod {
+    #[default]
+    ClientSecretBasic,
+    ClientSecretPost,
+}
 
 /// Pure `8+1` `Capability` claim/group mapping rules configured via `.env` (zero fixed roles).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +96,7 @@ pub struct OidcSsoConfig {
     pub userinfo_url: Option<String>,
     pub client_id: String,
     pub client_secret: Option<String>,
+    pub token_auth_method: SsoTokenAuthMethod,
     pub scopes: String,
     pub redirect_uri: Option<String>,
     pub logout_url: Option<String>,
@@ -161,6 +172,18 @@ impl SsoConfig {
                 validate_http_url("XCAD_SSO_REDIRECT_URI", u)?;
             }
             let client_secret = get_non_empty("XCAD_SSO_CLIENT_SECRET");
+            let token_auth_method = match get_non_empty("XCAD_SSO_TOKEN_AUTH_METHOD") {
+                None => SsoTokenAuthMethod::ClientSecretBasic,
+                Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                    "client_secret_basic" => SsoTokenAuthMethod::ClientSecretBasic,
+                    "client_secret_post" => SsoTokenAuthMethod::ClientSecretPost,
+                    other => {
+                        return Err(format!(
+                            "unsupported XCAD_SSO_TOKEN_AUTH_METHOD '{other}' (expected 'client_secret_basic' or 'client_secret_post')"
+                        ));
+                    }
+                },
+            };
             let scopes =
                 get_non_empty("XCAD_SSO_SCOPES").unwrap_or_else(|| "openid profile".to_string());
             let ca_cert_path = get_non_empty("XCAD_SSO_CA_CERT_PATH").map(PathBuf::from);
@@ -200,6 +223,7 @@ impl SsoConfig {
                     userinfo_url,
                     client_id,
                     client_secret,
+                    token_auth_method,
                     scopes,
                     redirect_uri,
                     logout_url,
@@ -427,6 +451,7 @@ pub fn resolve_sso_identity(
 #[derive(Debug, Deserialize)]
 pub(crate) struct SsoLoginQuery {
     return_to: Option<String>,
+    client_state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -442,6 +467,28 @@ struct SignedSsoState {
     return_to: String,
     redirect_uri: String,
     exp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_state: Option<String>,
+}
+
+fn validate_client_state(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_CLIENT_STATE_BYTES
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ApiError::bad_request(
+            "client_state must be 1..=128 characters matching [A-Za-z0-9._-]",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn validate_return_to(raw: &str) -> Result<String, ApiError> {
@@ -678,6 +725,7 @@ pub(crate) async fn sso_login_handler(
         None => "/".to_string(),
         Some(raw) => validate_return_to(raw)?,
     };
+    let client_state = validate_client_state(query.client_state.as_deref())?;
     let redirect_uri = resolve_redirect_uri(oidc, &headers, &uri, &state)?;
 
     let nonce = hex::encode(random_csprng_32_bytes());
@@ -692,6 +740,7 @@ pub(crate) async fn sso_login_handler(
             return_to,
             redirect_uri: redirect_uri.clone(),
             exp,
+            client_state,
         },
     )?;
 
@@ -743,7 +792,24 @@ pub(crate) async fn sso_callback_handler(
         .map(str::trim)
         .is_some_and(|e| !e.is_empty())
     {
-        return redirect_response_with_cookie("/#sso_error=iam_denied", Some(&clear_cookie));
+        let error_return_base = query
+            .state
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw_st| verify_sso_state(secret, raw_st, state.current_unix_secs()).ok())
+            .and_then(|verified| {
+                let cookie_nonce = extract_cookie_value(&headers, SSO_NONCE_COOKIE_NAME)?;
+                if !constant_time_str_eq(&cookie_nonce, &verified.nonce) {
+                    return None;
+                }
+                validate_return_to(&verified.return_to).ok()
+            });
+        let target = match error_return_base.as_deref() {
+            Some(ret) => format!("{}#sso_error=iam_denied", strip_fragment(ret)),
+            None => "/#sso_error=iam_denied".to_string(),
+        };
+        return redirect_response_with_cookie(&target, Some(&clear_cookie));
     }
 
     let Some(code) = query
@@ -854,7 +920,10 @@ pub(crate) async fn sso_callback_handler(
         }
     };
 
-    let target = format!("{return_base}#xcad_token={v2_token}");
+    let target = match verified_state.client_state.as_deref() {
+        Some(cs) => format!("{return_base}#xcad_token={v2_token}&oidc_state={cs}"),
+        None => format!("{return_base}#xcad_token={v2_token}"),
+    };
     redirect_response_with_cookie(&target, Some(&clear_cookie))
 }
 
@@ -894,10 +963,6 @@ fn validate_id_token_claims(
     Ok(())
 }
 
-fn extract_oidc_subject(claims: &Map<String, Value>, sub_claim: &str) -> Option<String> {
-    extract_string_claim(claims, sub_claim).or_else(|| extract_string_claim(claims, "sub"))
-}
-
 async fn exchange_code_for_claims(
     oidc: &OidcSsoConfig,
     code: &str,
@@ -912,18 +977,40 @@ async fn exchange_code_for_claims(
         ("client_id", &oidc.client_id),
         ("code_verifier", code_verifier),
     ];
-    if let Some(ref client_secret) = oidc.client_secret {
-        form_pairs.push(("client_secret", client_secret));
-    }
+
+    let basic_auth_header: Option<String> =
+        match (oidc.client_secret.as_deref(), oidc.token_auth_method) {
+            (Some(secret), SsoTokenAuthMethod::ClientSecretBasic) => {
+                let encoded_pair = format!(
+                    "{}:{}",
+                    percent_encode_query_component(&oidc.client_id),
+                    percent_encode_query_component(secret)
+                );
+                Some(format!(
+                    "Basic {}",
+                    base64_std_encode(encoded_pair.as_bytes())
+                ))
+            }
+            (Some(secret), SsoTokenAuthMethod::ClientSecretPost) => {
+                form_pairs.push(("client_secret", secret));
+                None
+            }
+            (None, _) => None,
+        };
+
     let form_body = encode_form_urlencoded(&form_pairs);
+    let mut token_headers: Vec<(&str, &str)> = vec![
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Accept", "application/json"),
+    ];
+    if let Some(ref auth_val) = basic_auth_header {
+        token_headers.push(("Authorization", auth_val.as_str()));
+    }
 
     let (token_status, token_body) = sso_http_request(
         "POST",
         &oidc.token_url,
-        &[
-            ("Content-Type", "application/x-www-form-urlencoded"),
-            ("Accept", "application/json"),
-        ],
+        &token_headers,
         Some(form_body.as_bytes()),
         oidc.ca_cert_path.as_deref(),
     )
@@ -935,7 +1022,8 @@ async fn exchange_code_for_claims(
     let token_json: Value = serde_json::from_slice(&token_body)
         .map_err(|e| format!("invalid token endpoint JSON: {e}"))?;
     let mut merged = Map::new();
-    let mut id_token_sub: Option<String> = None;
+    let mut id_token_std_sub: Option<String> = None;
+    let mut id_token_custom_sub: Option<String> = None;
 
     if let Some(id_token_val) = token_json.get("id_token") {
         let id_token = id_token_val
@@ -945,7 +1033,12 @@ async fn exchange_code_for_claims(
         let jwt_claims = decode_jwt_payload_claims(id_token)
             .ok_or_else(|| "failed decoding id_token JWT payload".to_string())?;
         validate_id_token_claims(&jwt_claims, &oidc.client_id, now_secs)?;
-        id_token_sub = extract_oidc_subject(&jwt_claims, &oidc.claim_mapping.sub_claim);
+        let std_sub = extract_string_claim(&jwt_claims, "sub")
+            .ok_or_else(|| "id_token missing required standard 'sub' claim".to_string())?;
+        id_token_std_sub = Some(std_sub);
+        if oidc.claim_mapping.sub_claim != "sub" {
+            id_token_custom_sub = extract_string_claim(&jwt_claims, &oidc.claim_mapping.sub_claim);
+        }
         for (k, v) in jwt_claims {
             merged.insert(k, v);
         }
@@ -974,10 +1067,20 @@ async fn exchange_code_for_claims(
         let ui_obj = ui_json
             .as_object()
             .ok_or_else(|| "userinfo endpoint response is not a JSON object".to_string())?;
-        let userinfo_sub = extract_oidc_subject(ui_obj, &oidc.claim_mapping.sub_claim);
-        if let (Some(ref id_sub), Some(ref ui_sub)) = (&id_token_sub, &userinfo_sub) {
-            if id_sub != ui_sub {
-                return Err("id_token subject does not match userinfo subject".to_string());
+        if let Some(ref id_std_sub) = id_token_std_sub {
+            let ui_std_sub = extract_string_claim(ui_obj, "sub").ok_or_else(|| {
+                "userinfo response missing required standard 'sub' claim".to_string()
+            })?;
+            if ui_std_sub != *id_std_sub {
+                return Err("id_token standard 'sub' does not match userinfo 'sub'".to_string());
+            }
+        }
+        if oidc.claim_mapping.sub_claim != "sub" {
+            let ui_custom_sub = extract_string_claim(ui_obj, &oidc.claim_mapping.sub_claim);
+            if let (Some(ref id_c), Some(ref ui_c)) = (&id_token_custom_sub, &ui_custom_sub) {
+                if id_c != ui_c {
+                    return Err("id_token custom subject claim does not match userinfo".to_string());
+                }
             }
         }
         for (k, v) in ui_obj {
@@ -1134,34 +1237,84 @@ pub(crate) async fn sso_http_request(
 
         let mut resp_buf = Vec::with_capacity(4096);
         let mut tmp = [0u8; 4096];
+        let mut parsed_head: Option<(usize, u16, Option<usize>, bool)> = None;
+        let max_total_bytes = MAX_SSO_HTTP_HEADERS_BYTES + MAX_SSO_HTTP_RESPONSE_BYTES;
+
         loop {
             let n = stream
                 .read(&mut tmp)
                 .await
                 .map_err(|e| format!("failed reading SSO HTTP response: {e}"))?;
             if n == 0 {
+                if let Some((body_start, _, Some(expected_len), false)) = parsed_head {
+                    if resp_buf.len().saturating_sub(body_start) < expected_len {
+                        return Err(
+                            "truncated SSO HTTP response body before Content-Length".to_string()
+                        );
+                    }
+                }
                 break;
             }
-            let remain = MAX_SSO_HTTP_RESPONSE_BYTES.saturating_sub(resp_buf.len());
+
+            let remain = max_total_bytes.saturating_sub(resp_buf.len());
             let take = n.min(remain);
             resp_buf.extend_from_slice(&tmp[..take]);
-            if resp_buf.len() >= MAX_SSO_HTTP_RESPONSE_BYTES {
-                break;
+
+            if parsed_head.is_none() {
+                if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if pos > MAX_SSO_HTTP_HEADERS_BYTES {
+                        return Err("SSO HTTP response headers exceed size limit".to_string());
+                    }
+                    let (status, content_len, is_chunked) =
+                        parse_http_headers_meta(&resp_buf[..pos])?;
+                    if content_len.is_some_and(|cl| cl > MAX_SSO_HTTP_RESPONSE_BYTES) {
+                        return Err(
+                            "SSO HTTP response Content-Length exceeds size limit".to_string()
+                        );
+                    }
+                    parsed_head = Some((pos + 4, status, content_len, is_chunked));
+                } else if resp_buf.len() > MAX_SSO_HTTP_HEADERS_BYTES {
+                    return Err("SSO HTTP response headers exceed size limit".to_string());
+                }
+            }
+
+            if let Some((body_start, _, content_len, is_chunked)) = parsed_head {
+                let body_slice = &resp_buf[body_start..];
+                if is_chunked {
+                    if is_chunked_body_complete(body_slice)? {
+                        break;
+                    }
+                    if body_slice.len() > MAX_SSO_HTTP_RESPONSE_BYTES + 4096 {
+                        return Err("chunked SSO HTTP response exceeds size limit".to_string());
+                    }
+                } else if let Some(expected_len) = content_len {
+                    if body_slice.len() >= expected_len {
+                        resp_buf.truncate(body_start + expected_len);
+                        break;
+                    }
+                } else if body_slice.len() >= MAX_SSO_HTTP_RESPONSE_BYTES {
+                    break;
+                }
             }
         }
 
-        parse_http_response(&resp_buf)
+        let Some((body_start, status, _, is_chunked)) = parsed_head else {
+            return Err("malformed SSO HTTP response".to_string());
+        };
+        let raw_body = &resp_buf[body_start..];
+        let body = if is_chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        Ok((status, body))
     })
     .await
     .map_err(|_| "SSO HTTP request timed out".to_string())?
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed SSO HTTP response".to_string())?;
-    let head_str = std::str::from_utf8(&raw[..head_end])
+fn parse_http_headers_meta(head_bytes: &[u8]) -> Result<(u16, Option<usize>, bool), String> {
+    let head_str = std::str::from_utf8(head_bytes)
         .map_err(|_| "non-UTF-8 SSO HTTP response headers".to_string())?;
     let mut lines = head_str.split("\r\n");
     let status_line = lines
@@ -1174,23 +1327,69 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .ok_or_else(|| format!("malformed SSO HTTP status line '{status_line}'"))?;
 
     let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+            let name = k.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if name.eq_ignore_ascii_case("content-length") {
+                let parsed_cl = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid SSO HTTP Content-Length header".to_string())?;
+                if let Some(prev) = content_len {
+                    if prev != parsed_cl {
+                        return Err("conflicting SSO HTTP Content-Length headers".to_string());
+                    }
+                }
+                content_len = Some(parsed_cl);
             }
         }
     }
+    Ok((status, content_len, is_chunked))
+}
 
-    let raw_body = &raw[head_end + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(raw_body)?
-    } else {
-        raw_body.to_vec()
-    };
-    Ok((status, body))
+fn is_chunked_body_complete(mut input: &[u8]) -> Result<bool, String> {
+    let mut total_decoded: usize = 0;
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(false);
+        };
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .map_err(|_| "invalid chunk size encoding".to_string())?;
+        let hex_len = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_len, 16)
+            .map_err(|_| format!("invalid chunk size '{hex_len}'"))?;
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            if input.starts_with(b"\r\n") {
+                return Ok(true);
+            }
+            if input.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        total_decoded = total_decoded
+            .checked_add(chunk_len)
+            .ok_or_else(|| "chunked HTTP body size overflow".to_string())?;
+        if total_decoded > MAX_SSO_HTTP_RESPONSE_BYTES {
+            return Err("chunked HTTP body exceeds maximum allowed size".to_string());
+        }
+        let need = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        if input.len() < need {
+            return Ok(false);
+        }
+        if &input[chunk_len..need] != b"\r\n" {
+            return Err("missing CRLF after chunk payload".to_string());
+        }
+        input = &input[need..];
+    }
 }
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
@@ -1206,15 +1405,57 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| format!("invalid chunk size '{hex_len}'"))?;
         input = &input[crlf + 2..];
         if chunk_len == 0 {
-            break;
+            if input.starts_with(b"\r\n") || input.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            return Err("truncated chunked trailer terminator".to_string());
         }
-        if input.len() < chunk_len + 2 {
+        let next_len = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| "chunked HTTP body size overflow".to_string())?;
+        if next_len > MAX_SSO_HTTP_RESPONSE_BYTES {
+            return Err("chunked HTTP body exceeds maximum allowed size".to_string());
+        }
+        let need = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| "chunk size overflow".to_string())?;
+        if input.len() < need {
             return Err("truncated chunk payload".to_string());
         }
+        if &input[chunk_len..need] != b"\r\n" {
+            return Err("missing CRLF after chunk payload".to_string());
+        }
         out.extend_from_slice(&input[..chunk_len]);
-        input = &input[chunk_len + 2..];
+        input = &input[need..];
     }
     Ok(out)
+}
+
+fn base64_std_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 fn base64url_encode(input: &[u8]) -> String {
@@ -1328,8 +1569,24 @@ mod tests {
             let dec = base64url_decode(&enc).unwrap();
             assert_eq!(dec.as_slice(), sample);
         }
+        assert_eq!(base64_std_encode(b"xcad:secret"), "eGNhZDpzZWNyZXQ=");
         let chunked = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
+        assert!(is_chunked_body_complete(chunked).unwrap());
         assert_eq!(decode_chunked_body(chunked).unwrap(), b"hello world");
+
+        let chunked_with_trailer = b"5\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        assert!(is_chunked_body_complete(chunked_with_trailer).unwrap());
+        assert_eq!(decode_chunked_body(chunked_with_trailer).unwrap(), b"hello");
+
+        // Missing final trailer CRLF must be incomplete and fail decoding.
+        let truncated_trailer = b"5\r\nhello\r\n0\r\n";
+        assert!(!is_chunked_body_complete(truncated_trailer).unwrap());
+        assert!(decode_chunked_body(truncated_trailer).is_err());
+
+        // Overflowing chunk length must fail cleanly without panic.
+        let huge_chunk = b"ffffffffffffffff\r\nabcd\r\n0\r\n\r\n";
+        assert!(is_chunked_body_complete(huge_chunk).is_err());
+        assert!(decode_chunked_body(huge_chunk).is_err());
     }
 
     #[tokio::test]

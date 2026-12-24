@@ -68,9 +68,10 @@ Set-Location D:\xcad\xcad-v<version>-windows-x86_64
 
 默认开箱配置为内网直连模式（`XCAD_AUTH_MODE=open`、`XCAD_ALLOW_INSECURE_OPEN=1`）。生产环境或对接业务系统时：
 
-1. 一键生成 256 位随机密钥并切换至 `bearer` 模式：
-   - Linux：`./scripts/start.sh --generate-bearer-secret`
-   - Windows：`.\scripts\start.ps1 -GenerateBearerSecret`
+1. 生成 256 位随机密钥并切换至 `bearer` 模式：
+   - **原生正式发行包（Linux）**：`./scripts/start.sh --generate-bearer-secret`
+   - **原生正式发行包（Windows）**：`.\scripts\start.ps1 -GenerateBearerSecret`
+   - **离线 Docker 部署包**：先生成 64 位十六进制密钥（Linux：`openssl rand -hex 32`；Windows PowerShell：`$b=New-Object byte[] 32; [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b|ForEach-Object{$_.ToString('x2')})`），再编辑 `.env` 设置 `XCAD_AUTH_MODE=bearer`、`XCAD_ALLOW_INSECURE_OPEN=0` 与 `XCAD_AUTH_SECRET=<密钥>`，最后重新执行 `./deploy.sh`（或 `.\deploy.ps1`）。
 2. 按需编辑 `.env`：
    - **独立工作台直连企业 IAM（内置 OAuth2 / OIDC）**：填写 `XCAD_SSO_AUTH_URL`、`XCAD_SSO_TOKEN_URL`、`XCAD_SSO_CLIENT_ID`、`XCAD_SSO_CLIENT_SECRET` 及 `XCAD_SSO_GROUP_CLAIM` / `XCAD_SSO_CAPABILITY_MAP`；
    - **外部 SSO 桥接**：填写 `XCAD_SSO_LOGIN_URL` 与可选 `XCAD_SSO_LOGOUT_URL`；

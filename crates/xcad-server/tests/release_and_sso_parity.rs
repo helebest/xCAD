@@ -238,6 +238,8 @@ async fn open_mode_allow_insecure_open_permits_lan_literal_ips_while_blocking_do
         "192.168.10.50:18090",
         "10.0.12.34",
         "[fd12:3456:789a::1]:18090",
+        "[::ffff:192.168.10.50]:18090",
+        "[::ffff:127.0.0.1]:8090",
         "127.0.0.1:8090",
         "localhost:8090",
     ] {
@@ -264,6 +266,7 @@ async fn open_mode_allow_insecure_open_permits_lan_literal_ips_while_blocking_do
         "localhost.attacker.example:8090",
         "127.0.0.1:9999",
         "[::1]:9999",
+        "[::ffff:127.0.0.1]:9999",
     ] {
         let resp = app
             .clone()
@@ -757,7 +760,9 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
     let iam_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let iam_addr = iam_listener.local_addr().unwrap();
     let recorded_token_body = Arc::new(Mutex::new(String::new()));
+    let recorded_token_auth = Arc::new(Mutex::new(Option::<String>::None));
     let recorded_token_body_srv = Arc::clone(&recorded_token_body);
+    let recorded_token_auth_srv = Arc::clone(&recorded_token_auth);
 
     let iam_task = tokio::spawn(async move {
         loop {
@@ -765,6 +770,7 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
                 break;
             };
             let rec = Arc::clone(&recorded_token_body_srv);
+            let rec_auth = Arc::clone(&recorded_token_auth_srv);
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -806,6 +812,15 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
 
                 let (status_line, resp_json) = if first_line.starts_with("POST /token ") {
                     *rec.lock().unwrap() = body.clone();
+                    let req_auth = head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    *rec_auth.lock().unwrap() = req_auth;
                     let params = parse_query_params_test(&body);
                     match params.get("code").map(String::as_str) {
                         Some("good_code_reviewer") => {
@@ -918,6 +933,38 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
                                 .to_string(),
                             )
                         }
+                        Some("bad_id_token_missing_sub") => {
+                            let id_token = make_unsigned_jwt_test(&serde_json::json!({
+                                "name": "NoSub",
+                                "aud": "xcad-enterprise-web",
+                                "exp": 1_800_003_600u64
+                            }));
+                            (
+                                "HTTP/1.1 200 OK",
+                                serde_json::json!({
+                                    "access_token": "tok-reviewer-xyz",
+                                    "token_type": "Bearer",
+                                    "id_token": id_token
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Some("bad_userinfo_missing_sub") => {
+                            let id_token = make_unsigned_jwt_test(&serde_json::json!({
+                                "sub": "iam-user-77",
+                                "aud": "xcad-enterprise-web",
+                                "exp": 1_800_003_600u64
+                            }));
+                            (
+                                "HTTP/1.1 200 OK",
+                                serde_json::json!({
+                                    "access_token": "tok-missing-sub-xyz",
+                                    "token_type": "Bearer",
+                                    "id_token": id_token
+                                })
+                                .to_string(),
+                            )
+                        }
                         _ => (
                             "HTTP/1.1 500 Internal Server Error",
                             r#"{"error":"server_error"}"#.to_string(),
@@ -952,6 +999,15 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
                             serde_json::json!({
                                 "sub": "iam-unmapped",
                                 "groups": ["guest-none"]
+                            })
+                            .to_string(),
+                        )
+                    } else if auth_hdr == "Bearer tok-missing-sub-xyz" {
+                        (
+                            "HTTP/1.1 200 OK",
+                            serde_json::json!({
+                                "name": "MissingSub",
+                                "groups": ["cad-reviewers"]
                             })
                             .to_string(),
                         )
@@ -1137,7 +1193,7 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
         .unwrap();
     assert_eq!(tampered_cb.status(), StatusCode::UNAUTHORIZED);
 
-    // IAM error=... -> 302 /#sso_error=iam_denied
+    // IAM error=... without state/cookie -> 302 /#sso_error=iam_denied
     let denied_cb = app
         .clone()
         .oneshot(
@@ -1157,6 +1213,29 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
         Some("/#sso_error=iam_denied")
     );
 
+    // IAM error=... WITH verified state + matching cookie preserves return_to (`/?docId=doc_42#sso_error=iam_denied`)
+    let denied_with_state_cb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/sso/callback?error=access_denied&state={state_param}"
+                ))
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_with_state_cb.status(), StatusCode::FOUND);
+    assert_eq!(
+        denied_with_state_cb
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/?docId=doc_42#sso_error=iam_denied")
+    );
+
     // Upstream token exchange failure AND invalid id_token / sub mismatch -> 302 <return_to>#sso_error=exchange_failed
     for bad_code in [
         "trigger_500",
@@ -1165,6 +1244,8 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
         "bad_id_token_exp",
         "bad_id_token_nbf",
         "bad_sub_mismatch",
+        "bad_id_token_missing_sub",
+        "bad_userinfo_missing_sub",
     ] {
         let fail_exchange_cb = app
             .clone()
@@ -1258,9 +1339,17 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
         !state_payload_b64.contains(&base64url_encode_test(b"code_verifier")),
         "state payload must not serialize code_verifier"
     );
-    assert_eq!(
-        token_form.get("client_secret").map(String::as_str),
-        Some("iam-client-secret-99")
+    // Default token auth method is `client_secret_basic`: Basic Authorization header sent, client_secret omitted from form body!
+    assert!(
+        !token_form.contains_key("client_secret"),
+        "default client_secret_basic must omit client_secret from POST form body"
+    );
+    let token_auth_hdr = recorded_token_auth.lock().unwrap().clone();
+    assert!(
+        token_auth_hdr
+            .as_deref()
+            .is_some_and(|h| h.starts_with("Basic ")),
+        "default client_secret_basic must send Authorization: Basic header, got {token_auth_hdr:?}"
     );
 
     // Verify the minted v2. token authenticates GET /api/v1/session cleanly!
@@ -1303,6 +1392,305 @@ async fn sso_oidc_01_and_03_full_pkce_loop_and_security_defenses_against_mock_ia
         .await
         .unwrap();
     assert_eq!(expired_cb.status(), StatusCode::UNAUTHORIZED);
+
+    iam_task.abort();
+}
+
+#[tokio::test]
+async fn sso_oidc_client_state_binding_token_auth_methods_and_chunked_iam_responses() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use xcad_server::{
+        auth::AuthMode,
+        sso::{SsoConfig, SsoMode, SsoTokenAuthMethod},
+    };
+
+    // 1. Validate XCAD_SSO_TOKEN_AUTH_METHOD parsing.
+    let err = SsoConfig::from_env_map(|k| match k {
+        "XCAD_SSO_AUTH_URL" => Some("http://127.0.0.1:9000/auth".to_string()),
+        "XCAD_SSO_TOKEN_URL" => Some("http://127.0.0.1:9000/token".to_string()),
+        "XCAD_SSO_CLIENT_ID" => Some("c1".to_string()),
+        "XCAD_SSO_TOKEN_AUTH_METHOD" => Some("invalid_method".to_string()),
+        _ => None,
+    });
+    assert!(err.is_err());
+
+    let post_cfg = SsoConfig::from_env_map(|k| match k {
+        "XCAD_SSO_AUTH_URL" => Some("http://127.0.0.1:9000/auth".to_string()),
+        "XCAD_SSO_TOKEN_URL" => Some("http://127.0.0.1:9000/token".to_string()),
+        "XCAD_SSO_CLIENT_ID" => Some("c1".to_string()),
+        "XCAD_SSO_TOKEN_AUTH_METHOD" => Some("client_secret_post".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    match post_cfg.mode {
+        SsoMode::Oidc(o) => assert_eq!(o.token_auth_method, SsoTokenAuthMethod::ClientSecretPost),
+        other => panic!("expected OIDC mode, got {other:?}"),
+    }
+
+    // 2. Ephemeral Mock IAM returning Transfer-Encoding: chunked JSON responses & recording token auth headers/body.
+    let iam_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let iam_addr = iam_listener.local_addr().unwrap();
+    let last_req = Arc::new(Mutex::new((Option::<String>::None, String::new())));
+    let last_req_srv = Arc::clone(&last_req);
+
+    let iam_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = iam_listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&last_req_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut target_len: Option<usize> = None;
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if target_len.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            let cl = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            target_len = Some(pos + 4 + cl);
+                        }
+                    }
+                    if target_len.is_some_and(|tot| raw.len() >= tot) {
+                        break;
+                    }
+                }
+                let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0);
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let body =
+                    String::from_utf8_lossy(&raw[(head_end + 4).min(raw.len())..]).to_string();
+                let auth_hdr = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("authorization") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+                *rec.lock().unwrap() = (auth_hdr, body);
+
+                let exp = xcad_server::auth::now_unix_secs() + 3600;
+                let id_token = make_unsigned_jwt_test(&serde_json::json!({
+                    "sub": "u-chunked",
+                    "name": "Chunked User",
+                    "aud": "xcad-post-client",
+                    "exp": exp
+                }));
+                let payload = serde_json::json!({
+                    "access_token": "tok-chunked",
+                    "token_type": "Bearer",
+                    "id_token": id_token
+                })
+                .to_string();
+                let chunked = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    payload.len(),
+                    payload
+                );
+                let _ = sock.write_all(chunked.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+        }
+    });
+
+    // Test (a): client_secret_post + client_state -> oidc_state roundtrip + invalid client_state 400.
+    let data_dir = TempDir::new().unwrap();
+    let secret = b"sso-oidc-client-state-secret-32b!".to_vec();
+    let sso_post = SsoConfig::from_env_map(|k| match k {
+        "XCAD_SSO_AUTH_URL" => Some(format!("http://{iam_addr}/authorize")),
+        "XCAD_SSO_TOKEN_URL" => Some(format!("http://{iam_addr}/token")),
+        "XCAD_SSO_CLIENT_ID" => Some("xcad-post-client".to_string()),
+        "XCAD_SSO_CLIENT_SECRET" => Some("post-secret-123".to_string()),
+        "XCAD_SSO_TOKEN_AUTH_METHOD" => Some("client_secret_post".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let mut cfg = ServerConfig::new(data_dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    cfg.sso = sso_post;
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    // Invalid client_state -> 400 Bad Request.
+    for bad_cs in ["bad/slash", "bad%20space", &"a".repeat(129)] {
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/auth/sso/login?return_to=%2F&client_state={bad_cs}"
+                    ))
+                    .header(header::HOST, "127.0.0.1:8090")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "{bad_cs}");
+    }
+
+    // Valid client_state -> returned as &oidc_state=<cs> in callback fragment!
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(
+                    "/api/v1/auth/sso/login?return_to=%2F%3FdocId%3Ddoc_9&client_state=tx_01.ab-CD",
+                )
+                .header(header::HOST, "127.0.0.1:8090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::FOUND);
+    let cookie_kv = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let auth_loc = login
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let st = parse_query_params_test(auth_loc.split_once('?').unwrap().1)
+        .remove("state")
+        .unwrap();
+
+    let cb = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/auth/sso/callback?code=c_ok&state={st}"))
+                .header(header::COOKIE, &cookie_kv)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), StatusCode::FOUND);
+    let cb_loc = cb
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        cb_loc.starts_with("/?docId=doc_9#xcad_token=v2.")
+            && cb_loc.ends_with("&oidc_state=tx_01.ab-CD"),
+        "expected &oidc_state=tx_01.ab-CD in fragment, got: {cb_loc}"
+    );
+    let (auth_hdr, form_body) = last_req.lock().unwrap().clone();
+    assert!(
+        auth_hdr.is_none(),
+        "client_secret_post must not send Authorization: Basic header"
+    );
+    assert_eq!(
+        parse_query_params_test(&form_body)
+            .get("client_secret")
+            .map(String::as_str),
+        Some("post-secret-123")
+    );
+
+    // Test (b): Public PKCE (no client_secret) sends neither Basic header nor client_secret.
+    let sso_pub = SsoConfig::from_env_map(|k| match k {
+        "XCAD_SSO_AUTH_URL" => Some(format!("http://{iam_addr}/authorize")),
+        "XCAD_SSO_TOKEN_URL" => Some(format!("http://{iam_addr}/token")),
+        "XCAD_SSO_CLIENT_ID" => Some("xcad-post-client".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let mut cfg_pub = ServerConfig::new(data_dir.path());
+    cfg_pub.auth_mode = AuthMode::Bearer { secret };
+    cfg_pub.sso = sso_pub;
+    let app_pub = build_app_router_with_config(cfg_pub).unwrap();
+    let login_pub = app_pub
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/auth/sso/login?return_to=%2F")
+                .header(header::HOST, "127.0.0.1:8090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie_pub = login_pub
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let st_pub = parse_query_params_test(
+        login_pub
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split_once('?')
+            .unwrap()
+            .1,
+    )
+    .remove("state")
+    .unwrap();
+    let cb_pub = app_pub
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/sso/callback?code=c_pub&state={st_pub}"
+                ))
+                .header(header::COOKIE, &cookie_pub)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_pub.status(), StatusCode::FOUND);
+    let cb_pub_loc = cb_pub
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        cb_pub_loc.starts_with("/#xcad_token=v2.") && !cb_pub_loc.contains("oidc_state="),
+        "omitted client_state must not append oidc_state, got: {cb_pub_loc}"
+    );
+    let (pub_auth_hdr, pub_form_body) = last_req.lock().unwrap().clone();
+    assert!(pub_auth_hdr.is_none());
+    assert!(!parse_query_params_test(&pub_form_body).contains_key("client_secret"));
 
     iam_task.abort();
 }

@@ -66,11 +66,58 @@ function Import-DotEnv {
         $idx = $line.IndexOf('=')
         if ($idx -lt 1) { continue }
         $k = $line.Substring(0, $idx).Trim()
+        if (-not ($k -match '^[A-Za-z_][A-Za-z0-9_]*$')) { continue }
         $v = $line.Substring($idx + 1).Trim()
-        if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+        if (($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) -or ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2)) {
             $v = $v.Substring(1, $v.Length - 2)
+        } else {
+            if ($v -match '^(.*?)\s+#.*$') {
+                $v = $Matches[1].TrimEnd()
+            } elseif ($v -match '^\s*#') {
+                $v = ''
+            }
         }
-        [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+        if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($k, 'Process'))) {
+            [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+        }
+    }
+}
+
+function Protect-EnvFileAcl {
+    param([string]$FilePath)
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $icaclsArgs = @($FilePath, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '*S-1-5-32-544:(F)')
+    if ($currentSid -and $currentSid -ne 'S-1-5-18' -and $currentSid -ne 'S-1-5-32-544') {
+        $icaclsArgs += "*${currentSid}:(M)"
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & icacls.exe @icaclsArgs | Out-Null
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        throw "Failed to restrict ACL on $FilePath via icacls.exe (exit code $code)."
+    }
+}
+
+function Invoke-NativeServerProbe {
+    param(
+        [string]$Executable,
+        [string[]]$Arguments
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = (& $Executable @Arguments 2>$null)
+        return [PSCustomObject]@{
+            ExitCode = $LASTEXITCODE
+            Output   = ($output -join "`n").Trim()
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
 }
 
@@ -99,6 +146,7 @@ if (-not (Test-Path $EnvFile)) {
 }
 
 if ($GenerateBearerSecret) {
+    Protect-EnvFileAcl -FilePath $EnvFile
     $bytes = New-Object byte[] 32
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try {
@@ -110,7 +158,7 @@ if ($GenerateBearerSecret) {
     Set-EnvKey -FilePath $EnvFile -Key 'XCAD_AUTH_MODE' -Value 'bearer'
     Set-EnvKey -FilePath $EnvFile -Key 'XCAD_ALLOW_INSECURE_OPEN' -Value '0'
     Set-EnvKey -FilePath $EnvFile -Key 'XCAD_AUTH_SECRET' -Value $secret
-    Write-Host "[xcad] Configured bearer mode in $EnvFile with a new 256-bit XCAD_AUTH_SECRET."
+    Write-Host "[xcad] Configured bearer mode in $EnvFile with a new 256-bit XCAD_AUTH_SECRET (ACL restricted)."
     Write-Host "[xcad] Start xCAD with: .\scripts\start.ps1"
     exit 0
 }
@@ -161,8 +209,8 @@ for ($i = 0; $i -lt 40; $i++) {
         Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue
         throw "xcad-server.exe exited prematurely (code $($proc.ExitCode)). Check $StdErrLog"
     }
-    & $BinPath --healthcheck 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $probe = Invoke-NativeServerProbe -Executable $BinPath -Arguments @('--healthcheck')
+    if ($probe.ExitCode -eq 0) {
         $ready = $true
         break
     }
@@ -174,7 +222,8 @@ if (-not $ready) {
 }
 
 $port = ($env:XCAD_ADDR -split ':')[-1]
-$ver = (& $BinPath --version 2>$null)
+$verProbe = Invoke-NativeServerProbe -Executable $BinPath -Arguments @('--version')
+$ver = if ($verProbe.Output) { $verProbe.Output } else { 'xcad-server' }
 Write-Host "[xcad] Started successfully (PID $($proc.Id), $ver)."
 Write-Host "[xcad] Local URL: http://127.0.0.1:$port"
 foreach ($ip in (Get-LanIpv4Addresses)) {

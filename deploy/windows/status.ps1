@@ -13,8 +13,20 @@ if (Test-Path $EnvFile) {
         $idx = $line.IndexOf('=')
         if ($idx -lt 1) { continue }
         $k = $line.Substring(0, $idx).Trim()
+        if (-not ($k -match '^[A-Za-z_][A-Za-z0-9_]*$')) { continue }
         $v = $line.Substring($idx + 1).Trim()
-        [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+        if (($v.StartsWith('"') -and $v.EndsWith('"') -and $v.Length -ge 2) -or ($v.StartsWith("'") -and $v.EndsWith("'") -and $v.Length -ge 2)) {
+            $v = $v.Substring(1, $v.Length - 2)
+        } else {
+            if ($v -match '^(.*?)\s+#.*$') {
+                $v = $Matches[1].TrimEnd()
+            } elseif ($v -match '^\s*#') {
+                $v = ''
+            }
+        }
+        if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($k, 'Process'))) {
+            [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+        }
     }
 }
 
@@ -38,10 +50,18 @@ if (-not (Test-Path $BinPath)) {
     throw "Server executable not found: $BinPath"
 }
 
-$ver = (& $BinPath --version 2>$null)
-Write-Host "[xcad] Version: $ver"
-& $BinPath --healthcheck 2>$null | Out-Null
-if ($LASTEXITCODE -eq 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+    $ver = (& $BinPath --version 2>$null)
+    Write-Host "[xcad] Version: $ver"
+    & $BinPath --healthcheck 2>$null | Out-Null
+    $hcCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+
+if ($hcCode -eq 0) {
     $addr = if ($env:XCAD_ADDR) { $env:XCAD_ADDR } else { '0.0.0.0:8090' }
     Write-Host "[xcad] Health:  OK ($addr/healthz)"
     exit 0

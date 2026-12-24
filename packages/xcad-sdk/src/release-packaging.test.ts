@@ -168,6 +168,18 @@ describe('bump-version.mjs version & Git tag governance', () => {
     const root = createMockWorkspace('0.1.0');
 
     expect(() => mod.bumpWorkspaceVersions(root, 'not-a-semver')).toThrow(/semver/i);
+    expect(() => mod.bumpWorkspaceVersions(root, '1.2.3-01')).toThrow(/semver/i);
+    expect(mod.isValidSemVer('1.2.3-01')).toBe(false);
+    expect(mod.isValidSemVer('1.2.3-rc.1')).toBe(true);
+    expect(mod.isValidSemVer('1.2.3-0')).toBe(true);
+    expect(mod.isValidSemVer('1.2.3+build.01')).toBe(true);
+
+    // Atomic pre-validation: malformed package.json must fail before modifying Cargo.toml
+    const brokenRoot = createMockWorkspace('0.1.0');
+    const brokenWebPkg = path.join(brokenRoot, 'packages', 'xcad-web', 'package.json');
+    fs.writeFileSync(brokenWebPkg, '{ invalid json', 'utf8');
+    expect(() => mod.bumpWorkspaceVersions(brokenRoot, '2.0.0')).toThrow();
+    expect(fs.readFileSync(path.join(brokenRoot, 'Cargo.toml'), 'utf8')).toContain('version = "0.1.0"');
 
     const updated = mod.bumpWorkspaceVersions(root, '1.2.3');
     expect(updated.version).toBe('1.2.3');
@@ -476,6 +488,7 @@ describe('package-docker-offline.mjs offline Docker bundle staging & archive', (
       outStageDir: stageDir,
     });
 
+    expect(dockerMod.formatDockerImageTag('1.2.3+build.1', 'amd64')).toBe('xcad:v1.2.3_build.1-amd64');
     expect(staged.imageTag).toBe('xcad:v0.1.0-amd64');
     const envExample = fs.readFileSync(path.join(stageDir, '.env.example'), 'utf8');
     expect(envExample).toContain('XCAD_IMAGE=xcad:v0.1.0-amd64');
@@ -578,6 +591,7 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
       'XCAD_SSO_USERINFO_URL',
       'XCAD_SSO_CLIENT_ID',
       'XCAD_SSO_CLIENT_SECRET',
+      'XCAD_SSO_TOKEN_AUTH_METHOD',
       'XCAD_SSO_GROUP_CLAIM',
       'XCAD_SSO_CAPABILITY_MAP',
       'XCAD_SSO_DEFAULT_CAPABILITIES',
@@ -613,25 +627,50 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(startSh).toContain('--healthcheck');
     expect(startSh).toContain('load_env_file');
     expect(startSh).toContain('is_xcad_pid');
+    expect(startSh).toContain('ENVIRON["UPSERT_VAL"]');
+    expect(startSh).toContain('umask 077');
     expect(startSh).not.toContain('. "${ENV_FILE}"');
+    expect(startSh).not.toContain('/cmdline');
 
     const statusSh = fs.readFileSync(path.join(REPO_ROOT, 'deploy/linux/status.sh'), 'utf8');
     expect(statusSh).toContain('load_env_file');
     expect(statusSh).toContain('is_xcad_pid');
     expect(statusSh).not.toContain('. "${ENV_FILE}"');
+    expect(statusSh).not.toContain('/cmdline');
 
     const stopSh = fs.readFileSync(path.join(REPO_ROOT, 'deploy/linux/stop.sh'), 'utf8');
     expect(stopSh).toContain('is_xcad_pid');
+    expect(stopSh).not.toContain('/cmdline');
 
     const startPs1 = fs.readFileSync(path.join(REPO_ROOT, 'deploy/windows/start.ps1'), 'utf8');
     expect(startPs1).toContain('-GenerateBearerSecret');
     expect(startPs1).toContain('--healthcheck');
+    expect(startPs1).toContain('icacls.exe');
+    expect(startPs1).toContain('*S-1-5-18:(F)');
+    expect(startPs1).toContain('*S-1-5-32-544:(F)');
+    expect(startPs1).toContain("ErrorActionPreference = 'Continue'");
+
+    const statusPs1 = fs.readFileSync(path.join(REPO_ROOT, 'deploy/windows/status.ps1'), 'utf8');
+    expect(statusPs1).toContain("ErrorActionPreference = 'Continue'");
 
     const stopPs1 = fs.readFileSync(path.join(REPO_ROOT, 'deploy/windows/stop.ps1'), 'utf8');
     expect(stopPs1).toContain("ProcessName -ne 'xcad-server'");
+    expect(stopPs1).toContain('Stop-ScheduledTask');
+
+    const taskPs1 = fs.readFileSync(path.join(REPO_ROOT, 'deploy/windows/install-service-task.ps1'), 'utf8');
+    expect(taskPs1).toContain('Register-ScheduledTask');
+    expect(taskPs1).toContain('-WorkingDirectory $AppDir');
+
+    const nginxConf = fs.readFileSync(path.join(REPO_ROOT, 'deploy/nginx/nginx-https.conf.example'), 'utf8');
+    expect(nginxConf).toContain('client_max_body_size 512m;');
+    expect(nginxConf).toContain('/ws/v1/collab');
+    expect(nginxConf).toContain('proxy_buffering off;');
+    expect(nginxConf).toContain('ECDHE-ECDSA-AES128-GCM-SHA256');
+    expect(nginxConf).not.toContain('HIGH:!aNULL:!MD5');
 
     const readmeDeploy = fs.readFileSync(path.join(REPO_ROOT, 'deploy/README-DEPLOY.md'), 'utf8');
     expect(readmeDeploy).toContain('xcad_meta.sqlite3');
+    expect(readmeDeploy).toContain('openssl rand -hex 32');
 
     const relModForTargets = await import(
       pathToFileURL(path.join(REPO_ROOT, 'scripts', 'package-release.mjs')).href
@@ -642,14 +681,6 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     const winAll = relModForTargets.resolveTargetsForCli('all', 'win32', 'x64');
     expect(winAll.targets).toEqual(['linux-x64', 'linux-arm64', 'windows-x64']);
     expect(winAll.notice).toBeNull();
-
-    const taskPs1 = fs.readFileSync(path.join(REPO_ROOT, 'deploy/windows/install-service-task.ps1'), 'utf8');
-    expect(taskPs1).toContain('Register-ScheduledTask');
-
-    const nginxConf = fs.readFileSync(path.join(REPO_ROOT, 'deploy/nginx/nginx-https.conf.example'), 'utf8');
-    expect(nginxConf).toContain('client_max_body_size 512m;');
-    expect(nginxConf).toContain('/ws/v1/collab');
-    expect(nginxConf).toContain('proxy_buffering off;');
 
     expect(fs.existsSync(path.join(REPO_ROOT, 'deploy/windows/stop.ps1'))).toBe(true);
     expect(fs.existsSync(path.join(REPO_ROOT, 'deploy/windows/status.ps1'))).toBe(true);
@@ -696,8 +727,15 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     const gitignore = fs.readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8');
     expect(gitignore).toMatch(/^\/dist-release\/$/m);
 
+    const gitattributes = fs.readFileSync(path.join(REPO_ROOT, '.gitattributes'), 'utf8');
+    expect(gitattributes).toContain('*.mjs text eol=lf');
+    expect(gitattributes).toContain('*.sh text eol=lf');
+    expect(gitattributes).toContain('*.service text eol=lf');
+    expect(gitattributes).toContain('Dockerfile text eol=lf');
+
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
     expect(ciYml).toContain('release-and-docker-smoke:');
+    expect(ciYml).toContain('fetch-tags: true');
     expect(ciYml).toContain('push: false');
     expect(ciYml).toContain('load: true');
     expect(ciYml).toContain('node scripts/bump-version.mjs --check');

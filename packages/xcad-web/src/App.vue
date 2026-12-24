@@ -343,8 +343,7 @@ const showStandaloneSsoGate = computed<boolean>(
   () =>
     standaloneSsoEligible.value &&
     authMode.value === 'bearer' &&
-    Boolean(standaloneSsoGateCopy.value) &&
-    !hasActiveDrawing.value,
+    Boolean(standaloneSsoGateCopy.value),
 );
 
 function triggerStandaloneSsoRedirect(): boolean {
@@ -363,9 +362,12 @@ function triggerStandaloneSsoRedirect(): boolean {
   if (target.expectedState) {
     writeExpectedSsoState(target.expectedState);
     clearPendingOidcLogin();
+  } else if (target.pendingOidcState) {
+    clearExpectedSsoState();
+    writePendingOidcLogin(target.pendingOidcState);
   } else {
     clearExpectedSsoState();
-    writePendingOidcLogin();
+    clearPendingOidcLogin();
   }
   navigateSso(target.url);
   return true;
@@ -403,6 +405,7 @@ function handleRetryStandaloneSso(): void {
 }
 
 async function handleStandaloneSsoLogout(): Promise<void> {
+  ssoStatus.value = { kind: 'logged-out' };
   clearStoredSsoToken();
   clearExpectedSsoState();
   clearPendingOidcLogin();
@@ -433,7 +436,6 @@ async function handleStandaloneSsoLogout(): Promise<void> {
     navigateSso(logoutUrl);
     return;
   }
-  ssoStatus.value = { kind: 'logged-out' };
 }
 const printDialogOpen = ref<boolean>(false);
 const printWindowCropBbox = ref<readonly [number, number, number, number] | null>(null);
@@ -12062,10 +12064,12 @@ onMounted(() => {
     } catch (err) {
       if (componentUnmounted || client.isDisposed()) return;
       if (standaloneSsoEligible.value && authMode.value === 'bearer') {
-        if (
-          isUnauthorizedHttpError(err) ||
-          (!standaloneSsoTokenLoadedOnMount && !readStoredSsoToken())
-        ) {
+        const hasConfiguredAuthToken = Boolean(
+          standaloneSsoTokenLoadedOnMount ||
+            readStoredSsoToken() ||
+            (typeof client.getAuthToken === 'function' ? client.getAuthToken()?.trim() : ''),
+        );
+        if (isUnauthorizedHttpError(err) || !hasConfiguredAuthToken) {
           handleStandaloneBearerUnauthorized();
         } else {
           hasStandaloneSsoSession.value = Boolean(

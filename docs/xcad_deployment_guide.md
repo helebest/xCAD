@@ -153,8 +153,8 @@ node scripts/bump-version.mjs --check --require-tag
 # 仅构建当前宿主机平台正式包（无需 Docker，速度最快）
 pnpm release:package:host
 
-# 一次性构建全部三端正式包（linux-x86_64、linux-arm64、windows-x86_64）
-# 在 Windows / macOS 上构建 Linux 双架构包会自动通过 docker buildx binary-export 提取原生二进制
+# 在 Windows x64 宿主机 + Docker Buildx 上一次性构建全部三端正式包（windows-x86_64、linux-x86_64、linux-arm64）
+# 在 Linux / macOS 宿主机上默认构建 Linux 双架构包（windows-x86_64 需在 Windows x64 宿主机上构建）
 pnpm release:package
 
 # 按需指定目标平台、跳过前端重复构建或启用正式发版 Tag 校验
@@ -244,6 +244,9 @@ sudo ufw allow 8090/tcp
 首次启动时，`scripts/start.sh` 会自动将 `config/.env.example` 复制为 `.env`，并自动探测本机非回环网卡 IP 与 `hostname` 写入 `XCAD_ALLOWED_HOSTS`：
 
 ```bash
+# 若先前使用 sudo 解压，先为当前非 root 运行用户授予 /opt/xcad 写权限
+# （生产部署推荐直接执行下一步 sudo ./scripts/install-systemd.sh，由其统一配置专用 xcad 用户属主）
+sudo chown -R "$(id -un):$(id -gn)" /opt/xcad
 cd /opt/xcad
 
 # 后台启动（默认内网 open 模式，自动执行 --healthcheck 探活并打印访问地址）
@@ -572,6 +575,7 @@ sequenceDiagram
 | `XCAD_SSO_USERINFO_URL` | 否 | 空 | 可选 UserInfo 端点；未配置时直接解析 TLS 直连返回的 `id_token` Payload Claims，配置后合并两处 Claims |
 | `XCAD_SSO_CLIENT_ID` | 是 | - | 在企业 IAM 注册的 Client ID |
 | `XCAD_SSO_CLIENT_SECRET` | 否 | 空 | 在企业 IAM 注册的 Client Secret（Confidential Client 必填，公共 PKCE Client 可留空） |
+| `XCAD_SSO_TOKEN_AUTH_METHOD` | 否 | `client_secret_basic` | Token 端点客户端认证方式：默认 `client_secret_basic`（HTTP Basic），兼容部分 IAM 可设为 `client_secret_post`（表单字段提交） |
 | `XCAD_SSO_SCOPES` | 否 | `openid profile` | 申请的 OAuth2 Scope（如需部门/组信息请按 IAM 要求追加 `groups` 等） |
 | `XCAD_SSO_REDIRECT_URI` | 否 | 自动拼接 | 回调地址；未填时自动基于 `XCAD_PUBLIC_ORIGIN`（或合法 `Host`）拼接 `/api/v1/auth/sso/callback` |
 | `XCAD_SSO_CA_CERT_PATH` | 否 | 系统根证书 | 企业内网私有 CA 根证书 PEM 路径（如 `/etc/ssl/certs/corp-root-ca.pem`） |
@@ -714,7 +718,7 @@ server {
     ssl_certificate     /etc/nginx/ssl/cad.example.com.fullchain.pem;
     ssl_certificate_key /etc/nginx/ssl/cad.example.com.key;
     ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_ciphers         ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     ssl_prefer_server_ciphers on;
 
     # 支持超大型 DWG / 图纸包上传（按企业实际需求调整）
@@ -761,6 +765,9 @@ server {
 > **切勿在运行中直接 `cp` 正在写入的 SQLite 主文件而忽略 `-wal`**，这可能导致备份库不一致。请使用 `sqlite3 .backup` 在线热备（或先停机后整目录快照）。
 
 ```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
 # 示例：Linux 每日凌晨在线热备脚本（假设 XCAD_DATA_DIR=/var/lib/xcad/data）
 BACKUP_DIR="/var/backups/xcad/$(date +%F)"
 mkdir -p "$BACKUP_DIR"

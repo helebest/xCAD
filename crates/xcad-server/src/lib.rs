@@ -1448,11 +1448,22 @@ fn parse_host_header_strict(authority: &str) -> Option<(&str, Option<u16>)> {
     }
 }
 
+fn normalize_ip_addr(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let clean = host.trim_end_matches('.');
     clean.eq_ignore_ascii_case("localhost")
         || clean
             .parse::<std::net::IpAddr>()
+            .map(normalize_ip_addr)
             .is_ok_and(|ip| ip.is_loopback())
 }
 
@@ -1497,9 +1508,14 @@ fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
 
     // 2. Exact bound non-loopback listener IP + port (e.g. LAN interface).
     if let Some(bound) = state.listen_addr {
-        if !bound.ip().is_loopback()
-            && !bound.ip().is_unspecified()
-            && req_host.parse::<std::net::IpAddr>().ok() == Some(bound.ip())
+        let bound_norm = normalize_ip_addr(bound.ip());
+        if !bound_norm.is_loopback()
+            && !bound_norm.is_unspecified()
+            && req_host
+                .parse::<std::net::IpAddr>()
+                .map(normalize_ip_addr)
+                .ok()
+                == Some(bound_norm)
             && (bound.port() == 0
                 || req_port_opt == Some(bound.port())
                 || (req_port_opt.is_none() && matches!(bound.port(), 80 | 443)))
@@ -1510,13 +1526,14 @@ fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
 
     // 2b. Out-of-the-box LAN / Docker open mode (`XCAD_AUTH_MODE=open` + `XCAD_ALLOW_INSECURE_OPEN=1`)
     //     on an unspecified wildcard listener (`0.0.0.0` / `[::]`): allow non-loopback literal IP
-    //     `Host` headers regardless of external mapped port. Literal IPs bypass DNS resolution and
-    //     cannot be DNS-rebound, while all domain names and loopback port checks stay enforced.
+    //     `Host` headers regardless of external mapped port. Normalize IPv4-mapped IPv6 addresses
+    //     first so `[::ffff:127.0.0.1]:9999` never bypasses the loopback port-match check.
     if state.auth_mode == AuthMode::Open
         && state.allow_insecure_open
         && state.listen_addr.is_some_and(|b| b.ip().is_unspecified())
         && req_host
             .parse::<std::net::IpAddr>()
+            .map(normalize_ip_addr)
             .is_ok_and(|ip| !ip.is_loopback())
     {
         return true;

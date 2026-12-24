@@ -20,7 +20,7 @@ export const WORKSPACE_RUST_CRATES = [
 ];
 
 const SEMVER_RE =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 export function isValidSemVer(value) {
   return typeof value === 'string' && SEMVER_RE.test(value.trim());
@@ -254,13 +254,13 @@ export function verifyVersionParity(
   };
 }
 
-function updateJsonVersion(filePath, nextSemVer) {
+function prepareJsonVersionUpdate(filePath, nextSemVer) {
   const raw = fs.readFileSync(filePath, 'utf8');
   const eol = detectEol(raw);
   const parsed = JSON.parse(raw);
   parsed.version = nextSemVer;
   const serialized = `${JSON.stringify(parsed, null, 2).replace(/\n/g, eol)}${eol}`;
-  fs.writeFileSync(filePath, serialized, 'utf8');
+  return { filePath, content: serialized };
 }
 
 export function bumpWorkspaceVersions(rootDir, nextSemVer) {
@@ -273,30 +273,37 @@ export function bumpWorkspaceVersions(rootDir, nextSemVer) {
   const rootPkgPath = path.join(rootDir, 'package.json');
   const pkgFiles = listWorkspacePackageJsonFiles(rootDir);
 
-  // Stage all modifications in memory first so failures never leave partial writes.
-  const nextCargoToml = replaceCargoWorkspaceVersion(fs.readFileSync(cargoTomlPath, 'utf8'), nextSemVer);
-  let nextCargoLock = null;
+  // Stage and validate all modifications in memory first so failures never leave partial writes.
+  const pendingWrites = [
+    {
+      filePath: cargoTomlPath,
+      content: replaceCargoWorkspaceVersion(fs.readFileSync(cargoTomlPath, 'utf8'), nextSemVer),
+    },
+  ];
+
   let updatedCrates = [];
+  let hasCargoLock = false;
   if (fs.existsSync(cargoLockPath)) {
+    hasCargoLock = true;
     const res = replaceCargoLockMemberVersions(fs.readFileSync(cargoLockPath, 'utf8'), nextSemVer);
-    nextCargoLock = res.text;
+    pendingWrites.push({ filePath: cargoLockPath, content: res.text });
     updatedCrates = res.updatedCrates;
   }
 
-  fs.writeFileSync(cargoTomlPath, nextCargoToml, 'utf8');
-  if (nextCargoLock !== null) {
-    fs.writeFileSync(cargoLockPath, nextCargoLock, 'utf8');
-  }
-  updateJsonVersion(rootPkgPath, nextSemVer);
+  pendingWrites.push(prepareJsonVersionUpdate(rootPkgPath, nextSemVer));
   for (const rel of pkgFiles) {
-    updateJsonVersion(path.join(rootDir, rel), nextSemVer);
+    pendingWrites.push(prepareJsonVersionUpdate(path.join(rootDir, rel), nextSemVer));
+  }
+
+  for (const item of pendingWrites) {
+    fs.writeFileSync(item.filePath, item.content, 'utf8');
   }
 
   return {
     version: nextSemVer,
     updatedFiles: [
       'Cargo.toml',
-      ...(nextCargoLock !== null ? ['Cargo.lock'] : []),
+      ...(hasCargoLock ? ['Cargo.lock'] : []),
       'package.json',
       ...pkgFiles,
     ],

@@ -14,21 +14,23 @@ is_xcad_pid() {
   local pid="$1"
   [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
   kill -0 "${pid}" 2>/dev/null || return 1
-  local comm=""
+  local exe_path="" exe_base="" comm=""
+  if [ -L "/proc/${pid}/exe" ]; then
+    exe_path="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+    exe_path="${exe_path% (deleted)}"
+    exe_base="$(basename "${exe_path}" 2>/dev/null || true)"
+    if [ "${exe_base}" = "xcad-server" ]; then
+      return 0
+    fi
+  fi
   if [ -r "/proc/${pid}/comm" ]; then
     comm="$(cat "/proc/${pid}/comm" 2>/dev/null || true)"
-  elif command -v ps >/dev/null 2>&1; then
-    comm="$(ps -p "${pid}" -o comm= 2>/dev/null | tr -d '[:space:]' || true)"
-  fi
-  if [ "${comm}" = "xcad-server" ]; then
-    return 0
-  fi
-  if [ -r "/proc/${pid}/cmdline" ]; then
-    if tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -Fq "xcad-server"; then
+    if [ "${comm}" = "xcad-server" ]; then
       return 0
     fi
   elif command -v ps >/dev/null 2>&1; then
-    if ps -p "${pid}" -o args= 2>/dev/null | grep -Fq "xcad-server"; then
+    comm="$(ps -p "${pid}" -o comm= 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -n "${comm}" ] && [ "$(basename "${comm}")" = "xcad-server" ]; then
       return 0
     fi
   fi

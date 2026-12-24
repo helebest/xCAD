@@ -22,6 +22,14 @@ export function resolveDefaultArch(nodeArch = process.arch) {
   return 'amd64';
 }
 
+export function formatDockerImageTag(version, arch) {
+  if (!VALID_ARCHES.has(arch)) {
+    throw new Error(`Unsupported Docker architecture: "${arch}" (expected amd64 or arm64)`);
+  }
+  const safeVersion = String(version).replace(/\+/g, '_');
+  return `xcad:v${safeVersion}-${arch}`;
+}
+
 export function stripComposeBuildBlock(composeText) {
   const lines = normalizeLfText(composeText).split('\n');
   const out = [];
@@ -86,7 +94,7 @@ export function stageDockerOfflineBundle({
   }
   fs.mkdirSync(outStageDir, { recursive: true });
 
-  const imageTag = `xcad:v${version}-${arch}`;
+  const imageTag = formatDockerImageTag(version, arch);
   const imageFileName = `xcad-v${version}-${arch}.tar.gz`;
 
   // 1. Exported image archive
@@ -235,7 +243,7 @@ async function main() {
 
   try {
     for (const arch of arches) {
-      const imageTag = `xcad:v${version}-${arch}`;
+      const imageTag = formatDockerImageTag(version, arch);
       const rawImageTar = path.join(tempWorkDir, `xcad-v${version}-${arch}.tar`);
       const imageTarGz = path.join(tempWorkDir, `xcad-v${version}-${arch}.tar.gz`);
 

@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$AppDir = Split-Path -Parent $ScriptDir
 $StartScript = Join-Path $ScriptDir 'start.ps1'
 
 if ($Uninstall) {
@@ -26,7 +27,8 @@ if (-not (Test-Path $StartScript)) {
 
 $action = New-ScheduledTaskAction `
     -Execute 'powershell.exe' `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$StartScript`" -Foreground"
+    -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$StartScript`" -Foreground" `
+    -WorkingDirectory $AppDir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `

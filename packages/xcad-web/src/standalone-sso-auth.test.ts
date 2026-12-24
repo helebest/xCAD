@@ -5,6 +5,8 @@ import App from './App.vue';
 import {
   SSO_BEARER_TOKEN_STORAGE_KEY,
   SSO_EXPECTED_STATE_STORAGE_KEY,
+  SSO_PENDING_OIDC_STORAGE_KEY,
+  buildSsoRedirectTarget,
   setSsoNavigator,
 } from './sso-auth';
 
@@ -141,13 +143,22 @@ describe('Standalone Enterprise IAM SSO (@xcad/web)', () => {
     await vi.waitFor(() => {
       expect(navigated).toHaveLength(1);
     });
-    expect(navigated[0]).toBe('/api/v1/auth/sso/login?return_to=%2F%3FdocId%3Ddoc-sso-1');
+    const loginUrl = new URL(navigated[0]!, window.location.origin);
+    expect(loginUrl.pathname).toBe('/api/v1/auth/sso/login');
+    expect(loginUrl.searchParams.get('return_to')).toBe('/?docId=doc-sso-1');
+    const issuedClientState = loginUrl.searchParams.get('client_state') ?? '';
+    expect(issuedClientState).toMatch(/^[0-9a-f]{32}$/);
+    expect(window.sessionStorage.getItem(SSO_PENDING_OIDC_STORAGE_KEY)).toBe(issuedClientState);
     wrap1.unmount();
     client1.dispose();
 
-    // Simulate OIDC callback returning to /?docId=doc-sso-1#xcad_token=v2.oidc-valid-token
+    // Simulate OIDC callback returning to /?docId=doc-sso-1#xcad_token=v2.oidc-valid-token&oidc_state=<client_state>
     navigated.length = 0;
-    window.history.replaceState(null, '', '/?docId=doc-sso-1#xcad_token=v2.oidc-valid-token');
+    window.history.replaceState(
+      null,
+      '',
+      `/?docId=doc-sso-1#xcad_token=v2.oidc-valid-token&oidc_state=${issuedClientState}`,
+    );
     const client2 = makeOidcBearerClient({
       ssoMode: 'oidc',
       ssoLoginUrl: '/api/v1/auth/sso/login',
@@ -158,10 +169,11 @@ describe('Standalone Enterprise IAM SSO (@xcad/web)', () => {
       expect(wrap2.find('[data-testid="active-drawing-title"]').exists()).toBe(true);
     });
 
-    // Hash scrubbed immediately, token persisted in sessionStorage, zero redirect loop
+    // Hash scrubbed immediately, token persisted in sessionStorage, pending OIDC state consumed, zero redirect loop
     expect(window.location.hash).toBe('');
     expect(window.location.search).toBe('?docId=doc-sso-1');
     expect(window.sessionStorage.getItem(SSO_BEARER_TOKEN_STORAGE_KEY)).toBe('v2.oidc-valid-token');
+    expect(window.sessionStorage.getItem(SSO_PENDING_OIDC_STORAGE_KEY)).toBeNull();
     expect(navigated).toHaveLength(0);
     expect(wrap2.get('[data-testid="active-drawing-title"]').text()).toContain(
       'xcad-sso-target-plan.dxf',
@@ -204,7 +216,13 @@ describe('Standalone Enterprise IAM SSO (@xcad/web)', () => {
     const retryBtn = wrap.get('[data-testid="btn-sso-retry"]');
     expect(retryBtn.text()).toContain('重新单点登录');
     await retryBtn.trigger('click');
-    expect(navigated).toEqual(['/api/v1/auth/sso/login?return_to=%2F%3FdocId%3Ddoc-sso-1']);
+    expect(navigated).toHaveLength(1);
+    const retryUrl = new URL(navigated[0]!, window.location.origin);
+    expect(retryUrl.pathname).toBe('/api/v1/auth/sso/login');
+    expect(retryUrl.searchParams.get('return_to')).toBe('/?docId=doc-sso-1');
+    expect(retryUrl.searchParams.get('client_state')).toBe(
+      window.sessionStorage.getItem(SSO_PENDING_OIDC_STORAGE_KEY),
+    );
 
     wrap.unmount();
     client.dispose();
@@ -646,6 +664,335 @@ describe('Standalone Enterprise IAM SSO (@xcad/web)', () => {
     expect(wrap.get('[data-testid="active-drawing-title"]').text()).toContain('xcad-open-sheet.dxf');
     expect(wrap.find('[data-testid="standalone-sso-gate"]').exists()).toBe(false);
     expect(navigated).toHaveLength(0);
+
+    wrap.unmount();
+    client.dispose();
+  });
+
+  it('rejects #xcad_token when pending_oidc exists but oidc_state is missing or mismatched, and preserves #fragment in buildSsoRedirectTarget', async () => {
+    // URL.searchParams keeps #fragment after query params
+    const built = buildSsoRedirectTarget(
+      { ssoMode: 'external', ssoLoginUrl: 'https://iam.example.com/portal/login#sso-tab' },
+      { origin: 'https://cad.example.com', pathname: '/workbench', search: '?docId=d1' },
+    );
+    const parsed = new URL(built.url);
+    expect(parsed.hash).toBe('#sso-tab');
+    expect(parsed.searchParams.get('redirect_uri')).toBe('https://cad.example.com/workbench?docId=d1');
+    expect(parsed.searchParams.get('state')).toBe(built.expectedState);
+
+    // Abandoned pending_oidc MUST NOT accept an unrelated #xcad_token missing oidc_state
+    const navigated: string[] = [];
+    setSsoNavigator((url) => navigated.push(url));
+    window.sessionStorage.setItem(SSO_PENDING_OIDC_STORAGE_KEY, 'expected-oidc-tx-1');
+    window.history.replaceState(null, '', '/?docId=doc-sso-1#xcad_token=v2.stale-attack');
+    const client = makeOidcBearerClient({
+      ssoMode: 'oidc',
+      ssoLoginUrl: '/api/v1/auth/sso/login',
+      validToken: 'v2.stale-attack',
+    });
+    const wrap = mount(App, { props: { client }, attachTo: document.body });
+    await vi.waitFor(() => {
+      expect(wrap.find('[data-testid="standalone-sso-gate"]').exists()).toBe(true);
+    });
+    expect(window.sessionStorage.getItem(SSO_BEARER_TOKEN_STORAGE_KEY)).toBeNull();
+    expect(window.sessionStorage.getItem(SSO_PENDING_OIDC_STORAGE_KEY)).toBeNull();
+    expect(client.getAuthToken()).toBeUndefined();
+    expect(navigated).toHaveLength(0);
+    wrap.unmount();
+    client.dispose();
+  });
+
+  it('keeps standalone-sso-gate visible over an active drawing on token expiry when ssoLoginUrl is unset, and preserves caller authToken on 500 getSession outage', async () => {
+    const navigated: string[] = [];
+    setSsoNavigator((url) => navigated.push(url));
+
+    // 1. Caller-supplied XCadClient({ authToken }) preserved on 500 getSession outage
+    window.history.replaceState(null, '', '/?view=library');
+    const callerClient = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      authToken: 'v2.caller-injected-token',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad-server', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/embed/config')) {
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              watermarkEnforced: false,
+              embedAllowedOrigins: [],
+              ssoMode: 'oidc',
+              ssoLoginUrl: '/api/v1/auth/sso/login',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ message: 'Service temporarily unavailable' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    const wrap1 = mount(App, { props: { client: callerClient }, attachTo: document.body });
+    await vi.waitFor(() => {
+      expect(wrap1.find('[data-testid="error-banner"]').exists()).toBe(true);
+    });
+    expect(navigated).toHaveLength(0);
+    expect(callerClient.getAuthToken()).toBe('v2.caller-injected-token');
+    expect(wrap1.find('[data-testid="standalone-sso-gate"]').exists()).toBe(false);
+    wrap1.unmount();
+    callerClient.dispose();
+
+    // 2. Token expires while a drawing is active & ssoLoginUrl is unset -> standalone-sso-gate overlays active drawing
+    let expired = false;
+    window.sessionStorage.setItem(SSO_BEARER_TOKEN_STORAGE_KEY, 'v2.active-drawing-tok');
+    window.history.replaceState(null, '', '/?docId=doc-active-exp');
+    const activeClient = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad-server', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/embed/config')) {
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              watermarkEnforced: false,
+              embedAllowedOrigins: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (expired) {
+          return new Response(JSON.stringify({ error: 'unauthorized', message: 'token_expired' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/v1/session')) {
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              userSub: 'u-exp-1',
+              userName: '张工',
+              roleLabel: '审图',
+              capabilities: ['drawing:read'],
+              watermarkEnforced: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings/doc-active-exp')) {
+          return new Response(
+            JSON.stringify({
+              docId: 'doc-active-exp',
+              title: 'xcad-active-exp.dxf',
+              revId: 'rev-1',
+              revNo: 1,
+              sourceSha256: 'sha-exp',
+              sourceFormat: 'dxf',
+              status: 'ready',
+              createdAtMs: 1_700_000_000_000,
+              layouts: [
+                {
+                  layoutId: 'lay-1',
+                  layoutIndex: 0,
+                  name: 'Model',
+                  isPaper: false,
+                  primCount: 8,
+                  xcfRawLen: 64,
+                  xcfStoredLen: 64,
+                  etag: 'e1',
+                  xcfUrl: '/api/v1/drawings/doc-active-exp/layouts/lay-1/xcf',
+                },
+                {
+                  layoutId: 'lay-2',
+                  layoutIndex: 1,
+                  name: 'Layout1',
+                  isPaper: true,
+                  primCount: 4,
+                  xcfRawLen: 64,
+                  xcfStoredLen: 64,
+                  etag: 'e2',
+                  xcfUrl: '/api/v1/drawings/doc-active-exp/layouts/lay-2/xcf',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/xcf')) {
+          return new Response(new Uint8Array(64), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+    const wrap2 = mount(App, { props: { client: activeClient }, attachTo: document.body });
+    await vi.waitFor(() => {
+      expect(wrap2.find('[data-testid="btn-layout-switcher"]').exists()).toBe(true);
+    });
+    expired = true;
+    await wrap2.get('[data-testid="btn-layout-switcher"]').trigger('click');
+    await flushPromises();
+    await wrap2.get('[data-testid="layout-option-Layout1"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrap2.find('[data-testid="standalone-sso-gate"]').exists()).toBe(true);
+    });
+    // Cached active drawing remains mounted underneath the auth-required gate
+    expect(wrap2.find('[data-testid="active-drawing-title"]').exists()).toBe(true);
+    wrap2.unmount();
+    activeClient.dispose();
+  });
+
+  it('sets logged-out status before closing multiple open drawings during logout so sibling 401 never triggers SSO redirect', async () => {
+    const navigated: string[] = [];
+    setSsoNavigator((url) => navigated.push(url));
+
+    window.sessionStorage.setItem(SSO_BEARER_TOKEN_STORAGE_KEY, 'v2.multi-tab-tok');
+    window.history.replaceState(null, '', '/?docId=doc-a');
+    let rejectSecondaryXcf = false;
+
+    const client = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const auth = new Headers(init?.headers).get('Authorization');
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad-server', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/embed/config')) {
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              watermarkEnforced: false,
+              embedAllowedOrigins: [],
+              ssoMode: 'oidc',
+              ssoLoginUrl: '/api/v1/auth/sso/login',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (auth !== 'Bearer v2.multi-tab-tok') {
+          return new Response(JSON.stringify({ error: 'unauthorized', message: 'token_expired' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.endsWith('/api/v1/session')) {
+          return new Response(
+            JSON.stringify({
+              authMode: 'bearer',
+              userSub: 'u-multi',
+              userName: '多图用户',
+              roleLabel: '审图',
+              capabilities: ['drawing:read'],
+              watermarkEnforced: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings')) {
+          return new Response(
+            JSON.stringify([
+              {
+                docId: 'doc-a',
+                title: 'sheet-a.dxf',
+                latestRevId: 'rev-a',
+                createdAtMs: 1_700_000_000_000,
+                updatedAtMs: 1_700_000_000_000,
+              },
+              {
+                docId: 'doc-b',
+                title: 'sheet-b.dxf',
+                latestRevId: 'rev-b',
+                createdAtMs: 1_700_000_000_000,
+                updatedAtMs: 1_700_000_000_000,
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings/doc-a') || url.endsWith('/api/v1/drawings/doc-b')) {
+          const docId = url.endsWith('/doc-a') ? 'doc-a' : 'doc-b';
+          return new Response(
+            JSON.stringify({
+              docId,
+              title: `${docId}.dxf`,
+              revId: `rev-${docId}`,
+              revNo: 1,
+              sourceSha256: `sha-${docId}`,
+              sourceFormat: 'dxf',
+              status: 'ready',
+              createdAtMs: 1_700_000_000_000,
+              layouts: [
+                {
+                  layoutId: `lay-${docId}`,
+                  layoutIndex: 0,
+                  name: 'Model',
+                  isPaper: false,
+                  primCount: 6,
+                  xcfRawLen: 64,
+                  xcfStoredLen: 64,
+                  etag: `e-${docId}`,
+                  xcfUrl: `/api/v1/drawings/${docId}/layouts/lay-${docId}/xcf`,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/xcf')) {
+          if (rejectSecondaryXcf) {
+            return new Response(JSON.stringify({ message: 'token_expired' }), { status: 401 });
+          }
+          return new Response(new Uint8Array(64), { status: 200 });
+        }
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    const wrap = mount(App, { props: { client }, attachTo: document.body });
+    await vi.waitFor(() => {
+      expect(wrap.find('[data-testid="active-drawing-title"]').exists()).toBe(true);
+    });
+
+    // Open a second drawing so drawings.value has 2 entries before logout
+    await wrap.get('[data-testid="nav-tab-library"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrap.find('[data-testid="library-open-doc-b"]').exists()).toBe(true);
+    });
+    await wrap.get('[data-testid="library-open-doc-b"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrap.get('[data-testid="active-drawing-title"]').text()).toContain('doc-b.dxf');
+    });
+
+    // Trigger logout -> closing doc-b tries to switch to uncached doc-a and hits 401, MUST NOT redirect!
+    rejectSecondaryXcf = true;
+    await wrap.get('[data-testid="reviewer-identity-locked"]').trigger('click');
+    await flushPromises();
+    (document.body.querySelector('[data-testid="btn-sso-logout"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(wrap.find('[data-testid="standalone-sso-gate"]').exists()).toBe(true);
+    });
+    expect(navigated).toHaveLength(0);
+    expect(wrap.get('[data-testid="standalone-sso-gate"]').text()).toContain('已退出企业单点登录');
 
     wrap.unmount();
     client.dispose();

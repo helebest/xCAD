@@ -63,7 +63,7 @@ node scripts/bump-version.mjs --check
 
 # 2. 构建跨平台免依赖正式发行包（Linux x86_64/arm64 .tar.gz & Windows x86_64 .zip）
 pnpm release:package:host   # 仅构建当前宿主机平台包
-pnpm release:package        # 一键产出全平台正式包与 SHA256SUMS.txt
+pnpm release:package        # Windows x64 + Docker Buildx 产出全三端包；Linux/macOS 产出 Linux 双架构包（附 SHA256SUMS.txt）
 
 # 3. 导出企业无外网离线 Docker 部署包（含镜像 tar.gz 与一键 deploy.sh / deploy.ps1）
 pnpm release:docker

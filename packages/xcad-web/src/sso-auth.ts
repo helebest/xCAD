@@ -128,10 +128,10 @@ export function readAndConsumeExpectedSsoState(): string | null {
   }
 }
 
-export function writePendingOidcLogin(): void {
+export function writePendingOidcLogin(oidcState: string): void {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      window.sessionStorage.setItem(SSO_PENDING_OIDC_STORAGE_KEY, '1');
+      window.sessionStorage.setItem(SSO_PENDING_OIDC_STORAGE_KEY, oidcState);
     }
   } catch {
     // Ignore storage errors.
@@ -148,14 +148,14 @@ export function clearPendingOidcLogin(): void {
   }
 }
 
-export function readAndConsumePendingOidcLogin(): boolean {
+export function readAndConsumePendingOidcLogin(): string | null {
   try {
-    if (typeof window === 'undefined' || !window.sessionStorage) return false;
+    if (typeof window === 'undefined' || !window.sessionStorage) return null;
     const raw = window.sessionStorage.getItem(SSO_PENDING_OIDC_STORAGE_KEY)?.trim() ?? '';
     window.sessionStorage.removeItem(SSO_PENDING_OIDC_STORAGE_KEY);
-    return raw.length > 0;
+    return raw.length > 0 ? raw : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -189,11 +189,16 @@ export function consumeStandaloneSsoHash(): SsoHashExtractionResult {
   if (params.has('xcad_token')) {
     scrubLocationHash();
     const expectedState = readAndConsumeExpectedSsoState();
-    const pendingOidc = readAndConsumePendingOidcLogin();
+    const pendingOidcState = readAndConsumePendingOidcLogin();
     const hasReturnedState = params.has('state');
     const returnedState = params.get('state')?.trim() ?? '';
+    const returnedOidcState = params.get('oidc_state')?.trim() ?? '';
     const validExternal = expectedState !== null && returnedState === expectedState;
-    const validOidc = pendingOidc && !hasReturnedState;
+    const validOidc =
+      pendingOidcState !== null &&
+      !hasReturnedState &&
+      returnedOidcState.length > 0 &&
+      returnedOidcState === pendingOidcState;
     if (!validExternal && !validOidc) {
       clearStoredSsoToken();
       return { kind: 'error', reason: 'state_mismatch' };
@@ -236,21 +241,29 @@ export function generateSsoStateHex(byteLength = 16): string {
 export function buildSsoRedirectTarget(
   config: { ssoMode: SsoMode | null; ssoLoginUrl: string },
   loc: { origin: string; pathname: string; search: string },
-): { url: string; expectedState: string | null } {
+): { url: string; expectedState: string | null; pendingOidcState: string | null } {
   const loginUrl = config.ssoLoginUrl.trim();
-  const sep = loginUrl.includes('?') ? '&' : '?';
   const relativeReturn = `${loc.pathname || '/'}${loc.search || ''}`;
+  const u = new URL(loginUrl, loc.origin);
   if (config.ssoMode === 'oidc' || loginUrl.startsWith('/')) {
+    const oidcState = generateSsoStateHex(16);
+    u.searchParams.set('return_to', relativeReturn);
+    u.searchParams.set('client_state', oidcState);
+    const url = loginUrl.startsWith('/') ? `${u.pathname}${u.search}${u.hash}` : u.toString();
     return {
-      url: `${loginUrl}${sep}return_to=${encodeURIComponent(relativeReturn)}`,
+      url,
       expectedState: null,
+      pendingOidcState: oidcState,
     };
   }
   const state = generateSsoStateHex(16);
   const absoluteRedirect = `${loc.origin}${relativeReturn}`;
+  u.searchParams.set('redirect_uri', absoluteRedirect);
+  u.searchParams.set('state', state);
   return {
-    url: `${loginUrl}${sep}redirect_uri=${encodeURIComponent(absoluteRedirect)}&state=${encodeURIComponent(state)}`,
+    url: u.toString(),
     expectedState: state,
+    pendingOidcState: null,
   };
 }
 
