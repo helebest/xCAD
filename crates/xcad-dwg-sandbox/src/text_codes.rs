@@ -117,34 +117,17 @@ pub struct ResolvedParagraphFormatting {
 }
 
 impl ParagraphFormatting {
-    fn uses_world_units(&self, h: f64) -> bool {
-        let max_mag = self
-            .first_indent_em
-            .abs()
-            .max(self.left_indent_em.abs())
-            .max(self.right_indent_em.abs())
-            .max(
-                self.tab_stops_em
-                    .iter()
-                    .copied()
-                    .fold(0.0_f64, |a, b| a.max(b.abs())),
-            );
-        let is_em_compat =
-            max_mag <= 8.0 && (h >= 50.0 || (h <= 1.0 && max_mag >= (h * 2.0).max(0.25)));
-        !self.is_relative_em && !is_em_compat
-    }
-
-    fn normalize_to_em(val: f64, base_height: f64, use_world_units: bool) -> f64 {
+    fn normalize_to_em(&self, val: f64, base_height: f64) -> f64 {
         if !val.is_finite()
             || !base_height.is_finite()
             || base_height < crate::ir::MIN_EFFECTIVE_LOCAL_TEXT_HEIGHT
         {
             return 0.0;
         }
-        if use_world_units {
-            (val / base_height).clamp(-50.0, 50.0)
-        } else {
+        if self.is_relative_em || (val.abs() <= 8.0 && base_height >= 50.0) {
             val.clamp(-50.0, 50.0)
+        } else {
+            (val / base_height).clamp(-50.0, 50.0)
         }
     }
 
@@ -158,15 +141,14 @@ impl ParagraphFormatting {
         } else {
             crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT
         };
-        let use_world_units = self.uses_world_units(h);
         let tab_eps = (h * 1.0e-6).max(1.0e-15);
-        let first_indent = Self::normalize_to_em(self.first_indent_em, h, use_world_units) * h;
-        let left_indent = Self::normalize_to_em(self.left_indent_em, h, use_world_units) * h;
-        let right_indent = Self::normalize_to_em(self.right_indent_em, h, use_world_units) * h;
+        let first_indent = self.normalize_to_em(self.first_indent_em, h) * h;
+        let left_indent = self.normalize_to_em(self.left_indent_em, h) * h;
+        let right_indent = self.normalize_to_em(self.right_indent_em, h) * h;
         let mut tab_stops: Vec<f64> = self
             .tab_stops_em
             .iter()
-            .map(|&v| Self::normalize_to_em(v, h, use_world_units) * h)
+            .map(|&v| self.normalize_to_em(v, h) * h)
             .filter(|v| v.is_finite() && *v > tab_eps)
             .collect();
         tab_stops.sort_by(f64::total_cmp);

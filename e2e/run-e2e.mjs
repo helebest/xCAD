@@ -26,6 +26,28 @@ async function removeTempDir(dir) {
   }
 }
 
+if (extraArgs.length === 0) {
+  const helperExitCode = await new Promise((resolve) => {
+    const helperChild = spawn(
+      process.execPath,
+      ['--test', 'e2e/external-corpus-helpers.test.ts'],
+      {
+        cwd: repoRoot,
+        env,
+        stdio: 'inherit',
+      },
+    );
+    helperChild.on('exit', (code) => resolve(code ?? 1));
+    helperChild.on('error', () => resolve(1));
+  });
+  if (helperExitCode !== 0) {
+    if (!suppliedDir) {
+      await removeTempDir(tempDir);
+    }
+    process.exit(helperExitCode);
+  }
+}
+
 const exitCode = await new Promise((resolve) => {
   const child =
     process.platform === 'win32'

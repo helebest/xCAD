@@ -506,3 +506,87 @@ test('validateOpenApiLayoutsResponse and attachOpenApiLayoutExtents reject misma
   assert.equal(resNameMismatch.ok, false);
   assert.ok(resNameMismatch.failures.some((msg) => /missing upload layout/i.test(msg)));
 });
+
+test('validateOpenApiLayoutsResponse rejects name, isPaper, or layoutIndex mismatch after layoutId match', () => {
+  const uploadLayouts = [
+    {
+      layoutId: 'lay-1',
+      layoutIndex: 0,
+      name: 'Model',
+      isPaper: false,
+      primCount: 50,
+      conversionState: 'ready',
+    },
+  ];
+
+  const mismatchedBody = {
+    docId: 'doc-meta-mismatch',
+    layouts: [
+      {
+        layoutId: 'lay-1',
+        layoutIndex: 2,
+        name: 'LayoutRenamed',
+        isPaper: true,
+        primCount: 50,
+        conversionState: 'ready',
+        originWcs: [0, 0],
+        bboxWcs: [0, 0, 100, 100],
+      },
+    ],
+  };
+
+  const result = helpers.validateOpenApiLayoutsResponse(200, mismatchedBody, uploadLayouts);
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((msg) => /name mismatch/i.test(msg)));
+  assert.ok(result.failures.some((msg) => /isPaper mismatch/i.test(msg)));
+  assert.ok(result.failures.some((msg) => /layoutIndex mismatch/i.test(msg)));
+});
+
+test('validateOpenApiLayoutsResponse rejects missing, negative, or non-integer primCount even when upload was building', () => {
+  const uploadLayouts = [
+    { layoutId: 'lay-missing', layoutIndex: 0, name: 'MissingPrim', isPaper: true, primCount: 0, conversionState: 'building' },
+    { layoutId: 'lay-neg', layoutIndex: 1, name: 'NegPrim', isPaper: true, primCount: 0, conversionState: 'building' },
+    { layoutId: 'lay-frac', layoutIndex: 2, name: 'FracPrim', isPaper: true, primCount: 0, conversionState: 'building' },
+  ];
+
+  const badPrimBody = {
+    docId: 'doc-bad-prim',
+    layouts: [
+      {
+        layoutId: 'lay-missing',
+        layoutIndex: 0,
+        name: 'MissingPrim',
+        isPaper: true,
+        conversionState: 'ready',
+        originWcs: null,
+        bboxWcs: null,
+      },
+      {
+        layoutId: 'lay-neg',
+        layoutIndex: 1,
+        name: 'NegPrim',
+        isPaper: true,
+        primCount: -2,
+        conversionState: 'ready',
+        originWcs: null,
+        bboxWcs: null,
+      },
+      {
+        layoutId: 'lay-frac',
+        layoutIndex: 2,
+        name: 'FracPrim',
+        isPaper: true,
+        primCount: 3.5,
+        conversionState: 'ready',
+        originWcs: [0, 0],
+        bboxWcs: [0, 0, 10, 10],
+      },
+    ],
+  };
+
+  const result = helpers.validateOpenApiLayoutsResponse(200, badPrimBody, uploadLayouts);
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((msg) => msg.includes('MissingPrim') && /prim_count/i.test(msg)));
+  assert.ok(result.failures.some((msg) => msg.includes('NegPrim') && /prim_count/i.test(msg)));
+  assert.ok(result.failures.some((msg) => msg.includes('FracPrim') && /prim_count/i.test(msg)));
+});

@@ -89,7 +89,11 @@ function normalizeOpenApiLayout(raw: unknown, fallbackIndex: number): Normalized
     readFiniteNumber(obj.layoutIndex) ?? readFiniteNumber(obj.layout_index) ?? fallbackIndex;
   const name = readString(obj.name) ?? '';
   const isPaper = readBoolean(obj.isPaper) ?? readBoolean(obj.is_paper) ?? false;
-  const primCount = readFiniteNumber(obj.primCount) ?? readFiniteNumber(obj.prim_count) ?? -1;
+  const rawPrimCount = readFiniteNumber(obj.primCount) ?? readFiniteNumber(obj.prim_count);
+  const primCount =
+    rawPrimCount !== null && Number.isInteger(rawPrimCount) && rawPrimCount >= 0
+      ? rawPrimCount
+      : -1;
   const conversionState =
     readString(obj.conversionState) ?? readString(obj.conversion_state) ?? '';
   const rawOrigin = obj.originWcs !== undefined ? obj.originWcs : obj.origin_wcs;
@@ -153,9 +157,11 @@ export function attachOpenApiLayoutExtents<T extends UploadLayoutSummaryLike>(
 > {
   return uploadLayouts.map((layout) => {
     const matched = matchOpenApiLayout(layout, openApiLayouts);
+    const hasValidMatchedPrimCount =
+      matched !== undefined && Number.isInteger(matched.primCount) && matched.primCount >= 0;
     return {
       ...layout,
-      primCount: matched ? matched.primCount : layout.primCount,
+      primCount: hasValidMatchedPrimCount ? matched.primCount : layout.primCount,
       conversionState: matched ? matched.conversionState : (layout.conversionState ?? null),
       originWcs: matched?.originWcs ?? null,
       bboxWcs: matched?.bboxWcs ?? null,
@@ -208,6 +214,22 @@ export function validateOpenApiLayoutsResponse(
       continue;
     }
 
+    if (matched.name !== upload.name) {
+      failures.push(
+        `OpenAPI layout "${upload.name}" name mismatch: upload="${upload.name}", openapi="${matched.name}"`,
+      );
+    }
+    if (matched.isPaper !== upload.isPaper) {
+      failures.push(
+        `OpenAPI layout "${upload.name}" isPaper mismatch: upload=${upload.isPaper}, openapi=${matched.isPaper}`,
+      );
+    }
+    if (upload.layoutIndex !== undefined && matched.layoutIndex !== upload.layoutIndex) {
+      failures.push(
+        `OpenAPI layout "${upload.name}" layoutIndex mismatch: upload=${upload.layoutIndex}, openapi=${matched.layoutIndex}`,
+      );
+    }
+
     const shouldCheckPrimCount =
       upload.conversionState === undefined ||
       upload.conversionState === null ||
@@ -228,7 +250,14 @@ export function validateOpenApiLayoutsResponse(
       continue;
     }
 
-    if (layout.primCount <= 0) {
+    if (!Number.isInteger(layout.primCount) || layout.primCount < 0) {
+      failures.push(
+        `OpenAPI layout "${label}" has missing or invalid prim_count (expected non-negative integer)`,
+      );
+      continue;
+    }
+
+    if (layout.primCount === 0) {
       continue;
     }
 

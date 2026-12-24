@@ -2890,80 +2890,156 @@ fn v3_binary_dwg_zero_height_inherits_style_fixed_height_for_text_mtext_and_attr
 fn micro_scale_paragraph_indent_tabs_and_wrap_preserve_scale_homogeneity() {
     use xcad_dwg_sandbox::{decode_mtext, is_cjk_char, wrap_mtext_block_with_measure};
 
-    // 1. Both \p (without 'x') and \px (with 'x') using em-scale values (-2, 3, tab 5)
-    // must scale linearly across H = 350.0, 0.0035 (1e-5x), and 3.5e-6 (1e-8x).
-    for raw in [r"\pi-2,l3,t5;1.	ABCDEFGH", r"\pxi-2,l3,t5;1.	ABCDEFGH"] {
-        let block = decode_mtext(raw);
-        let fmt = &block.paragraph_formats[0];
-        let h_ref = 350.0_f64;
-        let ref_x0 = fmt.line_start_x(true, h_ref);
-        let ref_x1 = fmt.line_start_x(false, h_ref);
-        let ref_tab = fmt.next_tab_stop_world(ref_x0 + 1.2 * h_ref, h_ref);
-        let ref_wrap =
-            wrap_mtext_block_with_measure(&block, h_ref, 1.0, 10.0 * h_ref, |ch, _st, eh, wf| {
+    let h_ref = 350.0_f64;
+
+    // 1a. Relative \pxi-2,l3,t5; scales linearly across H = 350.0, 0.0035 (1e-5x), and 3.5e-6 (1e-8x).
+    let px_block = decode_mtext(r"\pxi-2,l3,t5;1.	ABCDEFGH");
+    let px_fmt = &px_block.paragraph_formats[0];
+    let px_ref_x0 = px_fmt.line_start_x(true, h_ref);
+    let px_ref_x1 = px_fmt.line_start_x(false, h_ref);
+    let px_ref_tab = px_fmt.next_tab_stop_world(px_ref_x0 + 1.2 * h_ref, h_ref);
+    let px_ref_wrap =
+        wrap_mtext_block_with_measure(&px_block, h_ref, 1.0, 10.0 * h_ref, |ch, _st, eh, wf| {
+            eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+        });
+
+    for lambda in [1.0e-5_f64, 1.0e-8_f64] {
+        let h = h_ref * lambda;
+        let x0 = px_fmt.line_start_x(true, h);
+        let x1 = px_fmt.line_start_x(false, h);
+        let tab = px_fmt.next_tab_stop_world(x0 + 1.2 * h, h);
+        assert!(
+            ((x0 / lambda) - px_ref_x0).abs() < 1.0e-9,
+            "\\px lambda={lambda}: first-line offset {x0} scaled to {}, expected {px_ref_x0}",
+            x0 / lambda
+        );
+        assert!(
+            ((x1 / lambda) - px_ref_x1).abs() < 1.0e-9,
+            "\\px lambda={lambda}: wrap offset {x1} scaled to {}, expected {px_ref_x1}",
+            x1 / lambda
+        );
+        assert!(
+            ((tab / lambda) - px_ref_tab).abs() < 1.0e-9,
+            "\\px lambda={lambda}: tab stop {tab} scaled to {}, expected {px_ref_tab}",
+            tab / lambda
+        );
+        let wrapped =
+            wrap_mtext_block_with_measure(&px_block, h, 1.0, 10.0 * h, |ch, _st, eh, wf| {
                 eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
             });
-
-        for lambda in [1.0e-5_f64, 1.0e-8_f64] {
-            let h = h_ref * lambda;
-            let x0 = fmt.line_start_x(true, h);
-            let x1 = fmt.line_start_x(false, h);
-            let tab = fmt.next_tab_stop_world(x0 + 1.2 * h, h);
+        assert_eq!(
+            wrapped.paragraphs.len(),
+            px_ref_wrap.paragraphs.len(),
+            "\\px lambda={lambda}: wrapped line count diverged"
+        );
+        for (i, (&ox, &ref_ox)) in wrapped
+            .line_x_offsets
+            .iter()
+            .zip(px_ref_wrap.line_x_offsets.iter())
+            .enumerate()
+        {
             assert!(
-                ((x0 / lambda) - ref_x0).abs() < 1.0e-9,
-                "raw={raw} lambda={lambda}: first-line offset {x0} scaled to {}, expected {ref_x0}",
-                x0 / lambda
+                ((ox / lambda) - ref_ox).abs() < 1.0e-9,
+                "\\px lambda={lambda} line {i}: offset {} vs {ref_ox}",
+                ox / lambda
             );
-            assert!(
-                ((x1 / lambda) - ref_x1).abs() < 1.0e-9,
-                "raw={raw} lambda={lambda}: wrap offset {x1} scaled to {}, expected {ref_x1}",
-                x1 / lambda
-            );
-            assert!(
-                ((tab / lambda) - ref_tab).abs() < 1.0e-9,
-                "raw={raw} lambda={lambda}: tab stop {tab} scaled to {}, expected {ref_tab}",
-                tab / lambda
-            );
-
-            let wrapped =
-                wrap_mtext_block_with_measure(&block, h, 1.0, 10.0 * h, |ch, _st, eh, wf| {
-                    eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
-                });
-            assert_eq!(
-                wrapped.paragraphs.len(),
-                ref_wrap.paragraphs.len(),
-                "raw={raw} lambda={lambda}: wrapped line count diverged ({} vs {})",
-                wrapped.paragraphs.len(),
-                ref_wrap.paragraphs.len()
-            );
-            for (i, (&ox, &ref_ox)) in wrapped
-                .line_x_offsets
-                .iter()
-                .zip(ref_wrap.line_x_offsets.iter())
-                .enumerate()
-            {
-                assert!(
-                    ((ox / lambda) - ref_ox).abs() < 1.0e-9,
-                    "raw={raw} lambda={lambda} line {i}: offset {} vs {ref_ox}",
-                    ox / lambda
-                );
-            }
         }
     }
 
-    // 2. Legacy world-unit \p under H=500 (\pi-1000,l1500,t500;) and small world-unit \p
-    //    smaller than 0.5*H (\pl20; at H=100.0) both preserve world units.
+    // 1b. Proportionally scaled world-unit \pi{-2*H},l{3*H},t{5*H}; scales linearly across
+    //     H = 350.0, 0.0035 (1e-5x), and 3.5e-6 (1e-8x) with identical wrapping & tab stops.
+    let make_world_p_block = |h: f64| {
+        decode_mtext(&format!(
+            "\\pi{:.12},l{:.12},t{:.12};1.\tABCDEFGH",
+            -2.0 * h,
+            3.0 * h,
+            5.0 * h
+        ))
+    };
+    let wp_ref_block = make_world_p_block(h_ref);
+    let wp_ref_fmt = &wp_ref_block.paragraph_formats[0];
+    let wp_ref_x0 = wp_ref_fmt.line_start_x(true, h_ref);
+    let wp_ref_x1 = wp_ref_fmt.line_start_x(false, h_ref);
+    let wp_ref_tab = wp_ref_fmt.next_tab_stop_world(wp_ref_x0 + 1.2 * h_ref, h_ref);
+    let wp_ref_wrap = wrap_mtext_block_with_measure(
+        &wp_ref_block,
+        h_ref,
+        1.0,
+        10.0 * h_ref,
+        |ch, _st, eh, wf| eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 },
+    );
+    assert!((wp_ref_x0 - px_ref_x0).abs() < 1.0e-9);
+    assert!((wp_ref_x1 - px_ref_x1).abs() < 1.0e-9);
+    assert!((wp_ref_tab - px_ref_tab).abs() < 1.0e-9);
+
+    for lambda in [1.0e-5_f64, 1.0e-8_f64] {
+        let h = h_ref * lambda;
+        let block = make_world_p_block(h);
+        let fmt = &block.paragraph_formats[0];
+        let x0 = fmt.line_start_x(true, h);
+        let x1 = fmt.line_start_x(false, h);
+        let tab = fmt.next_tab_stop_world(x0 + 1.2 * h, h);
+        assert!(
+            ((x0 / lambda) - wp_ref_x0).abs() < 1.0e-6,
+            "world \\p lambda={lambda}: first-line offset {x0} scaled to {}, expected {wp_ref_x0}",
+            x0 / lambda
+        );
+        assert!(
+            ((x1 / lambda) - wp_ref_x1).abs() < 1.0e-6,
+            "world \\p lambda={lambda}: wrap offset {x1} scaled to {}, expected {wp_ref_x1}",
+            x1 / lambda
+        );
+        assert!(
+            ((tab / lambda) - wp_ref_tab).abs() < 1.0e-6,
+            "world \\p lambda={lambda}: tab stop {tab} scaled to {}, expected {wp_ref_tab}",
+            tab / lambda
+        );
+        let wrapped = wrap_mtext_block_with_measure(&block, h, 1.0, 10.0 * h, |ch, _st, eh, wf| {
+            eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+        });
+        assert_eq!(
+            wrapped.paragraphs.len(),
+            wp_ref_wrap.paragraphs.len(),
+            "world \\p lambda={lambda}: wrapped line count diverged"
+        );
+    }
+
+    // 2. Sub-unit height H = 0.5 (e.g. imperial/meter drawings): \p without 'x' stays world-unit,
+    //    while \px with 'x' stays relative em multiple.
+    let sub_p1 = decode_mtext(r"\pl1;SubUnitWorld1");
+    assert!(
+        (sub_p1.paragraph_formats[0].resolve_world(0.5).left_indent - 1.0).abs() < 1.0e-9,
+        "\\pl1; at H=0.5 must resolve to 1.0 world units"
+    );
+    let sub_p3 = decode_mtext(r"\pl3;SubUnitWorld3");
+    assert!(
+        (sub_p3.paragraph_formats[0].resolve_world(0.5).left_indent - 3.0).abs() < 1.0e-9,
+        "\\pl3; at H=0.5 must resolve to 3.0 world units"
+    );
+    let sub_px1 = decode_mtext(r"\pxl1;SubUnitRel1");
+    assert!(
+        (sub_px1.paragraph_formats[0].resolve_world(0.5).left_indent - 0.5).abs() < 1.0e-9,
+        "\\pxl1; at H=0.5 must resolve to 0.5 (1.0 em)"
+    );
+
+    // 3. Ordinary world-unit \pl20; at H = 100.0 preserves 20.0 world units.
+    let p_small_world = decode_mtext(r"\pl20;SmallWorldIndent");
+    let resolved_small = p_small_world.paragraph_formats[0].resolve_world(100.0);
+    assert!(
+        (resolved_small.left_indent - 20.0).abs() < 1.0e-9,
+        "\\pl20; at H=100.0 must preserve world-unit 20.0, got {}",
+        resolved_small.left_indent
+    );
+
+    // 4. Legacy H = 500.0 world-unit (\pi-1000,l1500,t500;) and small-value compat (\pi-2,l3;).
     let p_world = decode_mtext(r"\pi-1000,l1500,t500;1.	LegacyWorld");
     let resolved = p_world.paragraph_formats[0].resolve_world(500.0);
     assert!((resolved.first_indent - (-1000.0)).abs() < 1.0e-9);
     assert!((resolved.left_indent - 1500.0).abs() < 1.0e-9);
     assert_eq!(resolved.tab_stops, vec![500.0]);
 
-    let p_small_world = decode_mtext(r"\pl20;SmallWorldIndent");
-    let resolved_small = p_small_world.paragraph_formats[0].resolve_world(100.0);
-    assert!(
-        (resolved_small.left_indent - 20.0).abs() < 1.0e-9,
-        "\\pl20; at H=100.0 must preserve world-unit 20.0 (not 2,000.0), got {}",
-        resolved_small.left_indent
-    );
+    let p_compat = decode_mtext(r"\pi-2,l3;LegacyCompat");
+    let resolved_compat = p_compat.paragraph_formats[0].resolve_world(500.0);
+    assert!((resolved_compat.first_indent - (-1000.0)).abs() < 1.0e-9);
+    assert!((resolved_compat.left_indent - 1500.0).abs() < 1.0e-9);
 }

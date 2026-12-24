@@ -18,7 +18,7 @@ const hasGoldenBaseline = Boolean(
   process.env.XCAD_GOLDEN_BASELINE_DIR && process.env.XCAD_GOLDEN_BASELINE_DIR.trim().length > 0,
 );
 
-const ignoredSpecs: string[] = [];
+const ignoredSpecs: string[] = ['**/*.test.ts'];
 if (!hasExternalCorpus) {
   ignoredSpecs.push('**/external-corpus.spec.ts');
 }
