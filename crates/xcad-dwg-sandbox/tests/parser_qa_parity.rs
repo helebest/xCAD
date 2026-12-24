@@ -1951,3 +1951,1095 @@ fn pure_rust_dwg_parse_caps_100_inserts_sharing_4000_vertex_spatial_filter_at_25
         "must cap 100 x 4000-vertex shared filters at exactly 62 filters (248,000 verts)"
     );
 }
+
+#[test]
+fn v3_dxf_zero_height_inherits_style_fixed_height_even_with_out_of_order_sections_and_textsize() {
+    // Out-of-order DXF: ENTITIES & BLOCKS appear BEFORE TABLES, and $TEXTSIZE = 0.2 must NOT
+    // override the C1 -> C2 (STYLE.fixed_height) -> C3 (2.5) resolution truth table.
+    let dxf = "\
+0
+SECTION
+2
+HEADER
+9
+$ACADVER
+1
+AC1024
+9
+$TEXTSIZE
+40
+0.2
+0
+ENDSEC
+0
+SECTION
+2
+BLOCKS
+0
+BLOCK
+8
+0
+2
+ZERO_H_BLK
+70
+0
+10
+0.0
+20
+0.0
+30
+0.0
+0
+TEXT
+8
+0
+7
+XCAD_FIXED_35
+10
+0.0
+20
+0.0
+30
+0.0
+40
+0.0
+1
+BLK_TEXT_ZERO
+0
+MTEXT
+8
+0
+7
+XCAD_FIXED_35
+10
+0.0
+20
+0.01
+30
+0.0
+40
+0.0
+41
+0.0
+71
+1
+1
+BLK_MTEXT_ZERO
+0
+ENDBLK
+0
+ENDSEC
+0
+SECTION
+2
+ENTITIES
+0
+TEXT
+8
+0
+7
+XCAD_FIXED_35
+10
+1.0
+20
+2.0
+30
+0.0
+1
+TOP_TEXT_OMITTED
+0
+MTEXT
+8
+0
+7
+XCAD_FIXED_35
+10
+1.0
+20
+3.0
+30
+0.0
+40
+0.0
+41
+0.0
+71
+1
+1
+TOP_MTEXT_ZERO
+0
+TEXT
+8
+0
+7
+XCAD_VAR_ZERO
+10
+1.0
+20
+4.0
+30
+0.0
+40
+0.0
+1
+VAR_STYLE_ZERO
+0
+TEXT
+8
+0
+7
+XCAD_FIXED_35
+10
+1.0
+20
+5.0
+30
+0.0
+40
+0.0000035
+1
+MICRO_EXPLICIT
+0
+INSERT
+8
+0
+2
+ZERO_H_BLK
+66
+1
+10
+0.0
+20
+0.0
+30
+0.0
+41
+100000.0
+42
+100000.0
+43
+100000.0
+0
+ATTRIB
+8
+0
+7
+XCAD_FIXED_35
+10
+0.0
+20
+0.0
+30
+0.0
+40
+0.0
+2
+TAG_ZERO
+1
+ATTRIB_ZERO_H
+70
+0
+0
+SEQEND
+0
+ENDSEC
+0
+SECTION
+2
+TABLES
+0
+TABLE
+2
+STYLE
+70
+2
+0
+STYLE
+2
+XCAD_FIXED_35
+70
+0
+40
+0.0035
+41
+1.0
+50
+0.0
+71
+0
+42
+0.0035
+3
+txt.shx
+4
+
+0
+STYLE
+2
+XCAD_VAR_ZERO
+70
+0
+40
+0.0
+41
+1.0
+50
+0.0
+71
+0
+42
+2.5
+3
+txt.shx
+4
+
+0
+ENDTAB
+0
+ENDSEC
+0
+EOF
+";
+
+    let doc = parse_dxf_bytes(dxf.as_bytes()).expect("synthetic V3 DXF must parse");
+    let blk = doc
+        .blocks
+        .get("ZERO_H_BLK")
+        .expect("ZERO_H_BLK block must exist");
+    let mut blk_text_h = None;
+    let mut blk_mtext_h = None;
+    for ent in &blk.entities {
+        match &ent.kind {
+            CadEntityKind::Text {
+                raw_text, height, ..
+            } if raw_text == "BLK_TEXT_ZERO" => blk_text_h = Some(*height),
+            CadEntityKind::MText {
+                raw_text, height, ..
+            } if raw_text == "BLK_MTEXT_ZERO" => blk_mtext_h = Some(*height),
+            _ => {}
+        }
+    }
+    assert!(
+        (blk_text_h.expect("BLK_TEXT_ZERO") - 0.0035).abs() < 1e-12,
+        "block TEXT height=0 must inherit STYLE.fixed_height=0.0035, got {blk_text_h:?}"
+    );
+    assert!(
+        (blk_mtext_h.expect("BLK_MTEXT_ZERO") - 0.0035).abs() < 1e-12,
+        "block MTEXT height=0 must inherit STYLE.fixed_height=0.0035, got {blk_mtext_h:?}"
+    );
+
+    let model = doc
+        .layouts
+        .iter()
+        .find(|l| !l.is_paper)
+        .expect("Model layout must exist");
+    let mut top_text_h = None;
+    let mut top_mtext_h = None;
+    let mut var_zero_h = None;
+    let mut micro_explicit_h = None;
+    let mut attrib_zero_h = None;
+    for ent in &model.entities {
+        match &ent.kind {
+            CadEntityKind::Text {
+                raw_text, height, ..
+            } => match raw_text.as_str() {
+                "TOP_TEXT_OMITTED" => top_text_h = Some(*height),
+                "VAR_STYLE_ZERO" => var_zero_h = Some(*height),
+                "MICRO_EXPLICIT" => micro_explicit_h = Some(*height),
+                _ => {}
+            },
+            CadEntityKind::MText {
+                raw_text, height, ..
+            } if raw_text == "TOP_MTEXT_ZERO" => top_mtext_h = Some(*height),
+            CadEntityKind::Insert { attribs, .. } => {
+                for a in attribs {
+                    if let CadEntityKind::Text {
+                        raw_text, height, ..
+                    } = &a.kind
+                    {
+                        if raw_text == "ATTRIB_ZERO_H" {
+                            attrib_zero_h = Some(*height);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        (top_text_h.expect("TOP_TEXT_OMITTED") - 0.0035).abs() < 1e-12,
+        "top TEXT with omitted group 40 must inherit STYLE.fixed_height=0.0035, got {top_text_h:?}"
+    );
+    assert!(
+        (top_mtext_h.expect("TOP_MTEXT_ZERO") - 0.0035).abs() < 1e-12,
+        "top MTEXT height=0 must inherit STYLE.fixed_height=0.0035, got {top_mtext_h:?}"
+    );
+    assert!(
+        (attrib_zero_h.expect("ATTRIB_ZERO_H") - 0.0035).abs() < 1e-12,
+        "ATTRIB height=0 must inherit STYLE.fixed_height=0.0035, got {attrib_zero_h:?}"
+    );
+    assert!(
+        (var_zero_h.expect("VAR_STYLE_ZERO") - 2.5).abs() < 1e-12,
+        "STYLE.fixed_height=0 must fall back to 2.5 (not $TEXTSIZE=0.2), got {var_zero_h:?}"
+    );
+    assert!(
+        (micro_explicit_h.expect("MICRO_EXPLICIT") - 3.5e-6).abs() < 1e-15,
+        "explicit micro height 3.5e-6 must be preserved verbatim, got {micro_explicit_h:?}"
+    );
+}
+
+#[test]
+fn v3_binary_dwg_zero_height_inherits_style_fixed_height_for_text_mtext_and_attrib() {
+    use xcad_dwg_sandbox::dwg::container_r2004::unmask_r2004_header;
+
+    struct Bw {
+        buf: Vec<u8>,
+        bits: usize,
+    }
+    impl Bw {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                bits: 0,
+            }
+        }
+        fn bit(&mut self, b: bool) {
+            if self.bits.is_multiple_of(8) {
+                self.buf.push(0);
+            }
+            if b {
+                self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+            }
+            self.bits += 1;
+        }
+        fn u(&mut self, v: u64, n: usize) {
+            for i in (0..n).rev() {
+                self.bit(((v >> i) & 1) != 0);
+            }
+        }
+        fn rc(&mut self, v: u8) {
+            self.u(u64::from(v), 8);
+        }
+        fn bytes(&mut self, slice: &[u8]) {
+            for &b in slice {
+                self.rc(b);
+            }
+        }
+        fn rs(&mut self, v: u16) {
+            self.bytes(&v.to_le_bytes());
+        }
+        fn bs(&mut self, v: u16) {
+            if v == 0 {
+                self.u(2, 2);
+            } else if v == 256 {
+                self.u(3, 2);
+            } else if v < 256 {
+                self.u(1, 2);
+                self.rc(v as u8);
+            } else {
+                self.u(0, 2);
+                self.rs(v);
+            }
+        }
+        fn bl(&mut self, v: u32) {
+            if v == 0 {
+                self.u(2, 2);
+            } else if v < 256 {
+                self.u(1, 2);
+                self.rc(v as u8);
+            } else {
+                self.u(0, 2);
+                self.bytes(&v.to_le_bytes());
+            }
+        }
+        fn bd(&mut self, v: f64) {
+            if v == 0.0 {
+                self.u(2, 2);
+            } else if v == 1.0 {
+                self.u(1, 2);
+            } else {
+                self.u(0, 2);
+                self.bytes(&v.to_le_bytes());
+            }
+        }
+        fn rd(&mut self, v: f64) {
+            self.bytes(&v.to_le_bytes());
+        }
+        fn bot(&mut self, v: u16) {
+            if v < 0x100 {
+                self.u(0, 2);
+                self.rc(v as u8);
+            } else if (0x1F0..0x2F0).contains(&v) {
+                self.u(1, 2);
+                self.rc((v - 0x1F0) as u8);
+            } else {
+                self.u(2, 2);
+                self.rs(v);
+            }
+        }
+        fn tu(&mut self, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.bs(units.len() as u16);
+            for u in units {
+                self.rs(u);
+            }
+        }
+        fn h_abs(&mut self, code: u8, val: u64) {
+            if val == 0 {
+                self.rc(code << 4);
+            } else if val <= 0xFF {
+                self.rc((code << 4) | 1);
+                self.rc(val as u8);
+            } else {
+                self.rc((code << 4) | 2);
+                self.rc((val >> 8) as u8);
+                self.rc((val & 0xFF) as u8);
+            }
+        }
+        fn append_bits(&mut self, other: &Bw) {
+            for i in 0..other.bits {
+                let b = (other.buf[i >> 3] >> (7 - (i & 7))) & 1;
+                self.bit(b != 0);
+            }
+        }
+    }
+    fn push_umc(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn push_mc_pos(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            if v < 0x40 {
+                out.push(v as u8);
+                break;
+            }
+            out.push(((v & 0x7F) as u8) | 0x80);
+            v >>= 7;
+        }
+    }
+    let pack_r2010_obj = |dat: &Bw, str_opt: Option<&Bw>, hdl: &Bw| -> Vec<u8> {
+        let mut body = Bw::new();
+        body.append_bits(dat);
+        if let Some(sb) = str_opt {
+            body.append_bits(sb);
+            body.rs(sb.bits as u16);
+            body.bit(true);
+        } else {
+            body.bit(false);
+        }
+        let bitsize = body.bits;
+        body.append_bits(hdl);
+        let total_bytes = body.bits.div_ceil(8);
+        let total_bits = total_bytes * 8;
+        let hdl_bits = total_bits - bitsize;
+        let mut raw = body.buf;
+        raw.resize(total_bytes, 0);
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&(total_bytes as u16).to_le_bytes());
+        push_umc(&mut rec, hdl_bits as u64);
+        rec.extend_from_slice(&raw);
+        rec
+    };
+
+    // Minimal R2010 Header (ATTMODE=2).
+    let mut hdat = Bw::new();
+    for _ in 0..4 {
+        hdat.bd(1.0);
+    }
+    hdat.bl(0);
+    hdat.bl(0);
+    for b in [
+        true, true, false, false, true, true, false, true, false, false, true, false, false, false,
+        false, true, true, false, true, false, false,
+    ] {
+        hdat.bit(b);
+    }
+    hdat.bs(1);
+    hdat.bs(3020);
+    hdat.bs(2);
+    hdat.bs(4);
+    hdat.bs(0);
+    hdat.bs(0);
+    hdat.bs(2); // ATTMODE = 2
+    hdat.bs(0);
+    for _ in 0..3 {
+        hdat.bl(0);
+    }
+    for _ in 0..19 {
+        hdat.bs(0);
+    }
+    hdat.bd(1.0);
+    for _ in 0..20 {
+        hdat.bd(0.0);
+    }
+    for _ in 0..11 {
+        hdat.bl(0);
+    }
+    hdat.bs(256);
+    hdat.bl(0);
+    hdat.rc(0);
+    hdat.h_abs(0, 0x200);
+    hdat.bit(false);
+    let hdr_bitsize = (hdat.bits + 32) as u32;
+    for h in [0x10u64, 0x11, 0x12, 0x13, 0x14, 0x15] {
+        hdat.h_abs(0, h);
+    }
+    let mut header_sec = vec![
+        0xCF, 0x7B, 0x1F, 0x23, 0xFD, 0xDE, 0x38, 0xA9, 0x5F, 0x7C, 0x68, 0xB8, 0x4E, 0x6D, 0x33,
+        0x5F,
+    ];
+    header_sec.extend_from_slice(&(hdat.buf.len() as u32).to_le_bytes());
+    header_sec.extend_from_slice(&hdr_bitsize.to_le_bytes());
+    header_sec.extend_from_slice(&hdat.buf);
+
+    // Empty AcDb:Classes section.
+    let mut cdat = Bw::new();
+    cdat.bs(500);
+    cdat.rc(0);
+    cdat.rc(0);
+    cdat.bit(true);
+    cdat.bit(false);
+    let cls_bitsize = (cdat.bits + 32) as u32;
+    let mut classes_sec = vec![
+        0x8D, 0xA1, 0xC4, 0xB8, 0xC4, 0xA9, 0xF8, 0xC5, 0xC0, 0xDC, 0xF4, 0x5F, 0xE7, 0xCF, 0xB6,
+        0x8A,
+    ];
+    classes_sec.extend_from_slice(&(cdat.buf.len() as u32).to_le_bytes());
+    classes_sec.extend_from_slice(&cls_bitsize.to_le_bytes());
+    classes_sec.extend_from_slice(&cdat.buf);
+
+    let write_r2010_ent_hdr = |d: &mut Bw, raw_type: u16, handle: u64, entmode: u64| {
+        d.bot(raw_type);
+        d.h_abs(0, handle);
+        d.bs(0); // EED
+        d.bit(false); // preview_exists
+        d.u(entmode, 2);
+        d.bl(0); // num_reactors
+        d.bit(true); // is_xdic_missing
+        d.bs(256); // ENC ByLayer
+        d.bd(1.0); // ltype_scale
+        d.u(0, 2); // ltype_flags
+        d.u(0, 2); // material_flags
+        d.u(0, 2); // plotstyle_flags
+        d.rc(0); // shadow_flags
+        d.bit(false);
+        d.bit(false);
+        d.bit(false);
+        d.bs(0); // invisible
+        d.rc(29); // linewt
+    };
+
+    let mut records: Vec<(u64, Vec<u8>)> = Vec::new();
+
+    // 0x11 STYLE "XCAD_FIXED_35" with fixed_height = 0.0035
+    {
+        let mut d = Bw::new();
+        d.bot(53);
+        d.h_abs(0, 0x11);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        d.bit(false);
+        d.bit(false);
+        d.bd(0.0035); // fixed_height
+        d.bd(1.0);
+        d.bd(0.0);
+        d.rc(0);
+        d.bd(0.0035);
+        let mut s = Bw::new();
+        s.tu("XCAD_FIXED_35");
+        s.tu("txt.shx");
+        s.tu("");
+        let mut h = Bw::new();
+        h.h_abs(4, 1);
+        h.h_abs(0, 0);
+        records.push((0x11, pack_r2010_obj(&d, Some(&s), &h)));
+    }
+
+    // 0x20 BLOCK_HEADER "*Model_Space" owning INSERT 0x32
+    {
+        let mut d = Bw::new();
+        d.bot(49);
+        d.h_abs(0, 0x20);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        for _ in 0..5 {
+            d.bit(false);
+        }
+        d.bl(1); // num_owned = 1
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.rc(0);
+        d.bl(0);
+        d.bs(0);
+        d.bit(true);
+        d.rc(0);
+        let mut s = Bw::new();
+        s.tu("*Model_Space");
+        s.tu("");
+        s.tu("");
+        let mut h = Bw::new();
+        h.h_abs(4, 1);
+        h.h_abs(0, 0);
+        h.h_abs(0, 0);
+        h.h_abs(4, 0x32); // owned: INSERT
+        h.h_abs(0, 0);
+        h.h_abs(0, 0);
+        records.push((0x20, pack_r2010_obj(&d, Some(&s), &h)));
+    }
+
+    // 0x21 BLOCK_HEADER "ZERO_H_BLK" owning TEXT 0x30 and MTEXT 0x31
+    {
+        let mut d = Bw::new();
+        d.bot(49);
+        d.h_abs(0, 0x21);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        for _ in 0..5 {
+            d.bit(false);
+        }
+        d.bl(2); // num_owned = 2
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.rc(0);
+        d.bl(0);
+        d.bs(0);
+        d.bit(true);
+        d.rc(0);
+        let mut s = Bw::new();
+        s.tu("ZERO_H_BLK");
+        s.tu("");
+        s.tu("");
+        let mut h = Bw::new();
+        h.h_abs(4, 1);
+        h.h_abs(0, 0);
+        h.h_abs(0, 0);
+        h.h_abs(4, 0x30); // TEXT
+        h.h_abs(4, 0x31); // MTEXT
+        h.h_abs(0, 0);
+        h.h_abs(0, 0);
+        records.push((0x21, pack_r2010_obj(&d, Some(&s), &h)));
+    }
+
+    // 0x30 TEXT (type 1) inside ZERO_H_BLK with raw height = 0.0 and style = 0x11
+    {
+        let mut d = Bw::new();
+        write_r2010_ent_hdr(&mut d, 1, 0x30, 0);
+        d.rc(0xFF); // dataflags: only ins_pt, be, bt, height, text_value
+        d.rd(0.0);
+        d.rd(0.0);
+        d.bit(true); // be = [0, 0, 1]
+        d.bit(true); // bt = 0.0
+        d.rd(0.0); // raw height = 0.0
+        let mut s = Bw::new();
+        s.tu("DWG_TEXT_ZERO");
+        let mut h = Bw::new();
+        h.h_abs(4, 0x21); // owner
+        h.h_abs(4, 1); // layer
+        h.h_abs(4, 0x11); // style = XCAD_FIXED_35
+        records.push((0x30, pack_r2010_obj(&d, Some(&s), &h)));
+    }
+
+    // 0x31 MTEXT (type 44) inside ZERO_H_BLK with raw text_height = 0.0 and style = 0x11
+    {
+        let mut d = Bw::new();
+        write_r2010_ent_hdr(&mut d, 44, 0x31, 0);
+        d.bd(0.0);
+        d.bd(0.01);
+        d.bd(0.0); // ins_pt
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(1.0); // extrusion
+        d.bd(1.0);
+        d.bd(0.0);
+        d.bd(0.0); // x_axis_dir
+        d.bd(0.0); // rect_width
+        d.bd(0.0); // rect_height (R2007+)
+        d.bd(0.0); // raw text_height = 0.0
+        d.bs(1); // attachment
+        d.bs(5); // flow_dir
+        d.bd(0.0); // extents_height
+        d.bd(0.0); // extents_width
+        d.bs(1); // ls_style
+        d.bd(1.0); // ls_factor
+        let mut s = Bw::new();
+        s.tu("DWG_MTEXT_ZERO");
+        let mut h = Bw::new();
+        h.h_abs(4, 0x21); // owner
+        h.h_abs(4, 1); // layer
+        h.h_abs(4, 0x11); // style = XCAD_FIXED_35
+        records.push((0x31, pack_r2010_obj(&d, Some(&s), &h)));
+    }
+
+    // 0x32 INSERT (type 7) in *Model_Space referencing ZERO_H_BLK with scale 10^5 and ATTRIB 0x33
+    {
+        let mut d = Bw::new();
+        write_r2010_ent_hdr(&mut d, 7, 0x32, 2);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(0.0); // ins_pt
+        d.u(2, 2); // uniform scale
+        d.rd(100_000.0);
+        d.bd(0.0); // rotation
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(1.0); // extrusion
+        d.bit(true); // has_attribs
+        d.bl(1); // num_owned (R2004+)
+        let mut h = Bw::new();
+        h.h_abs(4, 1); // layer
+        h.h_abs(4, 0x21); // block_header_handle
+        h.h_abs(4, 0x33); // owned ATTRIB handle
+        records.push((0x32, pack_r2010_obj(&d, None, &h)));
+    }
+
+    // 0x33 ATTRIB (type 2) owned by INSERT 0x32 with raw height = 0.0 and style = 0x11
+    {
+        let mut d = Bw::new();
+        write_r2010_ent_hdr(&mut d, 2, 0x33, 0);
+        d.rc(0xFF);
+        d.rd(0.0);
+        d.rd(0.0);
+        d.bit(true); // be = [0, 0, 1]
+        d.bit(true); // bt = 0.0
+        d.rd(0.0); // raw height = 0.0
+        d.rc(0); // is_locked_in_block (R2010+)
+        d.bs(0); // field_length
+        d.rc(0); // flags (visible)
+        d.bit(false); // lock_pos (R2007+)
+        let mut s = Bw::new();
+        s.tu("DWG_ATTRIB_ZERO");
+        s.tu("TAG_ZERO");
+        let mut h = Bw::new();
+        h.h_abs(4, 0x32); // owner
+        h.h_abs(4, 1); // layer
+        h.h_abs(4, 0x11); // style = XCAD_FIXED_35
+        records.push((0x33, pack_r2010_obj(&d, Some(&s), &h)));
+    }
+
+    let mut objects_sec = Vec::new();
+    let mut hbody = Vec::new();
+    let mut prev_h = 0u64;
+    let mut prev_off = 0u64;
+    for (handle, rec) in &records {
+        let off = objects_sec.len() as u64;
+        push_umc(&mut hbody, handle - prev_h);
+        push_mc_pos(&mut hbody, off - prev_off);
+        prev_h = *handle;
+        prev_off = off;
+        objects_sec.extend_from_slice(rec);
+    }
+    let mut handles_sec = Vec::new();
+    handles_sec.extend_from_slice(&((2 + hbody.len()) as u16).to_be_bytes());
+    handles_sec.extend_from_slice(&hbody);
+    handles_sec.extend_from_slice(&[0u8; 2]);
+    handles_sec.extend_from_slice(&2u16.to_be_bytes());
+    handles_sec.extend_from_slice(&[0u8; 2]);
+
+    let sections = [
+        ("AcDb:Header", header_sec),
+        ("AcDb:Classes", classes_sec),
+        ("AcDb:Handles", handles_sec),
+        ("AcDb:AcDbObjects", objects_sec),
+    ];
+    let mut file = vec![0u8; 0x100];
+    file[0..6].copy_from_slice(b"AC1024");
+    file[0x12] = 0;
+    file[0x13..0x15].copy_from_slice(&30u16.to_le_bytes());
+
+    let mut page_map_raw = Vec::new();
+    let mut info_raw = Vec::new();
+    info_raw.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    info_raw.extend_from_slice(&[0u8; 16]);
+    let mut next_pid = 1i32;
+    for (idx, (name, payload)) in sections.iter().enumerate() {
+        let addr = file.len() as u32;
+        let pid = next_pid;
+        next_pid += 1;
+        let sec_mask = 0x4164536Bu32 ^ addr;
+        for w in [
+            0x4163043Bu32,
+            (idx + 1) as u32,
+            payload.len() as u32,
+            payload.len() as u32,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            file.extend_from_slice(&(w ^ sec_mask).to_le_bytes());
+        }
+        file.extend_from_slice(payload);
+        page_map_raw.extend_from_slice(&pid.to_le_bytes());
+        page_map_raw.extend_from_slice(&((32 + payload.len()) as u32).to_le_bytes());
+
+        info_raw.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        info_raw.extend_from_slice(&1u32.to_le_bytes());
+        info_raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        info_raw.extend_from_slice(&0u32.to_le_bytes());
+        info_raw.extend_from_slice(&1u32.to_le_bytes());
+        info_raw.extend_from_slice(&((idx + 1) as u32).to_le_bytes());
+        info_raw.extend_from_slice(&0u32.to_le_bytes());
+        let mut nbuf = [0u8; 64];
+        nbuf[..name.len()].copy_from_slice(name.as_bytes());
+        info_raw.extend_from_slice(&nbuf);
+        info_raw.extend_from_slice(&pid.to_le_bytes());
+        info_raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        info_raw.extend_from_slice(&0u64.to_le_bytes());
+    }
+    let info_pid = next_pid;
+    next_pid += 1;
+    file.extend_from_slice(&0x4163003Bu32.to_le_bytes());
+    file.extend_from_slice(&(info_raw.len() as u32).to_le_bytes());
+    file.extend_from_slice(&(info_raw.len() as u32).to_le_bytes());
+    file.extend_from_slice(&1u32.to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(&info_raw);
+    page_map_raw.extend_from_slice(&info_pid.to_le_bytes());
+    page_map_raw.extend_from_slice(&((20 + info_raw.len()) as u32).to_le_bytes());
+
+    let map_pid = next_pid;
+    let map_addr = file.len() as u64;
+    file.extend_from_slice(&0x41630E3Bu32.to_le_bytes());
+    file.extend_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
+    file.extend_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
+    file.extend_from_slice(&1u32.to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(&page_map_raw);
+
+    let mut plain_hdr = vec![0u8; 0x80];
+    plain_hdr[0..11].copy_from_slice(b"AcFssFcAJMB");
+    plain_hdr[0x50..0x54].copy_from_slice(&map_pid.to_le_bytes());
+    plain_hdr[0x54..0x5C].copy_from_slice(&(map_addr - 0x100).to_le_bytes());
+    plain_hdr[0x5C..0x60].copy_from_slice(&info_pid.to_le_bytes());
+    plain_hdr[0x60..0x64].copy_from_slice(&(map_pid + 10).to_le_bytes());
+    file[0x80..0x100].copy_from_slice(&unmask_r2004_header(&plain_hdr));
+
+    let doc = parse_dwg_bytes(&file, &DwgSandboxConfig::default())
+        .expect("synthetic V3 R2010 DWG must parse cleanly");
+    let blk = doc
+        .blocks
+        .get("ZERO_H_BLK")
+        .expect("ZERO_H_BLK block must exist");
+    let mut text_h = None;
+    let mut mtext_h = None;
+    for ent in &blk.entities {
+        match &ent.kind {
+            CadEntityKind::Text {
+                raw_text, height, ..
+            } if raw_text == "DWG_TEXT_ZERO" => text_h = Some(*height),
+            CadEntityKind::MText {
+                raw_text, height, ..
+            } if raw_text == "DWG_MTEXT_ZERO" => mtext_h = Some(*height),
+            _ => {}
+        }
+    }
+    assert!(
+        (text_h.expect("DWG_TEXT_ZERO") - 0.0035).abs() < 1e-12,
+        "DWG block TEXT height=0 must inherit STYLE.fixed_height=0.0035, got {text_h:?}"
+    );
+    assert!(
+        (mtext_h.expect("DWG_MTEXT_ZERO") - 0.0035).abs() < 1e-12,
+        "DWG block MTEXT height=0 must inherit STYLE.fixed_height=0.0035, got {mtext_h:?}"
+    );
+
+    let model = doc
+        .layouts
+        .iter()
+        .find(|l| !l.is_paper)
+        .expect("Model layout");
+    let mut attrib_h = None;
+    for ent in &model.entities {
+        if let CadEntityKind::Insert { attribs, .. } = &ent.kind {
+            for a in attribs {
+                if let CadEntityKind::Text {
+                    raw_text, height, ..
+                } = &a.kind
+                {
+                    if raw_text == "DWG_ATTRIB_ZERO" {
+                        attrib_h = Some(*height);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        (attrib_h.expect("DWG_ATTRIB_ZERO") - 0.0035).abs() < 1e-12,
+        "DWG INSERT ATTRIB height=0 must inherit STYLE.fixed_height=0.0035, got {attrib_h:?}"
+    );
+}
+
+#[test]
+fn micro_scale_paragraph_indent_tabs_and_wrap_preserve_scale_homogeneity() {
+    use xcad_dwg_sandbox::{decode_mtext, is_cjk_char, wrap_mtext_block_with_measure};
+
+    let h_ref = 350.0_f64;
+
+    // 1a. Relative \pxi-2,l3,t5; scales linearly across H = 350.0, 0.0035 (1e-5x), and 3.5e-6 (1e-8x).
+    let px_block = decode_mtext(r"\pxi-2,l3,t5;1.	ABCDEFGH");
+    let px_fmt = &px_block.paragraph_formats[0];
+    let px_ref_x0 = px_fmt.line_start_x(true, h_ref);
+    let px_ref_x1 = px_fmt.line_start_x(false, h_ref);
+    let px_ref_tab = px_fmt.next_tab_stop_world(px_ref_x0 + 1.2 * h_ref, h_ref);
+    let px_ref_wrap =
+        wrap_mtext_block_with_measure(&px_block, h_ref, 1.0, 10.0 * h_ref, |ch, _st, eh, wf| {
+            eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+        });
+
+    for lambda in [1.0e-5_f64, 1.0e-8_f64] {
+        let h = h_ref * lambda;
+        let x0 = px_fmt.line_start_x(true, h);
+        let x1 = px_fmt.line_start_x(false, h);
+        let tab = px_fmt.next_tab_stop_world(x0 + 1.2 * h, h);
+        assert!(
+            ((x0 / lambda) - px_ref_x0).abs() < 1.0e-9,
+            "\\px lambda={lambda}: first-line offset {x0} scaled to {}, expected {px_ref_x0}",
+            x0 / lambda
+        );
+        assert!(
+            ((x1 / lambda) - px_ref_x1).abs() < 1.0e-9,
+            "\\px lambda={lambda}: wrap offset {x1} scaled to {}, expected {px_ref_x1}",
+            x1 / lambda
+        );
+        assert!(
+            ((tab / lambda) - px_ref_tab).abs() < 1.0e-9,
+            "\\px lambda={lambda}: tab stop {tab} scaled to {}, expected {px_ref_tab}",
+            tab / lambda
+        );
+        let wrapped =
+            wrap_mtext_block_with_measure(&px_block, h, 1.0, 10.0 * h, |ch, _st, eh, wf| {
+                eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+            });
+        assert_eq!(
+            wrapped.paragraphs.len(),
+            px_ref_wrap.paragraphs.len(),
+            "\\px lambda={lambda}: wrapped line count diverged"
+        );
+        for (i, (&ox, &ref_ox)) in wrapped
+            .line_x_offsets
+            .iter()
+            .zip(px_ref_wrap.line_x_offsets.iter())
+            .enumerate()
+        {
+            assert!(
+                ((ox / lambda) - ref_ox).abs() < 1.0e-9,
+                "\\px lambda={lambda} line {i}: offset {} vs {ref_ox}",
+                ox / lambda
+            );
+        }
+    }
+
+    // 1b. Proportionally scaled world-unit \pi{-2*H},l{3*H},t{5*H}; scales linearly across
+    //     H = 350.0, 0.0035 (1e-5x), and 3.5e-6 (1e-8x) with identical wrapping & tab stops.
+    let make_world_p_block = |h: f64| {
+        decode_mtext(&format!(
+            "\\pi{:.12},l{:.12},t{:.12};1.\tABCDEFGH",
+            -2.0 * h,
+            3.0 * h,
+            5.0 * h
+        ))
+    };
+    let wp_ref_block = make_world_p_block(h_ref);
+    let wp_ref_fmt = &wp_ref_block.paragraph_formats[0];
+    let wp_ref_x0 = wp_ref_fmt.line_start_x(true, h_ref);
+    let wp_ref_x1 = wp_ref_fmt.line_start_x(false, h_ref);
+    let wp_ref_tab = wp_ref_fmt.next_tab_stop_world(wp_ref_x0 + 1.2 * h_ref, h_ref);
+    let wp_ref_wrap = wrap_mtext_block_with_measure(
+        &wp_ref_block,
+        h_ref,
+        1.0,
+        10.0 * h_ref,
+        |ch, _st, eh, wf| eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 },
+    );
+    assert!((wp_ref_x0 - px_ref_x0).abs() < 1.0e-9);
+    assert!((wp_ref_x1 - px_ref_x1).abs() < 1.0e-9);
+    assert!((wp_ref_tab - px_ref_tab).abs() < 1.0e-9);
+
+    for lambda in [1.0e-5_f64, 1.0e-8_f64] {
+        let h = h_ref * lambda;
+        let block = make_world_p_block(h);
+        let fmt = &block.paragraph_formats[0];
+        let x0 = fmt.line_start_x(true, h);
+        let x1 = fmt.line_start_x(false, h);
+        let tab = fmt.next_tab_stop_world(x0 + 1.2 * h, h);
+        assert!(
+            ((x0 / lambda) - wp_ref_x0).abs() < 1.0e-6,
+            "world \\p lambda={lambda}: first-line offset {x0} scaled to {}, expected {wp_ref_x0}",
+            x0 / lambda
+        );
+        assert!(
+            ((x1 / lambda) - wp_ref_x1).abs() < 1.0e-6,
+            "world \\p lambda={lambda}: wrap offset {x1} scaled to {}, expected {wp_ref_x1}",
+            x1 / lambda
+        );
+        assert!(
+            ((tab / lambda) - wp_ref_tab).abs() < 1.0e-6,
+            "world \\p lambda={lambda}: tab stop {tab} scaled to {}, expected {wp_ref_tab}",
+            tab / lambda
+        );
+        let wrapped = wrap_mtext_block_with_measure(&block, h, 1.0, 10.0 * h, |ch, _st, eh, wf| {
+            eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+        });
+        assert_eq!(
+            wrapped.paragraphs.len(),
+            wp_ref_wrap.paragraphs.len(),
+            "world \\p lambda={lambda}: wrapped line count diverged"
+        );
+    }
+
+    // 2. Sub-unit height H = 0.5 (e.g. imperial/meter drawings): \p without 'x' stays world-unit,
+    //    while \px with 'x' stays relative em multiple.
+    let sub_p1 = decode_mtext(r"\pl1;SubUnitWorld1");
+    assert!(
+        (sub_p1.paragraph_formats[0].resolve_world(0.5).left_indent - 1.0).abs() < 1.0e-9,
+        "\\pl1; at H=0.5 must resolve to 1.0 world units"
+    );
+    let sub_p3 = decode_mtext(r"\pl3;SubUnitWorld3");
+    assert!(
+        (sub_p3.paragraph_formats[0].resolve_world(0.5).left_indent - 3.0).abs() < 1.0e-9,
+        "\\pl3; at H=0.5 must resolve to 3.0 world units"
+    );
+    let sub_px1 = decode_mtext(r"\pxl1;SubUnitRel1");
+    assert!(
+        (sub_px1.paragraph_formats[0].resolve_world(0.5).left_indent - 0.5).abs() < 1.0e-9,
+        "\\pxl1; at H=0.5 must resolve to 0.5 (1.0 em)"
+    );
+
+    // 3. Ordinary world-unit \pl20; at H = 100.0 preserves 20.0 world units.
+    let p_small_world = decode_mtext(r"\pl20;SmallWorldIndent");
+    let resolved_small = p_small_world.paragraph_formats[0].resolve_world(100.0);
+    assert!(
+        (resolved_small.left_indent - 20.0).abs() < 1.0e-9,
+        "\\pl20; at H=100.0 must preserve world-unit 20.0, got {}",
+        resolved_small.left_indent
+    );
+
+    // 4. Legacy H = 500.0 world-unit (\pi-1000,l1500,t500;) and small-value compat (\pi-2,l3;).
+    let p_world = decode_mtext(r"\pi-1000,l1500,t500;1.	LegacyWorld");
+    let resolved = p_world.paragraph_formats[0].resolve_world(500.0);
+    assert!((resolved.first_indent - (-1000.0)).abs() < 1.0e-9);
+    assert!((resolved.left_indent - 1500.0).abs() < 1.0e-9);
+    assert_eq!(resolved.tab_stops, vec![500.0]);
+
+    let p_compat = decode_mtext(r"\pi-2,l3;LegacyCompat");
+    let resolved_compat = p_compat.paragraph_formats[0].resolve_world(500.0);
+    assert!((resolved_compat.first_indent - (-1000.0)).abs() < 1.0e-9);
+    assert!((resolved_compat.left_indent - 1500.0).abs() < 1.0e-9);
+}

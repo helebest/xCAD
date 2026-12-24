@@ -399,6 +399,15 @@ impl DwgObjectStore {
             .unwrap_or_default()
     }
 
+    #[must_use]
+    pub fn resolve_style_fixed_height(&self, handle: u64) -> Option<f64> {
+        self.style_by_handle
+            .get(&handle)
+            .and_then(|&idx| self.styles.get(idx))
+            .map(|st| st.fixed_height)
+            .filter(|&fh| fh.is_finite() && fh > 0.0)
+    }
+
     /// Computes canonical block key, qualifying non-layout anonymous blocks with `#<hex_handle>`.
     #[must_use]
     pub fn canonical_block_key(&self, handle: u64) -> Option<String> {

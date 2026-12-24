@@ -6138,3 +6138,180 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
         );
     }
 }
+
+#[tokio::test]
+async fn v3_openapi_layouts_bbox_conversions_v12_and_stale_v11_auto_upgrade() {
+    let v3_dxf = "\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nSTYLE\r\n70\r\n1\r\n\
+0\r\nSTYLE\r\n2\r\nXCAD_FIXED_35\r\n70\r\n0\r\n40\r\n0.0035\r\n41\r\n1.0\r\n50\r\n0.0\r\n71\r\n0\r\n42\r\n0.0035\r\n3\r\ntxt.shx\r\n4\r\n\r\n\
+0\r\nENDTAB\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n8\r\n0\r\n2\r\nZERO_H_BLK\r\n70\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nTEXT\r\n8\r\n0\r\n7\r\nXCAD_FIXED_35\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n40\r\n0.0\r\n1\r\nV3-SRV\r\n\
+0\r\nENDBLK\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nINSERT\r\n8\r\n0\r\n2\r\nZERO_H_BLK\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n41\r\n100000.0\r\n42\r\n100000.0\r\n43\r\n100000.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    // 1. Upload V3 DXF and verify GET /openapi/v1/drawings/{doc_id}/layouts bboxWcs height in [300, 500].
+    let uploaded = upload_dxf(&app, "v3_scale_invariant.dxf", v3_dxf).await;
+    let lay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/openapi/v1/drawings/{}/layouts", uploaded.doc_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lay_resp.status(), StatusCode::OK);
+    let lay_json: Value =
+        serde_json::from_slice(&to_bytes(lay_resp.into_body(), 131_072).await.unwrap()).unwrap();
+    let bbox = lay_json["layouts"][0]["bboxWcs"]
+        .as_array()
+        .expect("bboxWcs must be present for ready layout");
+    assert_eq!(bbox.len(), 4);
+    let bbox_h = (bbox[3].as_f64().unwrap() - bbox[1].as_f64().unwrap()).abs();
+    assert!(
+        (300.0..=500.0).contains(&bbox_h),
+        "OpenAPI V3 bboxWcs height must be in [300, 500] (never 250,000), got {bbox_h:.2} bbox={bbox:?}"
+    );
+
+    // 2. Submit V3 DXF to POST /openapi/v1/conversions and verify artifact encoder_version == 12.
+    let boundary = "xcad-v3-conv-boundary";
+    let body = build_multipart_body(boundary, "file", "v3_conv.dxf", v3_dxf.as_bytes());
+    let conv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/conversions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conv_resp.status(), StatusCode::ACCEPTED);
+    let conv_json: Value =
+        serde_json::from_slice(&to_bytes(conv_resp.into_body(), 131_072).await.unwrap()).unwrap();
+    let job_id = conv_json["jobId"].as_str().expect("jobId must be present");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut succeeded_job = None;
+    while Instant::now() < deadline {
+        let poll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/openapi/v1/conversions/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let poll_json: Value =
+            serde_json::from_slice(&to_bytes(poll_resp.into_body(), 131_072).await.unwrap())
+                .unwrap();
+        if poll_json["status"].as_str() == Some("succeeded") {
+            succeeded_job = Some(poll_json);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let job = succeeded_job.expect("V3 conversion job must succeed");
+    let artifacts = job["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(
+        artifacts[0]["encoderVersion"].as_i64(),
+        Some(12),
+        "standalone conversion artifact must report encoderVersion == 12"
+    );
+    let xcf_url = artifacts[0]["xcfUrl"].as_str().unwrap();
+    let dl_resp = app
+        .clone()
+        .oneshot(Request::builder().uri(xcf_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let xcf_bytes = to_bytes(dl_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let (_hdr, conv_scene, _, _) = XcfScene::decode_with_extras(&xcf_bytes).unwrap();
+    assert_eq!(
+        conv_scene.head.encoder_version(),
+        12,
+        "standalone .xcf HEAD encoder_version must be 12"
+    );
+    let conv_h = (conv_scene.head.wcs_extents[3] - conv_scene.head.wcs_extents[1]).abs();
+    assert!(
+        (300.0..=500.0).contains(&conv_h),
+        "conversion .xcf wcs_extents height must be in [300, 500], got {conv_h:.2}"
+    );
+
+    // 3. Stale v11 -> v12 request-driven auto-upgrade verification.
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-v3-stale-v11",
+        "rev-v3-stale-v11",
+        "lay-v3-stale-v11",
+        v3_dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-v3-stale-v11", 11)
+            .unwrap();
+    }
+
+    let up_deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_ver = None;
+    while Instant::now() < up_deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-v3-stale-v11", "lay-v3-stale-v11").await;
+        let d_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-v3-stale-v11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let d_json: Value =
+            serde_json::from_slice(&to_bytes(d_resp.into_body(), 131_072).await.unwrap()).unwrap();
+        let ver = d_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(12) && !candidate.lines.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_ver = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        upgraded_ver,
+        Some(12),
+        "stale v11 cache must auto-upgrade to encoder_version == 12 on request"
+    );
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 12);
+    let up_scene = upgraded_scene.unwrap();
+    let up_h = (up_scene.head.wcs_extents[3] - up_scene.head.wcs_extents[1]).abs();
+    assert!(
+        (300.0..=500.0).contains(&up_h),
+        "upgraded v12 scene height must be in [300, 500], got {up_h:.2}"
+    );
+}

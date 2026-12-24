@@ -6830,13 +6830,13 @@ fn emit_entity(
                 ent.common.handle
             };
             let entity_idx = out.begin_entity(ent_handle, style.layer_id, 10, ctx.viewport_id);
+            let local_h = xcad_dwg_sandbox::resolve_effective_local_text_height(
+                *height,
+                ctx.doc.style_fixed_height(style_name),
+                xcad_dwg_sandbox::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            );
             if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
-                let eff_h = if height.is_finite() && *height > 0.0 {
-                    *height * total_scale
-                } else {
-                    2.5 * total_scale
-                };
-                meta.max_text_height = meta.max_text_height.max(eff_h);
+                meta.max_text_height = meta.max_text_height.max(local_h * total_scale);
             }
             let order = out.alloc_order();
             let style_upper = style_name.to_ascii_uppercase();
@@ -6886,7 +6886,7 @@ fn emit_entity(
                 codepage_enc,
                 [ins_pt[0], ins_pt[1]],
                 *align_pt,
-                *height,
+                local_h,
                 *rotation_rad,
                 *width_factor,
                 *oblique_rad,
@@ -6894,8 +6894,9 @@ fn emit_entity(
                 *vert_align,
                 out.collect_search,
             );
+            let fit_eps = (local_h * 1.0e-9).max(1.0e-15);
             let eff_local_rot = if (*horiz_align == 3 || *horiz_align == 5)
-                && ((align_pt[0] - ins_pt[0]).hypot(align_pt[1] - ins_pt[1]) > 1.0e-6)
+                && ((align_pt[0] - ins_pt[0]).hypot(align_pt[1] - ins_pt[1]) > fit_eps)
             {
                 (align_pt[1] - ins_pt[1]).atan2(align_pt[0] - ins_pt[0])
             } else if rotation_rad.is_finite() {
@@ -6933,13 +6934,13 @@ fn emit_entity(
             }
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 11, ctx.viewport_id);
+            let local_h = xcad_dwg_sandbox::resolve_effective_local_text_height(
+                *height,
+                ctx.doc.style_fixed_height(style_name),
+                xcad_dwg_sandbox::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            );
             if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
-                let eff_h = if height.is_finite() && *height > 0.0 {
-                    *height * total_scale
-                } else {
-                    2.5 * total_scale
-                };
-                meta.max_text_height = meta.max_text_height.max(eff_h);
+                meta.max_text_height = meta.max_text_height.max(local_h * total_scale);
             }
             let order = out.alloc_order();
             let style_upper = style_name.to_ascii_uppercase();
@@ -6981,7 +6982,7 @@ fn emit_entity(
                 &style_input,
                 line_spacing,
                 [ins_pt[0], ins_pt[1]],
-                *height,
+                local_h,
                 *rect_width,
                 rot,
                 ts.map(|s| s.width_factor).unwrap_or(1.0),
@@ -9350,15 +9351,16 @@ fn collect_entity_coarse_box(
             width_factor,
             horiz_align,
             vert_align,
+            style,
             raw_text,
             ..
         } => {
             include_ocs(*ins_pt);
-            let h = if height.is_finite() && *height > 0.0 {
-                *height
-            } else {
-                2.5
-            };
+            let h = xcad_dwg_sandbox::resolve_effective_local_text_height(
+                *height,
+                doc.style_fixed_height(style),
+                xcad_dwg_sandbox::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            );
             let wf = if width_factor.is_finite() && *width_factor > 0.05 {
                 width_factor.clamp(0.05, 20.0)
             } else {
@@ -9401,15 +9403,16 @@ fn collect_entity_coarse_box(
             height,
             rect_width,
             attachment,
+            style,
             raw_text,
             ..
         } => {
             include(ins_pt[0], ins_pt[1]);
-            let h = if height.is_finite() && *height > 0.0 {
-                *height
-            } else {
-                2.5
-            };
+            let h = xcad_dwg_sandbox::resolve_effective_local_text_height(
+                *height,
+                doc.style_fixed_height(style),
+                xcad_dwg_sandbox::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            );
             let chars = raw_text.chars().count().max(1) as f64;
             let w = if rect_width.is_finite() && *rect_width > h * 0.5 {
                 *rect_width

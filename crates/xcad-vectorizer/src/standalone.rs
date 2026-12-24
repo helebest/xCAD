@@ -23,7 +23,7 @@ use xcad_dwg_sandbox::{CadDocument, CadLayout};
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Default encoder version stamped into `XcfSceneHead.reserved[0..2]` for standalone `.xcf` files.
-pub const STANDALONE_DEFAULT_ENCODER_VERSION: u16 = 11;
+pub const STANDALONE_DEFAULT_ENCODER_VERSION: u16 = 12;
 
 /// Configuration for single-source standalone `.xcf` muxing.
 #[derive(Clone, Debug)]

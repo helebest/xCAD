@@ -1954,7 +1954,11 @@ fn decode_text(
         kind: CadEntityKind::Text {
             ins_pt: body.ins_pt,
             align_pt: body.align_pt,
-            height: if body.height > 0.0 { body.height } else { 2.5 },
+            height: crate::ir::resolve_effective_local_text_height(
+                body.height,
+                ctx.store.resolve_style_fixed_height(style_handle),
+                crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            ),
             rotation_rad: body.rotation_rad,
             width_factor: if body.width_factor > 0.0 {
                 body.width_factor
@@ -2022,7 +2026,11 @@ fn decode_mtext(
         kind: CadEntityKind::MText {
             ins_pt,
             x_axis_dir,
-            height: if text_height > 0.0 { text_height } else { 2.5 },
+            height: crate::ir::resolve_effective_local_text_height(
+                text_height,
+                ctx.store.resolve_style_fixed_height(style_handle),
+                crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            ),
             rect_width: rect_width.max(0.0),
             attachment,
             style: ctx.store.resolve_style_name(style_handle),
@@ -2247,18 +2255,23 @@ fn decode_attrib_entity(
                 } else {
                     em.x_axis_dir
                 };
-                let th = if em.text_height > 0.0 {
-                    em.text_height
-                } else if body.height > 0.0 {
-                    body.height
-                } else {
-                    2.5
-                };
                 let st_h = if em.style_handle != 0 {
                     em.style_handle
                 } else {
                     style_handle
                 };
+                let raw_th = if em.text_height.is_finite() && em.text_height > 0.0 {
+                    em.text_height
+                } else if body.height.is_finite() && body.height > 0.0 {
+                    body.height
+                } else {
+                    0.0
+                };
+                let th = crate::ir::resolve_effective_local_text_height(
+                    raw_th,
+                    ctx.store.resolve_style_fixed_height(st_h),
+                    crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
+                );
                 return Ok(Some(CadEntity {
                     common: make_entity_common(
                         ctx,
@@ -2297,7 +2310,11 @@ fn decode_attrib_entity(
         kind: CadEntityKind::Text {
             ins_pt: body.ins_pt,
             align_pt: body.align_pt,
-            height: if body.height > 0.0 { body.height } else { 2.5 },
+            height: crate::ir::resolve_effective_local_text_height(
+                body.height,
+                ctx.store.resolve_style_fixed_height(style_handle),
+                crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
+            ),
             rotation_rad: body.rotation_rad,
             width_factor: if body.width_factor > 0.0 {
                 body.width_factor

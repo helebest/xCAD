@@ -1,9 +1,21 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import {
+  attachOpenApiLayoutExtents,
+  evaluateCorpusExpectations,
+  filterDiscoveredCorpusFiles,
+  hasBuildingOpenApiLayouts,
+  loadCorpusExpectations,
+  validateOpenApiLayoutsResponse,
+} from './external-corpus-helpers';
 
 const externalDir = process.env.XCAD_EXTERNAL_SAMPLES_DIR?.trim() ?? '';
+const externalFilter = process.env.XCAD_EXTERNAL_FILTER?.trim() ?? '';
 const screenshotDir = process.env.XCAD_CORPUS_SCREENSHOT_DIR?.trim() ?? '';
+const API_PORT = Number(process.env.XCAD_E2E_API_PORT ?? 18090);
+const API_ORIGIN = `http://127.0.0.1:${API_PORT}`;
 
 interface LayoutApiSummary {
   layoutId: string;
@@ -13,6 +25,7 @@ interface LayoutApiSummary {
   primCount: number;
   xcfRawLen: number;
   xcfStoredLen: number;
+  conversionState?: string;
 }
 
 interface DrawingApiResponse {
@@ -32,25 +45,45 @@ interface CanvasPixelStats {
   nonBgRatio: number;
 }
 
+interface CorpusLayoutReport {
+  layoutId?: string;
+  layoutIndex?: number;
+  name: string;
+  isPaper: boolean;
+  primCount: number;
+  xcfRawLen: number;
+  xcfStoredLen: number;
+  conversionState: string | null;
+  originWcs: [number, number] | null;
+  bboxWcs: [number, number, number, number] | null;
+}
+
+interface PaperLayoutReport {
+  layoutId?: string;
+  name: string;
+  primCount: number;
+  switchMs: number | null;
+  primReadout: string | null;
+  pixels: CanvasPixelStats | null;
+  screenshot: string | null;
+  errorBanner: string | null;
+}
+
 interface CorpusFileReport {
   index: number;
   relativePath: string;
   sizeBytes: number;
+  docId: string | null;
   httpStatus: number | null;
   sourceFormat: string | null;
   uploadMs: number;
   totalMs: number;
-  layouts: Array<{
-    name: string;
-    isPaper: boolean;
-    primCount: number;
-    xcfRawLen: number;
-    xcfStoredLen: number;
-  }>;
+  layouts: CorpusLayoutReport[];
   modelLayoutName: string | null;
   modelPrimReadout: string | null;
   modelPixels: CanvasPixelStats | null;
   modelScreenshot: string | null;
+  paperLayouts: PaperLayoutReport[];
   paperLayoutName: string | null;
   paperSwitchMs: number | null;
   paperPrimReadout: string | null;
@@ -153,9 +186,17 @@ async function sampleCanvasNonBackground(
 test.describe('External CAD sample corpus', () => {
   test('renders every external sample drawing without crashing', async ({ page }) => {
     expect(externalDir.length).toBeGreaterThan(0);
-    const files = discoverCadFilesRecursive(externalDir);
-    expect(files.length).toBeGreaterThan(0);
+    const discoveredFiles = discoverCadFilesRecursive(externalDir);
+    const files = filterDiscoveredCorpusFiles(discoveredFiles, externalDir, externalFilter);
+    expect(
+      files.length,
+      externalFilter
+        ? `No external CAD files matched XCAD_EXTERNAL_FILTER="${externalFilter}"`
+        : 'No external CAD files discovered',
+    ).toBeGreaterThan(0);
     test.setTimeout(Math.max(300_000, files.length * 60_000));
+
+    const expectations = loadCorpusExpectations(externalDir);
 
     if (screenshotDir.length > 0) {
       fs.mkdirSync(screenshotDir, { recursive: true });
@@ -187,6 +228,7 @@ test.describe('External CAD sample corpus', () => {
           index: i + 1,
           relativePath,
           sizeBytes,
+          docId: null,
           httpStatus: null,
           sourceFormat: null,
           uploadMs: 0,
@@ -196,6 +238,7 @@ test.describe('External CAD sample corpus', () => {
           modelPrimReadout: null,
           modelPixels: null,
           modelScreenshot: null,
+          paperLayouts: [],
           paperLayoutName: null,
           paperSwitchMs: null,
           paperPrimReadout: null,
@@ -231,16 +274,24 @@ test.describe('External CAD sample corpus', () => {
             apiBody = null;
           }
 
+          if (apiBody?.docId) {
+            entry.docId = apiBody.docId;
+          }
           if (apiBody?.sourceFormat) {
             entry.sourceFormat = apiBody.sourceFormat;
           }
           if (Array.isArray(apiBody?.layouts)) {
             entry.layouts = apiBody.layouts.map((l) => ({
+              layoutId: l.layoutId,
+              layoutIndex: l.layoutIndex,
               name: l.name,
               isPaper: l.isPaper,
               primCount: l.primCount,
               xcfRawLen: l.xcfRawLen,
               xcfStoredLen: l.xcfStoredLen,
+              conversionState: l.conversionState ?? null,
+              originWcs: null,
+              bboxWcs: null,
             }));
           }
 
@@ -255,6 +306,7 @@ test.describe('External CAD sample corpus', () => {
             entry.errorBanner = (await page.getByTestId('error-banner').innerText()).trim();
           }
 
+          const hadUploadErrorBanner = Boolean(entry.errorBanner);
           if (entry.httpStatus !== 201) {
             entry.failures.push(
               `HTTP ${entry.httpStatus ?? 'null'}: ${apiBody?.message ?? entry.errorBanner ?? 'upload failed'}`,
@@ -264,7 +316,7 @@ test.describe('External CAD sample corpus', () => {
             entry.failures.push(`error-banner visible: ${entry.errorBanner}`);
           }
 
-          if (entry.httpStatus === 201 && !entry.errorBanner) {
+          if (entry.httpStatus === 201 && !hadUploadErrorBanner) {
             await expect(page.getByTestId('btn-layout-switcher')).toBeVisible({ timeout: 30_000 });
             entry.modelLayoutName =
               (await page.getByTestId('layout-readout').textContent())?.trim() ?? null;
@@ -273,17 +325,6 @@ test.describe('External CAD sample corpus', () => {
 
             const modelPixels = await sampleCanvasNonBackground(page);
             entry.modelPixels = modelPixels;
-            const activeModelSummary =
-              entry.layouts.find((l) => l.name === entry.modelLayoutName) ??
-              entry.layouts.find((l) => !l.isPaper) ??
-              entry.layouts[0];
-            const modelHasPrims = (activeModelSummary?.primCount ?? 0) > 0;
-            if (modelHasPrims && modelPixels.nonBgCount <= 0) {
-              entry.failures.push(
-                `Model layout "${entry.modelLayoutName ?? 'Model'}" (${activeModelSummary?.primCount ?? 0} prims) rendered 0 non-background pixels`,
-              );
-            }
-            let anyLayoutRenderedGeometry = modelHasPrims && modelPixels.nonBgCount > 0;
 
             if (screenshotDir.length > 0) {
               const pngName = `${idxPrefix}_${slug}_model.png`;
@@ -292,64 +333,186 @@ test.describe('External CAD sample corpus', () => {
               entry.modelScreenshot = pngName;
             }
 
-            // Switch to first Paper Space layout if present via LayoutPanel.
-            const firstPaper = entry.layouts.find((l) => l.isPaper);
-            if (firstPaper) {
-              await page.getByTestId('btn-layout-switcher').click();
-              await expect(page.getByTestId('layout-panel')).toBeVisible({ timeout: 10_000 });
-              const paperBtn = page.getByTestId(`layout-option-${firstPaper.name}`);
-              if ((await paperBtn.count()) === 0) {
-                entry.failures.push(
-                  `Paper layout "${firstPaper.name}" returned by API but layout option is missing`,
-                );
-              } else {
-                const paperStart = Date.now();
-                await paperBtn.first().click();
-                await page.keyboard.press('Escape');
-                await expect(page.getByTestId('loading-indicator')).toHaveCount(0, {
-                  timeout: 60_000,
-                });
-                await expect(page.getByTestId('layout-readout')).toHaveText(firstPaper.name, {
-                  timeout: 30_000,
-                });
-                entry.paperSwitchMs = Date.now() - paperStart;
-                entry.paperLayoutName = firstPaper.name;
-                entry.paperPrimReadout =
-                  (await page.getByTestId('prim-readout').textContent())?.trim() ?? null;
+            // Switch across ALL Paper Space layouts first so on-demand UI navigation
+            // boosts & completes any secondary-layout background conversions.
+            const paperLayouts = entry.layouts.filter((l) => l.isPaper);
+            for (let paperIdx = 0; paperIdx < paperLayouts.length; paperIdx += 1) {
+              const paper = paperLayouts[paperIdx]!;
+              const paperReport: PaperLayoutReport = {
+                ...(paper.layoutId !== undefined ? { layoutId: paper.layoutId } : {}),
+                name: paper.name,
+                primCount: paper.primCount,
+                switchMs: null,
+                primReadout: null,
+                pixels: null,
+                screenshot: null,
+                errorBanner: null,
+              };
 
-                const paperErrCount = await page.getByTestId('error-banner').count();
-                if (paperErrCount > 0) {
-                  const errText = (await page.getByTestId('error-banner').innerText()).trim();
-                  entry.errorBanner = errText;
-                  entry.failures.push(`paper layout error-banner: ${errText}`);
-                } else {
-                  const paperPixels = await sampleCanvasNonBackground(page);
-                  entry.paperPixels = paperPixels;
-                  if (firstPaper.primCount > 0 && paperPixels.nonBgCount <= 0) {
-                    entry.failures.push(
-                      `Paper layout "${firstPaper.name}" (${firstPaper.primCount} prims) rendered 0 non-background pixels`,
-                    );
-                  } else if (firstPaper.primCount > 0 && paperPixels.nonBgCount > 0) {
-                    anyLayoutRenderedGeometry = true;
-                  }
-                  if (screenshotDir.length > 0) {
-                    const pngName = `${idxPrefix}_${slug}_paper.png`;
-                    const pngPath = path.join(screenshotDir, pngName);
-                    await page.screenshot({ path: pngPath });
-                    entry.paperScreenshot = pngName;
-                  }
+              const layoutPanel = page.getByTestId('layout-panel');
+              if (!(await layoutPanel.isVisible())) {
+                await page.getByTestId('btn-layout-switcher').click();
+              }
+              await expect(layoutPanel).toBeVisible({ timeout: 10_000 });
+
+              const paperBtn = page.getByTestId(`layout-option-${paper.name}`);
+              if ((await paperBtn.count()) === 0) {
+                await page.keyboard.press('Escape');
+                entry.failures.push(
+                  `Paper layout "${paper.name}" returned by API but layout option is missing`,
+                );
+                entry.paperLayouts.push(paperReport);
+                continue;
+              }
+
+              const paperStart = Date.now();
+              await paperBtn.first().click();
+              if (await layoutPanel.isVisible()) {
+                await page.keyboard.press('Escape');
+              }
+              await expect(layoutPanel).toBeHidden({ timeout: 10_000 });
+              await expect(page.getByTestId('loading-indicator')).toHaveCount(0, {
+                timeout: 60_000,
+              });
+              await expect(page.getByTestId('layout-readout')).toHaveText(paper.name, {
+                timeout: 30_000,
+              });
+              paperReport.switchMs = Date.now() - paperStart;
+              paperReport.primReadout =
+                (await page.getByTestId('prim-readout').textContent())?.trim() ?? null;
+
+              const paperErrCount = await page.getByTestId('error-banner').count();
+              if (paperErrCount > 0) {
+                const errText = (await page.getByTestId('error-banner').innerText()).trim();
+                paperReport.errorBanner = errText;
+                entry.errorBanner = entry.errorBanner ?? errText;
+                entry.failures.push(`Paper layout "${paper.name}" error-banner: ${errText}`);
+              } else {
+                const paperPixels = await sampleCanvasNonBackground(page);
+                paperReport.pixels = paperPixels;
+                if (screenshotDir.length > 0) {
+                  const pngName =
+                    paperIdx === 0
+                      ? `${idxPrefix}_${slug}_paper.png`
+                      : `${idxPrefix}_${slug}_paper_${String(paperIdx + 1).padStart(2, '0')}.png`;
+                  const pngPath = path.join(screenshotDir, pngName);
+                  await page.screenshot({ path: pngPath });
+                  paperReport.screenshot = pngName;
                 }
               }
+
+              entry.paperLayouts.push(paperReport);
             }
 
-            if (!anyLayoutRenderedGeometry) {
-              entry.failures.push('No layout rendered non-background CAD geometry');
+            const firstPaperReport = entry.paperLayouts[0];
+            if (firstPaperReport) {
+              entry.paperLayoutName = firstPaperReport.name;
+              entry.paperSwitchMs = firstPaperReport.switchMs;
+              entry.paperPrimReadout = firstPaperReport.primReadout;
+              entry.paperPixels = firstPaperReport.pixels;
+              entry.paperScreenshot = firstPaperReport.screenshot;
             }
           } else if (screenshotDir.length > 0) {
             const pngName = `${idxPrefix}_${slug}_error.png`;
             const pngPath = path.join(screenshotDir, pngName);
             await page.screenshot({ path: pngPath });
             entry.modelScreenshot = pngName;
+          }
+
+          if (entry.httpStatus === 201) {
+            const docId = apiBody?.docId?.trim() ?? '';
+            if (docId.length === 0) {
+              entry.failures.push('HTTP 201 upload response missing docId');
+            } else {
+              const openApiUrl = `${API_ORIGIN}/openapi/v1/drawings/${encodeURIComponent(docId)}/layouts`;
+              const pollDeadline = Date.now() + 120_000;
+              let openApiStatus = 0;
+              let openApiBody: unknown = null;
+              while (true) {
+                const openApiLayoutsRes = await page.request.get(openApiUrl);
+                openApiStatus = openApiLayoutsRes.status();
+                try {
+                  openApiBody = await openApiLayoutsRes.json();
+                } catch {
+                  openApiBody = null;
+                }
+                if (
+                  openApiStatus !== 200 ||
+                  !hasBuildingOpenApiLayouts(openApiBody) ||
+                  Date.now() >= pollDeadline
+                ) {
+                  break;
+                }
+                await page.waitForTimeout(250);
+              }
+
+              const validation = validateOpenApiLayoutsResponse(
+                openApiStatus,
+                openApiBody,
+                entry.layouts,
+              );
+              entry.failures.push(...validation.failures);
+              entry.layouts = attachOpenApiLayoutExtents(entry.layouts, validation.layouts);
+
+              for (const paperReport of entry.paperLayouts) {
+                const updated =
+                  (paperReport.layoutId
+                    ? entry.layouts.find((l) => l.layoutId === paperReport.layoutId)
+                    : undefined) ??
+                  entry.layouts.find((l) => l.isPaper && l.name === paperReport.name);
+                if (updated) {
+                  paperReport.primCount = updated.primCount;
+                }
+              }
+            }
+          }
+
+          if (entry.httpStatus === 201 && !hadUploadErrorBanner) {
+            const activeModelSummary =
+              entry.layouts.find((l) => l.name === entry.modelLayoutName) ??
+              entry.layouts.find((l) => !l.isPaper) ??
+              entry.layouts[0];
+            const modelHasPrims = (activeModelSummary?.primCount ?? 0) > 0;
+            let anyLayoutRenderedGeometry = false;
+            if (entry.modelPixels) {
+              if (modelHasPrims && entry.modelPixels.nonBgCount <= 0) {
+                entry.failures.push(
+                  `Model layout "${entry.modelLayoutName ?? 'Model'}" (${activeModelSummary?.primCount ?? 0} prims) rendered 0 non-background pixels`,
+                );
+              } else if (modelHasPrims && entry.modelPixels.nonBgCount > 0) {
+                anyLayoutRenderedGeometry = true;
+              }
+            }
+
+            for (const paperReport of entry.paperLayouts) {
+              if (paperReport.errorBanner || !paperReport.pixels) {
+                continue;
+              }
+              if (paperReport.primCount > 0 && paperReport.pixels.nonBgCount <= 0) {
+                entry.failures.push(
+                  `Paper layout "${paperReport.name}" (${paperReport.primCount} prims) rendered 0 non-background pixels`,
+                );
+              } else if (paperReport.primCount > 0 && paperReport.pixels.nonBgCount > 0) {
+                anyLayoutRenderedGeometry = true;
+              }
+            }
+
+            if (!anyLayoutRenderedGeometry) {
+              entry.failures.push('No layout rendered non-background CAD geometry');
+            }
+          }
+
+          if (entry.httpStatus === 201 && expectations !== null) {
+            const sha256 = crypto
+              .createHash('sha256')
+              .update(fs.readFileSync(filePath))
+              .digest('hex');
+            const expectationFailures = evaluateCorpusExpectations(expectations, {
+              relativePath,
+              sha256,
+              layouts: entry.layouts,
+            });
+            entry.failures.push(...expectationFailures);
           }
 
           if (pageErrors.length > 0) {
@@ -375,6 +538,8 @@ test.describe('External CAD sample corpus', () => {
           JSON.stringify(
             {
               generatedAt: new Date().toISOString(),
+              filter: externalFilter || null,
+              expectationsLoaded: expectations !== null,
               fileCount: reports.length,
               passedCount: reports.filter((r) => r.failures.length === 0).length,
               failedCount: reports.filter((r) => r.failures.length > 0).length,
