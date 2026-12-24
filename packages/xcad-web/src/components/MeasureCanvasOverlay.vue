@@ -438,7 +438,7 @@ defineExpose({ redraw });
       v-if="twoPointPopover && twoPointPopoverPos"
       role="dialog"
       aria-label="两点参考比例校准"
-      class="pointer-events-auto absolute z-[34] w-[280px] flex flex-col gap-2.5 p-3 bg-surface-elevated backdrop-blur-md border border-border rounded-md shadow-window"
+      class="pointer-events-auto cursor-default absolute z-[34] w-[280px] flex flex-col gap-2.5 p-3 bg-surface-elevated backdrop-blur-md border border-border rounded-md shadow-window"
       :style="{
         left: `${twoPointPopoverPos.leftPx}px`,
         top: `max(var(--xcad-topbar-offset, 60px), ${twoPointPopoverPos.topPx}px)`,

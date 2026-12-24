@@ -166,6 +166,7 @@ import {
 } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
+import { createLeadingTrailingRafCoalescer } from './pointer-telemetry-coalescer';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import AppTopbar from './components/AppTopbar.vue';
 import BookmarkPanel from './components/BookmarkPanel.vue';
@@ -1226,17 +1227,33 @@ const registrationWizard = ref<RegistrationWizardState | null>(null);
 const registrationError = ref<string | null>(null);
 let manualDiffPairKey: string | null = null;
 
-// F9 On-Demand Canvas Reticle Wakeup: live WASM snap hover queries & reticles wake ONLY during picking modes or Alt hold.
-const snapAltHeld = ref<boolean>(false);
-const isSnapPickingContextActive = computed<boolean>(
+const isCanvasPanning = ref<boolean>(false);
+
+const isCanvasCrosshairMode = computed<boolean>(
   () =>
-    activeView.value === 'workbench' &&
-    (measureActive.value ||
-      markupActive.value ||
-      twoPointCalActive.value ||
-      Boolean(registrationWizard.value?.active) ||
-      snapAltHeld.value),
+    activeTool.value === 'zoom-window' ||
+    printCropActive.value ||
+    measureActive.value ||
+    markupActive.value ||
+    twoPointCalActive.value ||
+    Boolean(registrationWizard.value?.active),
 );
+
+function isSameMeasureSpace(
+  a: MeasureSpaceDescriptor | null,
+  b: MeasureSpaceDescriptor | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.kind === b.kind &&
+    a.spaceCode === b.spaceCode &&
+    a.viewportId === b.viewportId &&
+    a.viewportScale === b.viewportScale &&
+    a.linearScale === b.linearScale &&
+    a.isTilted3dProjection === b.isTilted3dProjection
+  );
+}
 
 function syncHoverMeasureSpaceAtPointer(): void {
   if (
@@ -1248,6 +1265,12 @@ function syncHoverMeasureSpaceAtPointer(): void {
   ) {
     return;
   }
+  if (!isActivePaperLayout.value && !measureActive.value) {
+    if (!isSameMeasureSpace(hoverMeasureSpace.value, DEFAULT_MODEL_SPACE)) {
+      hoverMeasureSpace.value = DEFAULT_MODEL_SPACE;
+    }
+    return;
+  }
   const coords = pointerWorld.value;
   try {
     const effPt: WorldCoords =
@@ -1256,29 +1279,92 @@ function syncHoverMeasureSpaceAtPointer(): void {
         : coords;
     const snapVp =
       snapEnabled.value && activeSnapResult.value ? activeSnapResult.value.viewportId : null;
-    hoverMeasureSpace.value = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
+    const next = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
+    if (!isSameMeasureSpace(hoverMeasureSpace.value, next)) {
+      hoverMeasureSpace.value = next;
+    }
   } catch {
-    hoverMeasureSpace.value = null;
+    if (hoverMeasureSpace.value !== null) {
+      hoverMeasureSpace.value = null;
+    }
   }
 }
 
-watch(isSnapPickingContextActive, (active) => {
-  if (!active) {
-    if (activeSnapResult.value !== null) {
+function applyPointerTelemetrySync(coords: WorldCoords): void {
+  isPointerInCanvas = true;
+  pointerWorld.value = coords;
+  if (activeDocId.value) {
+    collabClient?.sendCursorMove(
+      coords.x,
+      coords.y,
+      hoverMeasureSpace.value?.viewportId ?? 0,
+    );
+  }
+  if (viewer && !viewer.isDisposed()) {
+    const reg = registrationWizard.value;
+    if (snapEnabled.value && isSnapPickingContextActive.value) {
+      if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
+        const cross = viewer.queryCrossSheetSnapAtWorld(
+          coords.x,
+          coords.y,
+          reg.targetSceneKey,
+          getActiveRegistrationTargetAlignment(),
+        );
+        activeSnapResult.value = cross
+          ? {
+              ...cross.targetHit,
+              x: cross.alignedWorldA[0],
+              y: cross.alignedWorldA[1],
+            }
+          : null;
+        redrawSnapOverlay();
+      } else if (reg?.active && (reg.step === 'A1' || reg.step === 'A2')) {
+        const baseKey = getActiveRegistrationBaseSceneKey();
+        viewer.querySnapAtWorld(
+          coords.x,
+          coords.y,
+          baseKey
+            ? {
+                sceneKey: baseKey,
+                radiusWorld:
+                  snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
+              }
+            : undefined,
+        );
+      } else {
+        viewer.querySnapAtWorld(
+          coords.x,
+          coords.y,
+          snapBasePoint.value || lockedViewportId.value !== null
+            ? {
+                ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+                ...(lockedViewportId.value !== null
+                  ? { lockedViewportId: lockedViewportId.value }
+                  : {}),
+              }
+            : undefined,
+        );
+      }
+    } else if (activeSnapResult.value !== null) {
       activeSnapResult.value = null;
       redrawSnapOverlay();
     }
     syncHoverMeasureSpaceAtPointer();
-  } else {
-    if (isPointerInCanvas && lastPointerScreen && viewer && !viewer.isDisposed()) {
-      pointerWorld.value = viewer
-        .getCamera()
-        .screenToWorld(lastPointerScreen.x, lastPointerScreen.y);
-    }
-    refreshActiveSnap();
-    syncHoverMeasureSpaceAtPointer();
   }
-});
+}
+
+const pointerTelemetryCoalescer = createLeadingTrailingRafCoalescer<WorldCoords>(
+  applyPointerTelemetrySync,
+  () => !componentUnmounted && isPointerInCanvas,
+);
+
+function flushPendingPointerTelemetrySync(): void {
+  pointerTelemetryCoalescer.flush();
+}
+
+function cancelPointerTelemetryRaf(): void {
+  pointerTelemetryCoalescer.cancel();
+}
 
 const availableCompareSheets = computed<CompareSheetOption[]>(() => {
   void revisionsCacheVersion.value;
@@ -1344,6 +1430,50 @@ const activeDrawing = computed<DrawingDetailDto | null>(
   () => drawings.value.find((d) => d.docId === activeDocId.value) ?? null,
 );
 const hasActiveDrawing = computed<boolean>(() => Boolean(activeDrawing.value));
+
+const workbenchCanvasCursorClass = computed<string>(() => {
+  if (activeView.value !== 'workbench' || !hasActiveDrawing.value) {
+    return 'cursor-default';
+  }
+  if (isCanvasPanning.value) {
+    return 'cursor-grabbing';
+  }
+  if (isCanvasCrosshairMode.value) {
+    return 'cursor-crosshair';
+  }
+  return 'cursor-grab';
+});
+
+// Unified Global Default-ON OSnap: active across Pan, Measure, and Markup whenever enabled & drawing loaded;
+// pauses only during active pan drag, print crop, or zoom-window selection.
+const isSnapPickingContextActive = computed<boolean>(
+  () =>
+    activeView.value === 'workbench' &&
+    hasActiveDrawing.value &&
+    snapEnabled.value &&
+    !isCanvasPanning.value &&
+    !printCropActive.value &&
+    activeTool.value !== 'zoom-window',
+);
+
+watch(isSnapPickingContextActive, (active) => {
+  if (!active) {
+    if (activeSnapResult.value !== null) {
+      activeSnapResult.value = null;
+      redrawSnapOverlay();
+    }
+    syncHoverMeasureSpaceAtPointer();
+  } else {
+    if (isPointerInCanvas && lastPointerScreen && viewer && !viewer.isDisposed()) {
+      pointerWorld.value = viewer
+        .getCamera()
+        .screenToWorld(lastPointerScreen.x, lastPointerScreen.y);
+    }
+    refreshActiveSnap();
+    syncHoverMeasureSpaceAtPointer();
+  }
+});
+
 const displaySettingsMode = computed<'full' | 'theme-only'>(() =>
   activeView.value === 'workbench' && hasActiveDrawing.value ? 'full' : 'theme-only',
 );
@@ -6300,6 +6430,7 @@ function refreshActiveSnap(): void {
 }
 
 function setSnapEnabled(next: boolean): void {
+  flushPendingPointerTelemetrySync();
   snapEnabled.value = next;
   if (viewer && !viewer.isDisposed()) {
     viewer.setSnapEnabled(next);
@@ -6727,6 +6858,9 @@ function handleCanvasPointerMove(ev: PointerEvent): void {
 }
 
 function handleCanvasPointerUp(ev: PointerEvent): void {
+  if (isCanvasPanning.value) {
+    isCanvasPanning.value = false;
+  }
   if (printCropActive.value && printCropPointerId === ev.pointerId && viewer && !viewer.isDisposed() && canvasRef.value) {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     printCropPointerId = null;
@@ -6966,6 +7100,9 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
 }
 
 function handleCanvasPointerCancel(ev: PointerEvent): void {
+  if (isCanvasPanning.value) {
+    isCanvasPanning.value = false;
+  }
   // Only reset suppressNextCanvasClick on a true pointercancel (which emits no click);
   // lostpointercapture fires after pointerup releases capture and BEFORE the synthesized click.
   if (ev.type === 'pointercancel') {
@@ -7230,10 +7367,23 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
 }
 
 function handleCanvasPointerDown(ev: PointerEvent): void {
+  flushPendingPointerTelemetrySync();
   canvasPointerDownPos = { x: ev.clientX, y: ev.clientY, button: ev.button };
+  if (
+    activeView.value === 'workbench' &&
+    hasActiveDrawing.value &&
+    !printCropActive.value &&
+    (ev.button === 1 || (ev.button === 0 && !ev.altKey && !isCanvasCrosshairMode.value))
+  ) {
+    isCanvasPanning.value = true;
+  }
 }
 
 function handleCanvasPointerLeave(): void {
+  cancelPointerTelemetryRaf();
+  if (isCanvasPanning.value) {
+    isCanvasPanning.value = false;
+  }
   isPointerInCanvas = false;
   lastPointerScreen = null;
   hoverMeasureSpace.value = null;
@@ -7244,6 +7394,7 @@ function handleCanvasPointerLeave(): void {
 }
 
 function handleCanvasClick(ev: MouseEvent): void {
+  flushPendingPointerTelemetrySync();
   if (suppressNextCanvasClick) {
     suppressNextCanvasClick = false;
     return;
@@ -7377,6 +7528,7 @@ function handleCanvasClick(ev: MouseEvent): void {
 }
 
 function handleCanvasDoubleClick(ev: MouseEvent): void {
+  flushPendingPointerTelemetrySync();
   lastCloudClickCloseState = null;
   if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
     ev.preventDefault();
@@ -8645,6 +8797,8 @@ async function selectDrawing(
 }
 
 async function closeDrawing(docId: string): Promise<void> {
+  cancelPointerTelemetryRaf();
+  isCanvasPanning.value = false;
   const idx = drawings.value.findIndex((d) => d.docId === docId);
   if (idx < 0) return;
   closedDocIds.add(docId);
@@ -10143,7 +10297,11 @@ watch(activeWorkbenchPanel, (next) => {
   }
 });
 
-watch(activeView, () => {
+watch(activeView, (view) => {
+  if (view !== 'workbench') {
+    isCanvasPanning.value = false;
+    cancelPointerTelemetryRaf();
+  }
   if (identityPopoverOpen.value) {
     identityPopoverOpen.value = false;
   }
@@ -10487,15 +10645,9 @@ function closeContextMenu(): void {
   }
 }
 
-function handleWindowKeyUp(ev: KeyboardEvent): void {
-  if (ev.key === 'Alt' && snapAltHeld.value) {
-    snapAltHeld.value = false;
-  }
-}
-
 function handleWindowBlur(): void {
-  if (snapAltHeld.value) {
-    snapAltHeld.value = false;
+  if (isCanvasPanning.value) {
+    isCanvasPanning.value = false;
   }
 }
 
@@ -10514,10 +10666,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       }
     }
     return;
-  }
-
-  if (ev.key === 'Alt' && !snapAltHeld.value && !hasOpenModalDialog()) {
-    snapAltHeld.value = true;
   }
 
   // Safe Ctrl/Cmd+Z & Ctrl/Cmd+Shift+Z (or Ctrl+Y) markup undo/redo:
@@ -11781,65 +11929,7 @@ onMounted(() => {
         preserveDrawingBuffer: true,
         onPointerMove: (coords) => {
           isPointerInCanvas = true;
-          pointerWorld.value = coords;
-          if (activeDocId.value) {
-            collabClient?.sendCursorMove(
-              coords.x,
-              coords.y,
-              hoverMeasureSpace.value?.viewportId ?? 0,
-            );
-          }
-          if (viewer && !viewer.isDisposed()) {
-            const reg = registrationWizard.value;
-            if (snapEnabled.value && isSnapPickingContextActive.value) {
-              if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
-                const cross = viewer.queryCrossSheetSnapAtWorld(
-                  coords.x,
-                  coords.y,
-                  reg.targetSceneKey,
-                  getActiveRegistrationTargetAlignment(),
-                );
-                activeSnapResult.value = cross
-                  ? {
-                      ...cross.targetHit,
-                      x: cross.alignedWorldA[0],
-                      y: cross.alignedWorldA[1],
-                    }
-                  : null;
-                redrawSnapOverlay();
-              } else if (reg?.active && (reg.step === 'A1' || reg.step === 'A2')) {
-                const baseKey = getActiveRegistrationBaseSceneKey();
-                viewer.querySnapAtWorld(
-                  coords.x,
-                  coords.y,
-                  baseKey
-                    ? {
-                        sceneKey: baseKey,
-                        radiusWorld:
-                          snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
-                      }
-                    : undefined,
-                );
-              } else {
-                viewer.querySnapAtWorld(
-                  coords.x,
-                  coords.y,
-                  snapBasePoint.value || lockedViewportId.value !== null
-                    ? {
-                        ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
-                        ...(lockedViewportId.value !== null
-                          ? { lockedViewportId: lockedViewportId.value }
-                          : {}),
-                      }
-                    : undefined,
-                );
-              }
-            } else if (activeSnapResult.value !== null) {
-              activeSnapResult.value = null;
-              redrawSnapOverlay();
-            }
-            syncHoverMeasureSpaceAtPointer();
-          }
+          pointerTelemetryCoalescer.schedule(coords);
         },
         onSnapResult: (hit) => {
           const reg = registrationWizard.value;
@@ -11894,7 +11984,6 @@ onMounted(() => {
   }
 
   window.addEventListener('keydown', handleWindowKeyDown);
-  window.addEventListener('keyup', handleWindowKeyUp);
   window.addEventListener('blur', handleWindowBlur);
   window.addEventListener('pointerdown', handleWindowPointerDownCapture, true);
   window.addEventListener('pointerdown', handleWindowPointerDown);
@@ -12188,6 +12277,7 @@ onUnmounted(() => {
   annotationCountActiveSeqByDocId.clear();
   clearMeasureNotice();
   clearMarkupTransientHint();
+  cancelPointerTelemetryRaf();
   cancelDeferredDisplacedRestore();
   cancelDriftPendingPoll();
   embedBridge?.dispose();
@@ -12198,7 +12288,6 @@ onUnmounted(() => {
   clearAllPersistedThumbnails();
   markupManager.dispose();
   window.removeEventListener('keydown', handleWindowKeyDown);
-  window.removeEventListener('keyup', handleWindowKeyUp);
   window.removeEventListener('blur', handleWindowBlur);
   window.removeEventListener('pointerdown', handleWindowPointerDownCapture, true);
   window.removeEventListener('pointerdown', handleWindowPointerDown);
@@ -12260,20 +12349,15 @@ onUnmounted(() => {
     />
 
     <!-- Full-bleed WebGL2 CAD Canvas -->
-    <main class="relative w-full h-full" :inert="activeView !== 'workbench' || undefined">
+    <main
+      class="relative w-full h-full"
+      :class="workbenchCanvasCursorClass"
+      :inert="activeView !== 'workbench' || undefined"
+    >
       <canvas
         ref="canvasRef"
         class="cad-canvas block w-full h-full touch-none"
-        :class="
-          activeTool === 'zoom-window' ||
-          printCropActive ||
-          measureActive ||
-          markupActive ||
-          twoPointCalActive ||
-          registrationWizard?.active
-            ? 'cursor-crosshair'
-            : 'cursor-grab active:cursor-grabbing'
-        "
+        :class="workbenchCanvasCursorClass"
         data-testid="cad-canvas"
         @pointerdown.capture="handleCanvasPointerDownCapture"
         @pointerdown="handleCanvasPointerDown"
@@ -12791,7 +12875,6 @@ onUnmounted(() => {
       :snap-base-point-text="snapBasePointText"
       :has-active-drawing="Boolean(activeDrawing)"
       :minimap-visible="showMinimap && Boolean(activeDrawing)"
-      :snap-picking-active="isSnapPickingContextActive"
       :has-right-panel-open="Boolean(activeWorkbenchPanel)"
       :snap-settings-open="snapPopoverOpen"
       @toggle-snap="setSnapEnabled"

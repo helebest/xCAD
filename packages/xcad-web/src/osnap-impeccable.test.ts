@@ -18,9 +18,11 @@ import App from './App.vue';
 import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
+import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
 import { Switch } from './components/ui/switch';
+import { createLeadingTrailingRafCoalescer } from './pointer-telemetry-coalescer';
 import * as SnapOverlay from './snap-overlay';
 
 function createStubClient(): XCadClient {
@@ -409,7 +411,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain(
-      '已就绪 5 项',
+      '已开启 5 项',
     );
     expect((wrapper.get('[data-testid="osnap-mode-endpoint"]').element as HTMLInputElement).checked).toBe(
       true,
@@ -804,13 +806,13 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(document.activeElement).toBe(wrapper.get('[data-testid="osnap-mode-midpoint"]').element);
     await wrapper.get('[data-testid="osnap-mode-midpoint"]').trigger('keydown', { key: 's' });
     await nextTick();
-    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('已就绪 7 项');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('已开启 7 项');
 
     // Clear all -> 0 modes, Select all -> 7 modes
     await wrapper.get('[data-testid="btn-osnap-clear-all"]').trigger('click');
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('未选模式');
     await wrapper.get('[data-testid="btn-osnap-select-all"]').trigger('click');
-    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('已就绪 7 项');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('已开启 7 项');
     await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
@@ -854,7 +856,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     localStorage.clear();
   });
 
-  it('F9: keeps canvas snap picking calm in passive Pan mode and wakes only on Measure, Markup, or held Alt (clearing on keyup/blur)', async () => {
+  it('F9 unified global OSnap: stays active by default across Pan, Measure, and Markup, pauses only during zoom-window or active pan drag, and never auto-mutates manual OFF across tool switches', async () => {
     const client = createStubClient();
     const wrapper = mount(App, {
       props: { client, initialView: 'workbench' },
@@ -863,34 +865,55 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     await openStubDrawingInApp(wrapper);
 
     const reticle = wrapper.get('[data-testid="snap-reticle-canvas"]');
-    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+    const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
+    const canvas = wrapper.get('[data-testid="cad-canvas"]');
 
-    // Holding Alt wakes temporary snap preview; keyup returns to passive calm
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', cancelable: true }));
-    await nextTick();
+    // Default ON in Pan mode: picking active + full Amber focus visual (no armed dot / calm attribute)
     expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+    expect(toggleBtn.attributes('aria-pressed')).toBe('true');
+    expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
+    expect(toggleBtn.attributes('data-armed-calm')).toBeUndefined();
+    expect(wrapper.find('[data-testid="osnap-armed-dot"]').exists()).toBe(false);
 
-    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', cancelable: true }));
-    await nextTick();
-    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
-
-    // Window blur clears held Alt cleanly
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', cancelable: true }));
-    await nextTick();
-    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
-    window.dispatchEvent(new Event('blur'));
-    await nextTick();
-    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
-
-    // Measure mode activates picking context; Escape unwinds back to calm Pan
+    // Measure & Markup preserve identical ON state; zoom-window pauses reticle without mutating enabled
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
     expect(reticle.attributes('data-snap-picking-active')).toBe('true');
-    await wrapper.get('[data-testid="tool-pan"]').trigger('click');
-    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+    expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
 
-    // Markup mode activates picking context
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+    expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
+
+    await wrapper.get('[data-testid="tool-zoom-window"]').trigger('click');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+    expect(toggleBtn.attributes('aria-pressed')).toBe('true');
+
+    await wrapper.get('[data-testid="tool-pan"]').trigger('click');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+
+    // Active pan drag temporarily pauses OSnap; pointerup resumes immediately
+    await canvas.trigger('pointerdown', { button: 0, clientX: 80, clientY: 80 });
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+    await canvas.trigger('pointerup', { button: 0, clientX: 90, clientY: 90 });
+    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+
+    // Manual F3 OFF persists in localStorage and is NOT auto-re-enabled when switching to Measure or Markup
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', cancelable: true }));
+    await nextTick();
+    expect(toggleBtn.attributes('aria-pressed')).toBe('false');
+    expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+    const saved = JSON.parse(localStorage.getItem('xcad-osnap-settings-v1') ?? '{}') as {
+      enabled?: boolean;
+    };
+    expect(saved.enabled).toBe(false);
+
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    expect(toggleBtn.attributes('aria-pressed')).toBe('false');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    expect(toggleBtn.attributes('aria-pressed')).toBe('false');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
 
     wrapper.unmount();
     client.dispose();
@@ -986,27 +1009,30 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     SnapOverlay.drawSnapReticle(canvas, mockCamera, null, { x: -500, y: -500 }, true);
     expect(fillTexts).not.toContain('基准');
 
-    // 2. Closed SnapControlCapsule: calm armed state in Pan mode (pickingActive=false) -> full Amber in pickingActive=true + 基准 × pill
+    // 2. Closed SnapControlCapsule: unified Amber active state whenever enabled & hasActiveDrawing (zero armed-calm / armed-dot) + 基准 × pill
     const capsule = mount(SnapControlCapsule, {
       props: {
         enabled: true,
         mask: SnapOverlay.SNAP_MASK_RECOMMENDED,
         aperturePx: 12,
         hasActiveDrawing: true,
-        pickingActive: false,
         hasBasePoint: true,
       },
     });
     const toggleBtn = capsule.get('[data-testid="btn-osnap-toggle"]');
-    expect(toggleBtn.attributes('data-armed-calm')).toBe('true');
-    expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
-    expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(true);
-    expect(toggleBtn.attributes('aria-label')).toContain('已就绪 5 项');
-
-    await capsule.setProps({ pickingActive: true });
     expect(toggleBtn.attributes('data-armed-calm')).toBeUndefined();
     expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
     expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(false);
+    expect(toggleBtn.attributes('aria-label')).toContain('已开启 5 项');
+
+    await capsule.setProps({ enabled: false });
+    expect(toggleBtn.attributes('data-armed-calm')).toBeUndefined();
+    expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
+    expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(false);
+    expect(toggleBtn.attributes('aria-label')).toContain('已关闭');
+
+    await capsule.setProps({ enabled: true });
+    expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
     expect(toggleBtn.attributes('aria-label')).toContain('已开启 5 项');
 
     const basePill = capsule.get('[data-testid="btn-osnap-clear-base-pill"]');
@@ -1428,7 +1454,6 @@ describe('OSnap Panel Distillation & Typography Harmonization (feat/web-distill-
         mask: SnapOverlay.SNAP_MASK_RECOMMENDED,
         aperturePx: 12,
         hasActiveDrawing: true,
-        pickingActive: true,
         hasBasePoint: true,
         basePointText: '(60.0, 35.0) mm',
       },
@@ -1549,5 +1574,234 @@ describe('OSnap Panel Distillation & Typography Harmonization (feat/web-distill-
     );
     expect(appSrc).not.toContain('snapShowTooltip');
     expect(appSrc).not.toContain('snapPreSoloMask');
+  });
+});
+
+describe('Pan Cursor Boundary Isolation, Leading+Trailing rAF Coalescing & Unified OSnap Switch', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('binds workbenchCanvasCursorClass to both <main> and <canvas>, keeps empty workbench cursor-default, uses explicit isCanvasPanning without active:cursor-grabbing, and isolates MeasureCanvasOverlay popover to cursor-default', async () => {
+    const client = createStubClient();
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await nextTick();
+
+    const mainEl = wrapper.get('main');
+    const canvas = wrapper.get('[data-testid="cad-canvas"]');
+
+    // 1. Empty workbench: both <main> and <canvas> must use cursor-default (never cursor-grab)
+    expect(mainEl.classes()).toContain('cursor-default');
+    expect(canvas.classes()).toContain('cursor-default');
+    expect(canvas.classes()).not.toContain('cursor-grab');
+    expect(canvas.classes()).not.toContain('active:cursor-grabbing');
+
+    // 2. Loaded drawing in Pan mode: cursor-grab -> pointerdown(button: 0) -> cursor-grabbing -> pointerup/pointercancel/blur -> cursor-grab
+    await openStubDrawingInApp(wrapper);
+    expect(mainEl.classes()).toContain('cursor-grab');
+    expect(canvas.classes()).toContain('cursor-grab');
+    expect(canvas.classes()).not.toContain('active:cursor-grabbing');
+
+    await canvas.trigger('pointerdown', { button: 0, clientX: 100, clientY: 100 });
+    expect(mainEl.classes()).toContain('cursor-grabbing');
+    expect(canvas.classes()).toContain('cursor-grabbing');
+
+    await canvas.trigger('pointerup', { button: 0, clientX: 110, clientY: 110 });
+    expect(mainEl.classes()).toContain('cursor-grab');
+    expect(canvas.classes()).toContain('cursor-grab');
+
+    await canvas.trigger('pointerdown', { button: 0, clientX: 100, clientY: 100 });
+    expect(canvas.classes()).toContain('cursor-grabbing');
+    await canvas.trigger('pointercancel');
+    expect(canvas.classes()).toContain('cursor-grab');
+
+    await canvas.trigger('pointerdown', { button: 0, clientX: 100, clientY: 100 });
+    expect(canvas.classes()).toContain('cursor-grabbing');
+    window.dispatchEvent(new Event('blur'));
+    await nextTick();
+    expect(canvas.classes()).toContain('cursor-grab');
+
+    // 3. Measure / Markup / Zoom-window modes: cursor-crosshair + middle-button drag switches to cursor-grabbing
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    expect(mainEl.classes()).toContain('cursor-crosshair');
+    expect(canvas.classes()).toContain('cursor-crosshair');
+    await canvas.trigger('pointerdown', { button: 1, clientX: 120, clientY: 120 });
+    expect(mainEl.classes()).toContain('cursor-grabbing');
+    expect(canvas.classes()).toContain('cursor-grabbing');
+    expect(wrapper.get('[data-testid="snap-reticle-canvas"]').attributes('data-snap-picking-active')).toBe(
+      'false',
+    );
+    await canvas.trigger('pointerup', { button: 1, clientX: 130, clientY: 130 });
+    expect(mainEl.classes()).toContain('cursor-crosshair');
+    expect(canvas.classes()).toContain('cursor-crosshair');
+    expect(wrapper.get('[data-testid="snap-reticle-canvas"]').attributes('data-snap-picking-active')).toBe(
+      'true',
+    );
+
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    expect(mainEl.classes()).toContain('cursor-crosshair');
+    expect(canvas.classes()).toContain('cursor-crosshair');
+
+    await wrapper.get('[data-testid="tool-zoom-window"]').trigger('click');
+    expect(mainEl.classes()).toContain('cursor-crosshair');
+    expect(canvas.classes()).toContain('cursor-crosshair');
+
+    wrapper.unmount();
+    client.dispose();
+
+    // 4. MeasureCanvasOverlay two-point-scale-popover explicitly isolates cursor-default
+    const mockCamera = {
+      viewportWidth: 800,
+      viewportHeight: 600,
+      scale: 1,
+      originX: 0,
+      originY: 0,
+      worldToScreen: (wx: number, wy: number): [number, number] => [wx + 200, wy + 200],
+    } as unknown as Parameters<typeof SnapOverlay.drawSnapReticle>[1];
+    const overlayWrapper = mount(MeasureCanvasOverlay, {
+      props: {
+        camera: mockCamera,
+        cameraVersion: 1,
+        items: [],
+        selectedId: null,
+        draft: null,
+        twoPointPopover: {
+          referenceId: 1,
+          anchorRte: [50, 50],
+          rawLength: 100,
+          currentDisplayLengthText: '100.00 mm',
+          defaultUnit: 'mm',
+          spaceBadge: '模型空间',
+        },
+      },
+    });
+    expect(overlayWrapper.get('[data-testid="two-point-scale-popover"]').classes()).toContain(
+      'cursor-default',
+    );
+    overlayWrapper.unmount();
+  });
+
+  it('omits :title on short AppBottomTelemetryBar coordinates while unhovered and binds :title on hover or overflow (>12 chars)', async () => {
+    const bar = mount(AppBottomTelemetryBar, {
+      props: {
+        coordText: 'X 12.34 · Y 56.78',
+        zoomPercent: 100,
+        snapEnabled: true,
+        snapMask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        snapAperturePx: 12,
+      },
+    });
+
+    const coordX = bar.get('[data-testid="coord-x-readout"]');
+    const coordY = bar.get('[data-testid="coord-y-readout"]');
+    expect(coordX.attributes('title')).toBeUndefined();
+    expect(coordY.attributes('title')).toBeUndefined();
+
+    // Hovering coordinate pill lazily enables native title
+    await bar.get('[data-testid="coord-readout"]').trigger('mouseenter');
+    expect(coordX.attributes('title')).toBe('12.34');
+    expect(coordY.attributes('title')).toBe('56.78');
+
+    await bar.get('[data-testid="coord-readout"]').trigger('mouseleave');
+    expect(coordX.attributes('title')).toBeUndefined();
+    expect(coordY.attributes('title')).toBeUndefined();
+
+    // Long coordinate (>12 chars) binds title even when unhovered
+    await bar.setProps({ coordText: 'X 1234567890.12 · Y 9876543210.98' });
+    expect(coordX.attributes('title')).toBe('1234567890.12');
+    expect(coordY.attributes('title')).toBe('9876543210.98');
+
+    bar.unmount();
+  });
+
+  it('coalesces sub-frame pointermove bursts via createLeadingTrailingRafCoalescer and wires it into App.vue', async () => {
+    const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'App.vue'), 'utf8');
+    expect(appSrc).not.toContain('active:cursor-grabbing');
+    expect(appSrc).not.toContain('snapAltHeld');
+    expect(appSrc).toContain('isCanvasPanning');
+    expect(appSrc).toContain('workbenchCanvasCursorClass');
+    expect(appSrc).toContain('pointerTelemetryCoalescer.schedule(coords)');
+    expect(appSrc).toContain('flushPendingPointerTelemetrySync');
+    expect(appSrc).toContain('cancelPointerTelemetryRaf');
+
+    const rafCallbacks: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCancelRaf = window.cancelAnimationFrame;
+    let nextRafId = 1;
+    const cancelSpy = vi.fn((id: number) => {
+      const idx = rafCallbacks.findIndex((item) => item.id === id);
+      if (idx >= 0) rafCallbacks.splice(idx, 1);
+    });
+    window.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      const id = nextRafId++;
+      rafCallbacks.push({ id, cb });
+      return id;
+    });
+    window.cancelAnimationFrame = cancelSpy;
+
+    try {
+      const applied: Array<{ x: number; y: number }> = [];
+      let allowApply = true;
+      const coalescer = createLeadingTrailingRafCoalescer<{ x: number; y: number }>(
+        (pt) => applied.push(pt),
+        () => allowApply,
+      );
+
+      // Burst 5 sub-frame samples: #1 runs immediately (leading), #2..#5 collapse into 1 rAF (trailing)
+      for (let i = 0; i < 5; i += 1) {
+        coalescer.schedule({ x: 100 + i * 10, y: 200 + i * 5 });
+      }
+      expect(applied).toEqual([{ x: 100, y: 200 }]);
+      expect(rafCallbacks).toHaveLength(1);
+
+      // Trailing rAF commits only the latest sub-frame sample (#5)
+      const trailing = rafCallbacks.shift()!;
+      trailing.cb(16.6);
+      expect(applied).toEqual([
+        { x: 100, y: 200 },
+        { x: 140, y: 220 },
+      ]);
+
+      // Mid-frame flush commits latest pending immediately and cancels rAF
+      coalescer.schedule({ x: 150, y: 225 });
+      coalescer.schedule({ x: 160, y: 230 });
+      coalescer.schedule({ x: 170, y: 235 });
+      expect(applied).toEqual([
+        { x: 100, y: 200 },
+        { x: 140, y: 220 },
+        { x: 150, y: 225 },
+      ]);
+      expect(rafCallbacks).toHaveLength(1);
+      coalescer.flush();
+      expect(applied).toEqual([
+        { x: 100, y: 200 },
+        { x: 140, y: 220 },
+        { x: 150, y: 225 },
+        { x: 170, y: 235 },
+      ]);
+      expect(rafCallbacks).toHaveLength(0);
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+      // cancel() drops pending sample and cancels rAF cleanly
+      coalescer.schedule({ x: 180, y: 240 });
+      coalescer.schedule({ x: 190, y: 245 });
+      expect(rafCallbacks).toHaveLength(1);
+      coalescer.cancel();
+      expect(rafCallbacks).toHaveLength(0);
+      expect(applied).toHaveLength(5);
+
+      // canApply guard suppresses trailing apply if unmounted/left canvas
+      coalescer.schedule({ x: 200, y: 250 });
+      coalescer.schedule({ x: 210, y: 255 });
+      allowApply = false;
+      rafCallbacks.shift()?.cb(33.3);
+      expect(applied).toHaveLength(6);
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancelRaf;
+    }
   });
 });

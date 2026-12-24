@@ -28,7 +28,6 @@ const props = withDefaults(
     snapBasePointText?: string | null;
     hasActiveDrawing?: boolean;
     minimapVisible?: boolean;
-    snapPickingActive?: boolean;
     hasRightPanelOpen?: boolean;
     snapSettingsOpen?: boolean | null;
   }>(),
@@ -49,7 +48,6 @@ const props = withDefaults(
     snapBasePointText: null,
     hasActiveDrawing: true,
     minimapVisible: false,
-    snapPickingActive: true,
     hasRightPanelOpen: false,
     snapSettingsOpen: null,
   },
@@ -70,17 +68,19 @@ const isSnapPopoverOpen = computed<boolean>(() =>
   props.snapSettingsOpen !== null ? props.snapSettingsOpen : internalSnapOpen.value,
 );
 
-const coordXTitle = computed<string>(() =>
-  props.coordUnit && parsedCoord.value.x !== '--'
-    ? `${parsedCoord.value.x} ${props.coordUnit}`
-    : parsedCoord.value.x,
-);
+const isCoordHovered = ref<boolean>(false);
 
-const coordYTitle = computed<string>(() =>
-  props.coordUnit && parsedCoord.value.y !== '--'
-    ? `${parsedCoord.value.y} ${props.coordUnit}`
-    : parsedCoord.value.y,
-);
+const coordXTitle = computed<string | undefined>(() => {
+  const x = parsedCoord.value.x;
+  if (!isCoordHovered.value && x.length <= 12) return undefined;
+  return props.coordUnit && x !== '--' ? `${x} ${props.coordUnit}` : x;
+});
+
+const coordYTitle = computed<string | undefined>(() => {
+  const y = parsedCoord.value.y;
+  if (!isCoordHovered.value && y.length <= 12) return undefined;
+  return props.coordUnit && y !== '--' ? `${y} ${props.coordUnit}` : y;
+});
 
 const parsedCoord = computed<{ x: string; y: string }>(() => {
   if (props.coordXText !== null && props.coordYText !== null) {
@@ -198,6 +198,8 @@ function handleSnapOpenChange(nextOpen: boolean): void {
           class="inline-flex items-center gap-1 font-sans text-control text-foreground whitespace-nowrap tabular-nums min-w-0 shrink-0"
           :aria-label="coordUnit ? `坐标（单位：${coordUnit}）` : undefined"
           data-testid="coord-readout"
+          @mouseenter="isCoordHovered = true"
+          @mouseleave="isCoordHovered = false"
         >
           <span class="text-text-muted shrink-0">X</span>{{ ' ' }}<span
             class="inline-block w-[12.5ch] max-[480px]:w-auto max-[480px]:max-w-[10.5ch] shrink-0 text-right font-sans text-control text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
@@ -271,7 +273,6 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :has-base-point="Boolean(props.hasSnapBasePoint)"
       :base-point-text="props.snapBasePointText ?? null"
       :has-active-drawing="Boolean(props.hasActiveDrawing)"
-      :picking-active="Boolean(props.snapPickingActive)"
       :has-right-panel-open="Boolean(props.hasRightPanelOpen)"
       :open="props.snapSettingsOpen"
       @update:enabled="emit('toggle-snap', $event)"
