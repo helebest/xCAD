@@ -536,7 +536,7 @@ export class XCadSDK {
     };
     doc.addEventListener('keydown', this._handleKeyDown);
     this._handleFullscreenChange = () => {
-      if (!this._disposed) this._hud._setFullscreen(Boolean(doc.fullscreenElement));
+      if (!this._disposed) this._hud._setFullscreen(this._isStageFullscreen());
     };
     this._handleFullscreenChange();
     doc.addEventListener('fullscreenchange', this._handleFullscreenChange);
@@ -791,9 +791,16 @@ export class XCadSDK {
     return this._bgMode;
   }
 
+  private _isStageFullscreen(): boolean {
+    const doc = this._stageEl.ownerDocument ?? document;
+    const rootFs = (this._stageEl.getRootNode?.() as { fullscreenElement?: unknown } | undefined)
+      ?.fullscreenElement;
+    return (rootFs ?? doc.fullscreenElement) === this._stageEl;
+  }
+
   private _toggleFullscreen(): void {
     const doc = this._stageEl.ownerDocument ?? document;
-    if (doc.fullscreenElement) {
+    if (this._isStageFullscreen()) {
       void doc.exitFullscreen?.().catch(() => {});
     } else if (typeof this._stageEl.requestFullscreen === 'function') {
       void this._stageEl.requestFullscreen().catch(() => {});

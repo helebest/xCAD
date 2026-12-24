@@ -2088,7 +2088,16 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(getPathD()).toBe(REMIX_ICON_PATHS.fullscreen);
     expect(doc.activeElement).toBeNull();
 
-    // 4. Re-enter via click then exit via second click -> exits cleanly and clears focus
+    // 4. Unrelated host element entering fullscreen MUST NOT flip this stage's icon, and clicking enters stage fullscreen
+    const hostWrapper = doc.createElement('div');
+    doc.body.appendChild(hostWrapper);
+    doc.fullscreenElement = hostWrapper;
+    doc.dispatch('fullscreenchange');
+    expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('0');
+    expect(fsBtn.getAttribute('aria-label')).toBe('全屏');
+    expect(getPathD()).toBe(REMIX_ICON_PATHS.fullscreen);
+
+    // 5. Clicking enters stage fullscreen, then second click exits cleanly and clears focus
     fsBtn.click();
     expect(doc.fullscreenElement).toBe(stage);
     expect(fsBtn.getAttribute('data-xcad-fullscreen')).toBe('1');
@@ -2099,8 +2108,14 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(getPathD()).toBe(REMIX_ICON_PATHS.fullscreen);
     expect(doc.activeElement).toBeNull();
 
-    // 5. destroy() removes fullscreenchange listener cleanly
-    sdk.destroy();
+    // 6. Destroying inside a commandTrigger listener must NOT throw on post-trigger rail action
+    sdk.on('commandTrigger', (ev) => {
+      if (ev.command === 'fit') sdk.destroy();
+    });
+    const fitBtn = stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'fit')[0]!;
+    expect(() => fitBtn.click()).not.toThrow();
+
+    // 7. destroy() removes fullscreenchange listener cleanly
     expect(doc.listeners.get('fullscreenchange')?.size ?? 0).toBe(0);
   });
 });

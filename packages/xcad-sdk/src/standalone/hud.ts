@@ -327,7 +327,7 @@ export class XCadSdkHud {
           button.blur?.();
         }
         this._config._callbacks._onCommandTrigger(group, command);
-        onClick();
+        if (!this._disposed) onClick();
       },
     );
     button.title = title;
@@ -688,7 +688,7 @@ export class XCadSdkHud {
       'd',
       REMIX_ICON_PATHS[active ? 'fullscreenExit' : 'fullscreen'],
     );
-    if ((this._doc as { activeElement?: unknown }).activeElement === btn) btn.blur?.();
+    btn.blur?.();
   }
 
   _setWindowZoomActive(active: boolean): void {
@@ -1128,9 +1128,11 @@ export class XCadSdkHud {
               { 'data-xcad-search-hit': String(hit.runIndex) },
               [hit.text],
             );
-            row.addEventListener('click', () =>
-              void this._config._viewer.flyToRteBbox(hit.runBboxRte, { durationMs: 160, padding: 2 }),
-            );
+            row.addEventListener('click', () => {
+              if (!this._disposed) {
+                void this._config._viewer.flyToRteBbox(hit.runBboxRte, { durationMs: 160, padding: 2 });
+              }
+            });
             resultsEl.appendChild(row);
           }
         };
@@ -1167,9 +1169,11 @@ export class XCadSdkHud {
         ]);
         for (const bm of this._bookmarks) {
           const row = this._el('div', 'xcad-sdk-row', [bm.name]);
-          row.addEventListener('click', () =>
-            this._config._viewer.setCameraView(bm.centerX, bm.centerY, bm.scale),
-          );
+          row.addEventListener('click', () => {
+            if (!this._disposed) {
+              this._config._viewer.setCameraView(bm.centerX, bm.centerY, bm.scale);
+            }
+          });
           section.appendChild(row);
         }
         body.appendChild(section);
