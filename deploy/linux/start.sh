@@ -82,7 +82,7 @@ init_env_if_missing() {
     chmod 600 "${ENV_FILE}" || true
 
     local port="8090"
-    local hosts="localhost,localhost:${port},127.0.0.1,127.0.0.1:${port}"
+    local hosts="localhost,localhost:${port},127.0.0.1,127.0.0.1:${port},host.docker.internal,host.docker.internal:${port}"
     local host_name
     host_name="$(hostname 2>/dev/null || true)"
     if [ -n "${host_name}" ]; then

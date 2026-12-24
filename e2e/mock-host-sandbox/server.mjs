@@ -10,17 +10,43 @@ const INDEX_HTML_PATH = path.join(__dirname, 'index.html');
 
 function parseCliArgs(argv) {
   let port = Number(process.env.XCAD_MOCK_HOST_PORT || 8095);
+  let bindHost = String(process.env.XCAD_MOCK_HOST_BIND || '0.0.0.0').trim() || '0.0.0.0';
   let xcadOrigin = String(process.env.XCAD_SERVER_ORIGIN || 'http://127.0.0.1:8090').replace(/\/+$/, '');
+  let xcadInternalOrigin = String(process.env.XCAD_INTERNAL_ORIGIN || '').replace(/\/+$/, '');
+  let webhookOrigin = String(process.env.XCAD_WEBHOOK_ORIGIN || '').replace(/\/+$/, '');
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--port' && argv[i + 1]) {
       port = Number(argv[i + 1]);
       i += 1;
+    } else if (argv[i] === '--host' && argv[i + 1]) {
+      bindHost = String(argv[i + 1]).trim();
+      i += 1;
     } else if (argv[i] === '--xcad-origin' && argv[i + 1]) {
       xcadOrigin = String(argv[i + 1]).replace(/\/+$/, '');
       i += 1;
+    } else if (argv[i] === '--xcad-internal-origin' && argv[i + 1]) {
+      xcadInternalOrigin = String(argv[i + 1]).replace(/\/+$/, '');
+      i += 1;
+    } else if (argv[i] === '--webhook-origin' && argv[i + 1]) {
+      webhookOrigin = String(argv[i + 1]).replace(/\/+$/, '');
+      i += 1;
     }
   }
-  return { port, xcadOrigin };
+  return { port, bindHost, xcadOrigin, xcadInternalOrigin, webhookOrigin };
+}
+
+function rewriteLoopbackToDockerHost(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const hn = parsed.hostname.toLowerCase();
+    if (hn !== '127.0.0.1' && hn !== 'localhost' && hn !== '::1' && hn !== '[::1]') {
+      return null;
+    }
+    parsed.hostname = 'host.docker.internal';
+    return parsed.toString();
+  } catch {
+    return null;
+  }
 }
 
 function readBodyBuffer(req, maxBytes = 64 * 1024 * 1024) {
@@ -59,6 +85,9 @@ function sendJson(res, status, data) {
  */
 export function createMockHostSandbox(options = {}) {
   const xcadOrigin = String(options.xcadOrigin || 'http://127.0.0.1:8090').replace(/\/+$/, '');
+  const explicitInternalOrigin = String(options.xcadInternalOrigin || '').replace(/\/+$/, '');
+  const xcadInternalOrigin = explicitInternalOrigin || xcadOrigin;
+  const webhookOrigin = String(options.webhookOrigin || '').replace(/\/+$/, '');
   const autoRenderLatest = Boolean(options.autoRenderLatest);
   const indexTemplate = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
 
@@ -91,6 +120,7 @@ export function createMockHostSandbox(options = {}) {
       if (method === 'GET' && pathname === '/') {
         const html = indexTemplate
           .replaceAll('{{XCAD_SERVER_ORIGIN}}', xcadOrigin)
+          .replaceAll('{{XCAD_WEBHOOK_ORIGIN}}', webhookOrigin)
           .replaceAll('{{AUTO_RENDER_LATEST}}', autoRenderLatest ? 'true' : 'false');
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
@@ -150,7 +180,7 @@ export function createMockHostSandbox(options = {}) {
           if (!xcfRel) continue;
           const fetchUrl = /^https?:\/\//i.test(xcfRel)
             ? xcfRel
-            : `${xcadOrigin}${xcfRel.startsWith('/') ? '' : '/'}${xcfRel}`;
+            : `${xcadInternalOrigin}${xcfRel.startsWith('/') ? '' : '/'}${xcfRel}`;
           const storageKey = `${jobId}-lay-${i}.xcf`;
           const byteLen = Number(lay.byteLen) || 0;
           const etag = String(lay.etag || '');
@@ -317,10 +347,25 @@ export function createMockHostSandbox(options = {}) {
           if (req.headers['if-none-match']) {
             forwardHeaders['If-None-Match'] = req.headers['if-none-match'];
           }
-          const upstreamRes = await fetch(upstream.fetchUrl, {
-            method: 'GET',
-            headers: forwardHeaders,
-          });
+          let upstreamRes;
+          try {
+            upstreamRes = await fetch(upstream.fetchUrl, {
+              method: 'GET',
+              headers: forwardHeaders,
+            });
+          } catch (fetchErr) {
+            const dockerHostUrl = !explicitInternalOrigin
+              ? rewriteLoopbackToDockerHost(upstream.fetchUrl)
+              : null;
+            if (!dockerHostUrl) {
+              throw fetchErr;
+            }
+            upstreamRes = await fetch(dockerHostUrl, {
+              method: 'GET',
+              headers: forwardHeaders,
+            });
+            upstream.fetchUrl = dockerHostUrl;
+          }
           const respHeaders = {
             'Cache-Control': 'no-store',
           };
@@ -528,12 +573,22 @@ export function createMockHostSandbox(options = {}) {
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const { port, xcadOrigin } = parseCliArgs(process.argv.slice(2));
-  const sandbox = createMockHostSandbox({ xcadOrigin, autoRenderLatest: true });
+  const { port, bindHost, xcadOrigin, xcadInternalOrigin, webhookOrigin } = parseCliArgs(
+    process.argv.slice(2),
+  );
+  const sandbox = createMockHostSandbox({
+    xcadOrigin,
+    xcadInternalOrigin,
+    webhookOrigin,
+    autoRenderLatest: true,
+  });
   sandbox
-    .start(port)
-    .then(({ origin }) => {
-      console.log(`[mock-host-sandbox] listening on ${origin} (xcad-server=${xcadOrigin})`);
+    .start(port, bindHost)
+    .then(({ port: boundPort, origin }) => {
+      const displayOrigin = bindHost === '0.0.0.0' || bindHost === '::' ? `http://127.0.0.1:${boundPort}` : origin;
+      console.log(
+        `[mock-host-sandbox] listening on ${displayOrigin} (bind=${bindHost}, xcad-server=${xcadOrigin}${xcadInternalOrigin ? `, xcad-internal=${xcadInternalOrigin}` : ''}${webhookOrigin ? `, webhook-origin=${webhookOrigin}` : ''})`,
+      );
     })
     .catch((err) => {
       console.error('[mock-host-sandbox] failed to start:', err);

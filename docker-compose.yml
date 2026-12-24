@@ -10,6 +10,8 @@ services:
     stop_grace_period: 15s
     ports:
       - "${XCAD_PORT:-8090}:8090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - xcad_data:/var/lib/xcad/data
       # To bind-mount a host directory instead of a Docker named volume, replace the line above with:
@@ -29,6 +31,7 @@ services:
       - XCAD_CORS_ALLOWED_ORIGINS
       - XCAD_EMBED_ALLOWED_ORIGINS
       - XCAD_OPENAPI_ALLOWED_HOSTS
+      - XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY
       - XCAD_MAX_CONCURRENCY
       - XCAD_WATERMARK_FORCE
       # Built-in OAuth2 / OIDC Enterprise IAM SSO
