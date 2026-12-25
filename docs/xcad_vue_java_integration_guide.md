@@ -657,12 +657,10 @@ export interface XCadSdkOptions {
   apiHeader?: Record<string, string>;
   toolbarHideItems?: Partial<
     Record<
-      'viewport' | 'save' | 'measures' | 'annotations' | 'tools' | 'layer' | 'layout',
+      'viewport' | 'measures' | 'annotations' | 'layer' | 'layout',
       readonly string[]
     >
   >;
-  /** 为 true 时隐藏整个 'tools' 工具组（搜索 / 书签），不会隐藏批注工具。 */
-  isHideMarks?: boolean;
   /** 为 true 时隐藏全部 HUD 工具栏与胶囊。 */
   isHideToolbar?: boolean;
   /** 是否允许拖拽夹点修改已有批注（默认 false；注意仅阻止夹点拖拽，不会阻止选中或交互删除，选中权限需单独通过 annotations.canSelectAnnotation 控制）。 */
@@ -1097,11 +1095,9 @@ onMounted(async () => {
     language: 'zh',
     apiHost: '', // 模式 A 必填空串，确保 SDK 对 xcad-server 发出 0 个业务请求
     autoRenderTips: true,
-    isHideMarks: false, // 仅控制 'tools'（搜索/书签）组，不控制批注显隐
     allowAnnotationModify: props.editable,
     toolbarHideItems: {
-      // 如需精简工具栏，可传空数组隐藏整组（只读模式下同时隐藏批注绘制入口）
-      save: [],
+      // 如需精简工具栏，可传空数组隐藏整组（只读模式下隐藏批注绘制入口）
       ...(props.editable ? {} : { annotations: [] }),
     },
   });

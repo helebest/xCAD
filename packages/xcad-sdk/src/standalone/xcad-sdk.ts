@@ -5,10 +5,12 @@ import {
   type TextSearchOptions,
   type XcfLayoutMeta,
 } from 'xcad-wasm-worker';
+import type { CadCamera } from '../camera.js';
+import type { CaptureViewportResult } from '../capture.js';
 import { solveThreePointDirectedArc } from '../measurement.js';
 import type { SnapKindName, SnapQueryResult, ViewerSceneSummary } from '../types.js';
 import { computeUcsIconGeometry } from '../ucs-icon.js';
-import { XCadViewer } from '../viewer.js';
+import { XCadViewer, type CaptureViewerViewportOptions } from '../viewer.js';
 import { clamp, createCapsuleBtn, positionCapsuleEl } from './annotation-popovers.js';
 import {
   XCadAnnotationsEngine,
@@ -271,7 +273,6 @@ export class XCadSDK {
   private _suppressMeasureClick = false;
   private _hoverSnap: SnapQueryResult | null = null;
   private readonly _strings: XCadSdkStrings;
-  private _bookmarkSeq = 0;
   private _renderSeq = 0;
   private _autoTipsEpoch: number | null = null;
   private _resizeObserver: ResizeObserver | null = null;
@@ -382,7 +383,6 @@ export class XCadSDK {
     this._hud = new XCadSdkHud(stageEl, {
       _strings: strings,
       _toolbarHideItems: options.toolbarHideItems ?? {},
-      _isHideMarks: Boolean(options.isHideMarks),
       _isHideToolbar: Boolean(options.isHideToolbar),
       _getProportion: () => this._measureProportion,
       _viewer: viewer,
@@ -413,17 +413,6 @@ export class XCadSDK {
           this._annotationsVisible = !this._annotationsVisible;
           annEngine.setVisible(this._annotationsVisible);
           return this._annotationsVisible;
-        },
-        _onScreenshot: () => void this._exportScreenshot(strings.savedScreenshot),
-        _onSearchText: (query) => this.searchText(query),
-        _onAddBookmark: () => {
-          const cam = viewer.getCamera();
-          return {
-            name: `#${++this._bookmarkSeq} (${Math.round(viewer.getZoomPercent())}%)`,
-            centerX: cam.centerX,
-            centerY: cam.centerY,
-            scale: cam.scale,
-          };
         },
         _onToggleLayer: (layerId, visible) => {
           if (this._disposed) return;
@@ -635,7 +624,6 @@ export class XCadSDK {
     const switchedFile =
       options.fileId !== undefined && this._fileId !== null && options.fileId !== this._fileId;
     this._fileId = options.fileId ?? this._fileId;
-    this._bookmarkSeq = 0;
     this._measureTool = null;
     this._measurePoints = [];
     this._measureCursor = null;
@@ -745,6 +733,33 @@ export class XCadSDK {
     return this._viewer.searchText(query, opts);
   }
 
+  async screenshot(opts?: CaptureViewerViewportOptions): Promise<CaptureViewportResult> {
+    this._assertAlive();
+    const resolveEffectiveTheme = (): XCadBackgroundMode =>
+      opts?.plotStyle === 'monochrome' || opts?.paperThemeOverride === 'light'
+        ? 'light'
+        : this._bgMode;
+    const merged: CaptureViewerViewportOptions = {
+      scope: 'current',
+      ...opts,
+      ...(opts?.drawMarkups === undefined
+        ? {
+            drawMarkups: (ctx, _w, _h, capCam) => {
+              this._annEngine.renderForCapture(ctx, capCam, resolveEffectiveTheme());
+            },
+          }
+        : {}),
+      ...(opts?.drawMeasurements === undefined
+        ? {
+            drawMeasurements: (ctx, w, h, capCam) => {
+              this._drawMeasurementsForCapture(ctx, w, h, capCam, resolveEffectiveTheme());
+            },
+          }
+        : {}),
+    };
+    return this._viewer.captureViewport(merged);
+  }
+
   enableZoom(step?: number): void {
     this._assertAlive();
     this._viewer.setZoomEnabled(true, step);
@@ -809,28 +824,6 @@ export class XCadSDK {
       void doc.exitFullscreen?.().catch(() => {});
     } else if (typeof this._stageEl.requestFullscreen === 'function') {
       void this._stageEl.requestFullscreen().catch(() => {});
-    }
-  }
-
-  private async _exportScreenshot(toastMsg: string): Promise<void> {
-    if (this._disposed) return;
-    try {
-      const capture = await this._viewer.captureViewport({ scope: 'current' });
-      if (this._disposed) return;
-      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && capture.blob) {
-        const url = URL.createObjectURL(capture.blob);
-        try {
-          const anchor = (this._stageEl.ownerDocument ?? document).createElement('a');
-          anchor.href = url;
-          anchor.download = `${this._activeLayout?.nickName || 'xcad-view'}.png`;
-          anchor.click();
-        } finally {
-          URL.revokeObjectURL(url);
-        }
-      }
-      this._tips.showToast(toastMsg);
-    } catch {
-      // Headless canvas environments may not support toBlob.
     }
   }
 
@@ -1321,6 +1314,173 @@ export class XCadSDK {
     this._redrawOverlay();
   }
 
+  private _drawMeasureOverlayItem(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    project: (wx: number, wy: number) => { x: number; y: number },
+    theme: XCadBackgroundMode,
+    points: ReadonlyArray<{ x: number; y: number }>,
+    closed: boolean,
+    label?: string,
+    subLabel?: string,
+    dashed = false,
+    curve?: ReadonlyArray<{ x: number; y: number }>,
+    isDraft = false,
+    shape?: MeasureOverlayShape,
+    isCapture = false,
+  ): void {
+    if (!points.length) return;
+    const [primaryCol, areaCol, warnCol, haloCol, pillBg, cardBorder, primaryFg, secondaryFg] =
+      MEASURE_THEME[theme] ?? MEASURE_THEME.dark;
+    const isSelected = Boolean(!isCapture && shape && shape._id === this._selectedMeasureId);
+    const shapeColor = isSelected || isDraft ? warnCol : closed ? areaCol : primaryCol;
+    const lw = isSelected ? 2.4 : 1.75;
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    const trace = curve && curve.length >= 2 ? curve : points;
+    if (trace.length >= 2) {
+      ctx.beginPath();
+      trace.forEach((pt, idx) => {
+        const s = project(pt.x, pt.y);
+        if (idx === 0) ctx.moveTo(s.x, s.y);
+        else ctx.lineTo(s.x, s.y);
+      });
+      if (closed && trace.length >= 3) {
+        ctx.closePath();
+        ctx.fillStyle = isDraft ? areaCol : shapeColor;
+        ctx.globalAlpha = isSelected ? 0.24 : 0.16;
+        ctx.fill();
+      }
+      if (dashed) ctx.setLineDash?.([5, 4]);
+      ctx.strokeStyle = haloCol;
+      ctx.lineWidth = lw + 2;
+      ctx.globalAlpha = 0.78;
+      ctx.stroke();
+      ctx.strokeStyle = shapeColor;
+      ctx.lineWidth = lw;
+      ctx.globalAlpha = 0.96;
+      ctx.stroke();
+      if (dashed) ctx.setLineDash?.([]);
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = shapeColor;
+    for (const pt of points) {
+      const s = project(pt.x, pt.y);
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (label) {
+      const anchor =
+        curve && curve.length >= 2
+          ? curve[curve.length >> 1]!
+          : closed && points.length >= 3
+            ? {
+                x: points.reduce((a, p) => a + p.x, 0) / points.length,
+                y: points.reduce((a, p) => a + p.y, 0) / points.length,
+              }
+            : points.length === 2
+              ? { x: (points[0]!.x + points[1]!.x) * 0.5, y: (points[0]!.y + points[1]!.y) * 0.5 }
+              : points[points.length === 3 ? 0 : points.length - 1]!;
+      const s = project(anchor.x, anchor.y);
+      if (isCapture && (s.x < 0 || s.x > width || s.y < 0 || s.y > height)) {
+        ctx.restore();
+        return;
+      }
+      const sp = label.indexOf(' ');
+      const kindTxt = sp > 0 ? label.slice(0, sp) : '';
+      const valTxt = sp > 0 ? label.slice(sp + 1) : label;
+      const fontSec = `400 11px ${SANS_FONT}`;
+      const fontPri = `500 12px ${SANS_FONT}`;
+      const measureW = (txt: string, font: string, fallback: number) => {
+        ctx.font = font;
+        return ctx.measureText ? ctx.measureText(txt).width : txt.length * fallback;
+      };
+      const kw = kindTxt ? measureW(kindTxt, fontSec, 7) : 0;
+      const w1 = (kindTxt ? kw + 6 : 0) + measureW(valTxt, fontPri, 7.5);
+      const w2 = subLabel ? measureW(subLabel, fontSec, 7) : 0;
+      const pillW = Math.ceil(Math.max(w1, w2)) + 16;
+      const pillH = subLabel ? 40 : 24;
+      const sxScale = isCapture ? width / Math.max(1, this._canvasEl.clientWidth || width) : 1;
+      const syScale = isCapture ? height / Math.max(1, this._canvasEl.clientHeight || height) : 1;
+      const ox = (shape?._offsetX ?? 0) * sxScale;
+      const oy = (shape?._offsetY ?? 0) * syScale;
+      const rx = clamp(Math.round(s.x - pillW * 0.5 + ox), 6, width - pillW - 6);
+      const ry = clamp(Math.round(s.y - pillH - 10 + oy), 6, height - pillH - 6);
+      if (shape && !isCapture) shape._rect = [rx, ry, pillW, pillH];
+      if (Math.hypot(ox, oy) >= 8) {
+        ctx.setLineDash?.([3, 3]);
+        ctx.strokeStyle = shapeColor;
+        ctx.lineWidth = 1;
+        ctx.globalAlpha = 0.72;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(rx + pillW * 0.5, ry + pillH * 0.5);
+        ctx.stroke();
+        ctx.setLineDash?.([]);
+      }
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = pillBg;
+      ctx.strokeStyle = isSelected || isDraft ? warnCol : cardBorder;
+      ctx.lineWidth = isSelected || isDraft ? 1.25 : 1;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(rx, ry, pillW, pillH, 4);
+      else ctx.rect(rx, ry, pillW, pillH);
+      ctx.fill();
+      ctx.stroke();
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const y1 = subLabel ? ry + 12.5 : ry + 12;
+      if (kindTxt) {
+        ctx.font = fontSec;
+        ctx.fillStyle = secondaryFg;
+        ctx.fillText(kindTxt, rx + 8, y1);
+      }
+      ctx.font = fontPri;
+      ctx.fillStyle = primaryFg;
+      ctx.fillText(valTxt, rx + 8 + (kindTxt ? kw + 6 : 0), y1);
+      if (subLabel) {
+        ctx.font = fontSec;
+        ctx.fillStyle = secondaryFg;
+        ctx.fillText(subLabel, rx + 8, ry + 28.5);
+      }
+    }
+    ctx.restore();
+  }
+
+  private _drawMeasurementsForCapture(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    camera: CadCamera,
+    theme: XCadBackgroundMode,
+  ): void {
+    const project = (wx: number, wy: number) => {
+      const [x, y] = camera.worldToScreen(wx, wy);
+      return { x, y };
+    };
+    for (const shape of this._measureShapes) {
+      this._drawMeasureOverlayItem(
+        ctx,
+        width,
+        height,
+        project,
+        theme,
+        shape._pts,
+        Boolean(shape._closed),
+        shape._lbl,
+        shape._sub,
+        false,
+        shape._curve,
+        false,
+        shape,
+        true,
+      );
+    }
+  }
+
   private _redrawOverlay(): void {
     if (this._disposed) return;
     if (this._selectedMeasureId && this._annEngine?.getSelectedId()) {
@@ -1335,9 +1495,10 @@ export class XCadSDK {
     ctx.clearRect(0, 0, width, height);
 
     const isLight = this._bgMode === 'light';
-    const [primaryCol, areaCol, warnCol, haloCol, pillBg, cardBorder, primaryFg, secondaryFg] =
+    const [, , , haloCol, pillBg, cardBorder, primaryFg, secondaryFg] =
       MEASURE_THEME[this._bgMode] ?? MEASURE_THEME.dark;
     const viewer = this._viewer;
+    const project = (wx: number, wy: number) => viewer.wcsToScreen(wx, wy);
 
     const drawShape = (
       points: ReadonlyArray<{ x: number; y: number }>,
@@ -1348,118 +1509,23 @@ export class XCadSDK {
       curve?: ReadonlyArray<{ x: number; y: number }>,
       isDraft = false,
       shape?: MeasureOverlayShape,
-    ) => {
-      if (!points.length) return;
-      const isSelected = Boolean(shape && shape._id === this._selectedMeasureId);
-      const shapeColor = isSelected || isDraft ? warnCol : closed ? areaCol : primaryCol;
-      const lw = isSelected ? 2.4 : 1.75;
-      ctx.save();
-      ctx.lineJoin = 'round';
-      ctx.lineCap = 'round';
-      const trace = curve && curve.length >= 2 ? curve : points;
-      if (trace.length >= 2) {
-        ctx.beginPath();
-        trace.forEach((pt, idx) => {
-          const s = viewer.wcsToScreen(pt.x, pt.y);
-          if (idx === 0) ctx.moveTo(s.x, s.y);
-          else ctx.lineTo(s.x, s.y);
-        });
-        if (closed && trace.length >= 3) {
-          ctx.closePath();
-          ctx.fillStyle = isDraft ? areaCol : shapeColor;
-          ctx.globalAlpha = isSelected ? 0.24 : 0.16;
-          ctx.fill();
-        }
-        if (dashed) ctx.setLineDash?.([5, 4]);
-        ctx.strokeStyle = haloCol;
-        ctx.lineWidth = lw + 2;
-        ctx.globalAlpha = 0.78;
-        ctx.stroke();
-        ctx.strokeStyle = shapeColor;
-        ctx.lineWidth = lw;
-        ctx.globalAlpha = 0.96;
-        ctx.stroke();
-        if (dashed) ctx.setLineDash?.([]);
-      }
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = shapeColor;
-      for (const pt of points) {
-        const s = viewer.wcsToScreen(pt.x, pt.y);
-        ctx.beginPath();
-        ctx.arc(s.x, s.y, 3.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      if (label) {
-        const anchor =
-          curve && curve.length >= 2
-            ? curve[curve.length >> 1]!
-            : closed && points.length >= 3
-              ? {
-                  x: points.reduce((a, p) => a + p.x, 0) / points.length,
-                  y: points.reduce((a, p) => a + p.y, 0) / points.length,
-                }
-              : points.length === 2
-                ? { x: (points[0]!.x + points[1]!.x) * 0.5, y: (points[0]!.y + points[1]!.y) * 0.5 }
-                : points[points.length === 3 ? 0 : points.length - 1]!;
-        const s = viewer.wcsToScreen(anchor.x, anchor.y);
-        const sp = label.indexOf(' ');
-        const kindTxt = sp > 0 ? label.slice(0, sp) : '';
-        const valTxt = sp > 0 ? label.slice(sp + 1) : label;
-        const fontSec = `400 11px ${SANS_FONT}`;
-        const fontPri = `500 12px ${SANS_FONT}`;
-        const measureW = (txt: string, font: string, fallback: number) => {
-          ctx.font = font;
-          return ctx.measureText ? ctx.measureText(txt).width : txt.length * fallback;
-        };
-        const kw = kindTxt ? measureW(kindTxt, fontSec, 7) : 0;
-        const w1 = (kindTxt ? kw + 6 : 0) + measureW(valTxt, fontPri, 7.5);
-        const w2 = subLabel ? measureW(subLabel, fontSec, 7) : 0;
-        const pillW = Math.ceil(Math.max(w1, w2)) + 16;
-        const pillH = subLabel ? 40 : 24;
-        const ox = shape?._offsetX ?? 0;
-        const oy = shape?._offsetY ?? 0;
-        const rx = clamp(Math.round(s.x - pillW * 0.5 + ox), 6, width - pillW - 6);
-        const ry = clamp(Math.round(s.y - pillH - 10 + oy), 6, height - pillH - 6);
-        if (shape) shape._rect = [rx, ry, pillW, pillH];
-        if (Math.hypot(ox, oy) >= 8) {
-          ctx.setLineDash?.([3, 3]);
-          ctx.strokeStyle = shapeColor;
-          ctx.lineWidth = 1;
-          ctx.globalAlpha = 0.72;
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.lineTo(rx + pillW * 0.5, ry + pillH * 0.5);
-          ctx.stroke();
-          ctx.setLineDash?.([]);
-        }
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = pillBg;
-        ctx.strokeStyle = isSelected || isDraft ? warnCol : cardBorder;
-        ctx.lineWidth = isSelected || isDraft ? 1.25 : 1;
-        ctx.beginPath();
-        if (typeof ctx.roundRect === 'function') ctx.roundRect(rx, ry, pillW, pillH, 4);
-        else ctx.rect(rx, ry, pillW, pillH);
-        ctx.fill();
-        ctx.stroke();
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        const y1 = subLabel ? ry + 12.5 : ry + 12;
-        if (kindTxt) {
-          ctx.font = fontSec;
-          ctx.fillStyle = secondaryFg;
-          ctx.fillText(kindTxt, rx + 8, y1);
-        }
-        ctx.font = fontPri;
-        ctx.fillStyle = primaryFg;
-        ctx.fillText(valTxt, rx + 8 + (kindTxt ? kw + 6 : 0), y1);
-        if (subLabel) {
-          ctx.font = fontSec;
-          ctx.fillStyle = secondaryFg;
-          ctx.fillText(subLabel, rx + 8, ry + 28.5);
-        }
-      }
-      ctx.restore();
-    };
+    ) =>
+      this._drawMeasureOverlayItem(
+        ctx,
+        width,
+        height,
+        project,
+        this._bgMode,
+        points,
+        closed,
+        label,
+        subLabel,
+        dashed,
+        curve,
+        isDraft,
+        shape,
+        false,
+      );
 
     for (const shape of this._measureShapes) {
       drawShape(shape._pts, Boolean(shape._closed), shape._lbl, shape._sub, false, shape._curve, false, shape);

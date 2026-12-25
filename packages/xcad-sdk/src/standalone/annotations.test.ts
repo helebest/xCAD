@@ -587,12 +587,18 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       expect(env.stage.querySelector('button[data-xcad-ann-done="1"]')).toBeNull();
       expect(env.stage.findAll((el) => el.textContent.includes('完成批注'))).toHaveLength(0);
       const annPopover = env.stage.querySelector('div[data-xcad-popover="annotations"]')!;
+      const annHeaderIcon = annPopover.findAll(
+        (el) => el.getAttribute('class') === 'xcad-sdk-popover-title-icon',
+      )[0];
+      expect(annHeaderIcon?.findAll((el) => el.tagName === 'PATH')[0]?.getAttribute('d')).toBe(
+        (REMIX_ICON_PATHS as Record<string, string>).edit2,
+      );
+      expect(env.sdk.annotations.getActiveTool()).toBe('freehand');
       const annCloseBtn = annPopover.querySelector('button[data-xcad-popover-close="1"]')!;
       expect(annCloseBtn).not.toBeNull();
       expect(annCloseBtn.getAttribute('aria-label')).toBe('关闭');
       const annClosePath = annCloseBtn.findAll((el) => el.tagName === 'PATH')[0];
       expect(annClosePath?.getAttribute('d')).toBe(REMIX_ICON_PATHS.close);
-      expect(annClosePath?.getAttribute('d')).not.toBe(REMIX_ICON_PATHS.collapseLeft);
       // Programmatic show() still accepts all 17 MarkupKinds
       expect(MARKUP_KINDS.length).toBe(17);
 
@@ -655,6 +661,11 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       // Layout filtering: selecting item on active *Model_Space succeeds, *Paper_Space fails
       expect(env.sdk.annotations.select('biz-loc-1')).toBe(true);
       expect(env.sdk.annotations.select('biz-loc-2')).toBe(true);
+      const inspectBtn = env.stage.querySelector('button[data-xcad-ann-action="inspect"]')!;
+      expect(inspectBtn).not.toBeNull();
+      expect(inspectBtn.findAll((el) => el.tagName === 'PATH')[0]?.getAttribute('d')).toBe(
+        (REMIX_ICON_PATHS as Record<string, string>).image2,
+      );
       expect(env.sdk.annotations.select('other-layout-item')).toBe(false);
 
       // Silent showIncrement & silent deleteAnnotation rollback
@@ -2028,6 +2039,69 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       expect(firstLineOp).toBeTruthy();
       expect(secondLineOp).toBeTruthy();
       expect(secondLineOp.y).toBeGreaterThan(firstLineOp.y + 10);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('supports press-and-drag (>=5px) and 2-click picking for arrow/line/rect/ellipse, and start-vertex click closure for rev-cloud-poly', async () => {
+    const env = await setupSdk({ originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (e) => events.push(e));
+      const p1 = env.sdk.getViewer().wcsToScreen(15, 15);
+      const p2 = env.sdk.getViewer().wcsToScreen(65, 55);
+      const p3 = env.sdk.getViewer().wcsToScreen(20, 70);
+
+      // 1. Press-and-drag (>= 5px) creates arrow, line, rect, ellipse and suppresses trailing synthetic click
+      for (const kind of ['arrow', 'line', 'rect', 'ellipse'] as const) {
+        const before = events.length;
+        env.sdk.annotations.setActiveTool(kind);
+        let pdStopped = false;
+        env.canvas.dispatchEvent('pointerdown', {
+          button: 0,
+          pointerId: 50,
+          clientX: p1.x,
+          clientY: p1.y,
+          stopImmediatePropagation: () => {
+            pdStopped = true;
+          },
+        });
+        expect(pdStopped).toBe(true);
+        env.canvas.dispatchEvent('pointermove', { pointerId: 50, clientX: p2.x, clientY: p2.y });
+        env.canvas.dispatchEvent('pointerup', { pointerId: 50, clientX: p2.x, clientY: p2.y });
+        // Trailing synthetic click must be swallowed (must not start a new draft)
+        env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+        expect(events.length).toBe(before + 1);
+        expect(events[before]!.data.content.kind).toBe(kind);
+      }
+
+      // 2. Sub-5px pointerdown+pointerup preserves 2-click picking for rect
+      const beforeClick = events.length;
+      env.sdk.annotations.setActiveTool('rect');
+      env.canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 51, clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 51, clientX: p1.x + 1, clientY: p1.y + 1 });
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      expect(events.length).toBe(beforeClick);
+      env.canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 52, clientX: p2.x, clientY: p2.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 52, clientX: p2.x, clientY: p2.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      expect(events.length).toBe(beforeClick + 1);
+      expect(events[beforeClick]!.data.content.kind).toBe('rect');
+
+      // 3. Clicking back near draftPoints[0] (within 10px) closes rev-cloud-poly when >= 3 vertices picked
+      const beforeCloud = events.length;
+      env.sdk.annotations.setActiveTool('rev-cloud-poly');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y, detail: 1 });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y, detail: 1 });
+      env.canvas.dispatchEvent('click', { clientX: p3.x, clientY: p3.y, detail: 1 });
+      expect(events.length).toBe(beforeCloud);
+      env.canvas.dispatchEvent('click', { clientX: p1.x + 4, clientY: p1.y - 3, detail: 1 });
+      expect(events.length).toBe(beforeCloud + 1);
+      expect(events[beforeCloud]!.data.content.kind).toBe('rev-cloud-poly');
+      // Trailing detail=2 click from double-clicking start vertex must NOT start a stray 1-point draft
+      env.canvas.dispatchEvent('click', { clientX: p1.x + 4, clientY: p1.y - 3, detail: 2 });
+      expect(env.sdk.annotations._getLastDraftPoint()).toBeNull();
     } finally {
       env.cleanup();
     }

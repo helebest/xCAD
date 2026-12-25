@@ -5,14 +5,7 @@ export type XCadSdkLanguage = 'zh' | 'zh-tw' | 'en';
 
 export type XCadBackgroundMode = 'dark' | 'light' | 'gray';
 
-export type XCadToolbarGroupKey =
-  | 'viewport'
-  | 'save'
-  | 'measures'
-  | 'annotations'
-  | 'tools'
-  | 'layer'
-  | 'layout';
+export type XCadToolbarGroupKey = 'viewport' | 'measures' | 'annotations' | 'layer' | 'layout';
 
 export type XCadToolbarHideItems = Partial<Record<XCadToolbarGroupKey, readonly string[]>>;
 
@@ -41,8 +34,6 @@ export interface XCadSdkOptions {
    * - Non-empty array hides the listed child commands within that group.
    */
   toolbarHideItems?: XCadToolbarHideItems;
-  /** When `true`, hides the entire `'tools'` group (search / bookmarks). */
-  isHideMarks?: boolean;
   /** When `true`, hides all HUD toolbars and capsules (pure headless canvas). */
   isHideToolbar?: boolean;
   /** Controls whether existing annotations can be grip-dragged/modified (default `false`). */

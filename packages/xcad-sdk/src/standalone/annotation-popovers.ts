@@ -26,7 +26,7 @@ export const clamp = (value: number, min: number, max: number): number =>
 export function createCapsuleBtn(
   doc: Document,
   cls: string,
-  icon: 'image' | 'deleteBin',
+  icon: 'image2' | 'deleteBin',
   txt: string,
   attrKey: string,
   attrVal: string,
@@ -383,7 +383,7 @@ export class XCadAnnotationPopovers {
         el(doc, 'span', 'xcad-sdk-cap-label', undefined, [opts._kindLabel]),
         el(doc, 'span', 'xcad-sdk-cap-sep', { 'aria-hidden': 'true' }),
         opts._showViewPhoto
-          ? createCapsuleBtn(doc, 'xcad-sdk-cap-btn', 'image', this._strings.annViewPhoto, 'data-xcad-ann-action', 'inspect', opts._onInspect)
+          ? createCapsuleBtn(doc, 'xcad-sdk-cap-btn', 'image2', this._strings.annViewPhoto, 'data-xcad-ann-action', 'inspect', opts._onInspect)
           : null,
         createCapsuleBtn(doc, 'xcad-sdk-cap-btn is-danger', 'deleteBin', this._strings.annDelete, 'data-xcad-ann-action', 'delete', opts._onDelete),
       ],
