@@ -558,7 +558,7 @@ sequenceDiagram
     S-->>U: 下发 HttpOnly 防伪 Cookie + 302 跳转 IAM Authorize (state + PKCE S256)
     U->>IAM: 企业统一身份认证
     IAM-->>U: 302 回调 GET /api/v1/auth/sso/callback?code=...&state=...
-    S->>IAM: 后端 TLS 直连 Token (+ UserInfo) 端点换取 Claims
+    S->>IAM: 后端 TLS 1.3 直连 Token (+ UserInfo) 端点换取 Claims
     Note over S: 按 .env 规则映射权限能力清单并签发 v2. Token
     S-->>U: 302 回跳 /?docId=doc_1#xcad_token=<v2_token>
   else 模式二：轻量外部 SSO 桥接 (XCAD_SSO_LOGIN_URL)
@@ -577,14 +577,14 @@ sequenceDiagram
 | 环境变量 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `XCAD_SSO_AUTH_URL` | 是 | - | 企业 IAM 授权端点 URL（例如 `https://iam.example.com/oauth/authorize`） |
-| `XCAD_SSO_TOKEN_URL` | 是 | - | 企业 IAM 换取 Token 端点 URL（服务端后端直连） |
-| `XCAD_SSO_USERINFO_URL` | 否 | 空 | 可选 UserInfo 端点；未配置时直接解析 TLS 直连返回的 `id_token` Payload Claims，配置后合并两处 Claims |
+| `XCAD_SSO_TOKEN_URL` | 是 | - | 企业 IAM 换取 Token 端点 URL（服务端后端直连；HTTPS 端点**必须支持 TLS 1.3**） |
+| `XCAD_SSO_USERINFO_URL` | 否 | 空 | 可选 UserInfo 端点（HTTPS 端点**必须支持 TLS 1.3**）；未配置时直接解析 TLS 1.3 直连返回的 `id_token` Payload Claims，配置后合并两处 Claims |
 | `XCAD_SSO_CLIENT_ID` | 是 | - | 在企业 IAM 注册的 Client ID |
 | `XCAD_SSO_CLIENT_SECRET` | 否 | 空 | 在企业 IAM 注册的 Client Secret（Confidential Client 必填，公共 PKCE Client 可留空） |
 | `XCAD_SSO_TOKEN_AUTH_METHOD` | 否 | `client_secret_basic` | Token 端点客户端认证方式：默认 `client_secret_basic`（HTTP Basic），兼容部分 IAM 可设为 `client_secret_post`（表单字段提交） |
 | `XCAD_SSO_SCOPES` | 否 | `openid profile` | 申请的 OAuth2 Scope（如需部门/组信息请按 IAM 要求追加 `groups` 等） |
 | `XCAD_SSO_REDIRECT_URI` | 否 | 自动拼接 | 回调地址；未填时自动基于 `XCAD_PUBLIC_ORIGIN`（或合法 `Host`）拼接 `/api/v1/auth/sso/callback` |
-| `XCAD_SSO_CA_CERT_PATH` | 否 | 系统根证书 | 企业内网私有 CA 根证书 PEM 路径（如 `/etc/ssl/certs/corp-root-ca.pem`） |
+| `XCAD_SSO_CA_CERT_PATH` | 否 | 内置 `webpki-roots` | 企业内网私有 CA 根证书 PEM 路径（如 `/etc/ssl/certs/corp-root-ca.pem`），会在内置 `webpki-roots` 基础上追加信任 |
 | `XCAD_SSO_TOKEN_TTL_SECS` | 否 | `28800` | 签发的本地 `v2.` Token 有效期（秒，默认 8 小时） |
 | `XCAD_SSO_LOGOUT_URL` | 否 | 空 | 可选，用户点击顶栏“退出登录”后跳转的企业单点登出 URL |
 | `XCAD_SSO_SUB_CLAIM` | 否 | `sub` | 映射为用户唯一标识 `sub` 的 Claim 字段名 |
@@ -594,6 +594,9 @@ sequenceDiagram
 | `XCAD_SSO_GROUP_CLAIM` | 否 | `groups` | 读取企业 IAM 用户组/部门/角色标签列表的 Claim 字段名（配合 `XCAD_SSO_CAPABILITY_MAP` 使用） |
 | `XCAD_SSO_CAPABILITY_MAP` | 否 | 空 | **分号分隔**的 `IAM组值=原子能力集` 映射规则；支持 `*`（全部 9 项）、`workbench`（8 项业务能力）或逗号分隔的原子能力名，**多组命中自动取并集** |
 | `XCAD_SSO_DEFAULT_CAPABILITIES` | 否 | `workbench` | 未命中任何映射组时的兜底能力集；设为 `drawing:read` 表示默认只读，设为空 `""` 表示未命中映射组即返回 `403` 拒绝登录 |
+
+> [!IMPORTANT]
+> **后端 SSO TLS 1.3 强约束**：`xcad-server` 访问企业 IAM 的 Token（`XCAD_SSO_TOKEN_URL`）与 UserInfo（`XCAD_SSO_USERINFO_URL`）HTTPS 端点时，统一复用安全出站 TLS 策略——**仅允许 TLS 1.3（已禁用 TLS 1.2）**，并优先协商抗量子混合密钥交换 `X25519MLKEM768`（回退顺序 `[X25519MLKEM768, X25519, SECP256R1, SECP384R1]`）。请确保企业 IdP 的 Token 与 UserInfo 端点已开启 TLS 1.3；若 IdP 仅支持 TLS 1.2，后端握手将安全失败关闭（fail closed）并在服务端日志提示升级至 TLS 1.3。
 
 > [!WARNING]
 > **防提权安全不变式**：`XCAD_SSO_DEFAULT_CAPABILITIES` 在解析时**会自动强制剥离 `system:admin`**。第 9 项管理权限 `system:admin` 仅能通过 `XCAD_SSO_CAPABILITY_MAP` 显式授权给指定管理组，或由 `XCAD_SSO_CAPABILITIES_CLAIM` 显式直传。
@@ -850,7 +853,7 @@ docker compose ps
 | **集成模式转换报错 `400 ssrf_blocked` 或收不到 Webhook** | ① `notifyUrl` 指向内网/宿主机地址但未列入 `XCAD_OPENAPI_ALLOWED_HOSTS`；② Docker 容器内无法通过 `127.0.0.1` 访问宿主机上的业务服务 | 在 `.env` 配置 `XCAD_OPENAPI_ALLOWED_HOSTS=erp.example.com,host.docker.internal:8095`（或内网环境显式开启 `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=1`）；宿主机侧联调服务需显式监听 `0.0.0.0`（如 `XCAD_MOCK_HOST_BIND=0.0.0.0 pnpm dev:mock-host`）并使用 `http://host.docker.internal:<端口>` 作为 `notifyUrl`（或省略 `notifyUrl` 改用 `GET /openapi/v1/conversions/{jobId}` 轮询状态）。 |
 | **WebSocket `/ws/v1/collab` 断连或 `403`** | 反向代理缺失 Upgrade 头，或浏览器 `Origin` 与 `XCAD_PUBLIC_ORIGIN` / `XCAD_CORS_ALLOWED_ORIGINS` 不一致 | 检查 Nginx `Upgrade`/`Connection` 头与 `proxy_read_timeout 3600s`；核对 `.env` 中 `XCAD_PUBLIC_ORIGIN=https://cad.example.com`。 |
 | **SSO 回调报错 `state_mismatch` / 401** | ① 外部桥接未原样透传 `state`；② 浏览器跨协议跳转导致 `HttpOnly` Cookie 丢失；③ 回调 URL 未登记至 IAM | 核对 IAM Redirect URI 与 `XCAD_SSO_REDIRECT_URI` 完全一致；统一使用 `https://` 与 `XCAD_PUBLIC_ORIGIN`；外部桥接确保回跳 `#xcad_token=...&state=...`。 |
-| **SSO 登录后页面显示无权限（403）或重复提示错误** | ① `XCAD_SSO_GROUP_CLAIM` 与 `XCAD_SSO_CAPABILITY_MAP` 未匹配到任何组且 `XCAD_SSO_DEFAULT_CAPABILITIES` 为空；② IAM Token 换取失败（内网自签证书未信任） | 检查 `journalctl -u xcad` / `docker compose logs` 中的 SSO 报错详情；内网自签 IAM 证书请挂载并在 `.env` 配置 `XCAD_SSO_CA_CERT_PATH`；错误状态下前端会自动暂停重定向防止死循环，修复后点击 **重新单点登录**。 |
+| **SSO 登录后页面显示无权限（403）或重复提示错误** | ① `XCAD_SSO_GROUP_CLAIM` 与 `XCAD_SSO_CAPABILITY_MAP` 未匹配到任何组且 `XCAD_SSO_DEFAULT_CAPABILITIES` 为空；② IAM Token/UserInfo 换取失败（内网自签证书未信任）；③ IAM 的 Token 或 UserInfo HTTPS 端点仅支持 TLS 1.2（不支持 TLS 1.3） | 检查 `journalctl -u xcad` / `docker compose logs` 中的 SSO 报错详情；内网自签 IAM 证书请挂载并在 `.env` 配置 `XCAD_SSO_CA_CERT_PATH`；若日志提示端点必须支持 TLS 1.3，请在企业 IdP / 反代侧为 Token 与 UserInfo 端点启用 TLS 1.3（xCAD 后端禁用 TLS 1.2）；错误状态下前端会自动暂停重定向防止死循环，修复后点击 **重新单点登录**。 |
 | **大文件上传返回 `413 Payload Too Large`** | 前置 Nginx `client_max_body_size` 默认仅 `1m` | 在 Nginx `server` 段增加 `client_max_body_size 512m;` 并 `nginx -s reload`。 |
 | **Docker 容器提示权限拒绝（Permission denied）** | 宿主机 bind mount 目录属主不是 `10001:10001` | 在宿主机执行 `sudo chown -R 10001:10001 /var/lib/xcad/data` 后执行 `docker compose restart`。 |
 | **脱离安装目录启动找不到页面或字体** | 旧脚本手动更改了非标准路径且未配置目录变量 | 使用包内 `scripts/start.sh`（或 `start.ps1`），或在环境变量中显式指定 `XCAD_STATIC_DIR` 与 `XCAD_ASSETS_DIR`。 |

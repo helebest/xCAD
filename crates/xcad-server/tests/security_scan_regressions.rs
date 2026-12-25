@@ -2,6 +2,7 @@ use axum::{
     body::{to_bytes, Body},
     http::{header, Method, Request, StatusCode},
 };
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
 use std::process::Command;
 use std::sync::Arc;
@@ -9,11 +10,13 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio_rustls::{rustls, TlsAcceptor};
 use tower::ServiceExt;
 use xcad_server::{
     auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, CapabilitySet},
     build_app_router_with_config, build_app_router_with_state,
     converter::SandboxVectorizerConverter,
+    sso::{sso_http_request, SsoConfig},
     ssrf::{post_json_webhook, SsrfError, SsrfPolicy},
     AppState, ServerConfig,
 };
@@ -1436,4 +1439,480 @@ async fn carbon_r2_public_origin_precedence_missing_host_rejection_and_h2_author
         .await
         .unwrap();
     assert_eq!(h2_post.status(), StatusCode::CREATED);
+}
+
+// Ephemeral test-only ECDSA P-256 private CA and leaf certificate (SAN: IP:127.0.0.1,
+// DNS:localhost; valid 2020-01-01..2099-12-31) used exclusively by local TLS 1.3 SSO tests.
+const TEST_SSO_PRIVATE_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBdTCCARqgAwIBAgIBATAKBggqhkjOPQQDAjAfMR0wGwYDVQQDDBR4Q0FEIFRl\n\
+c3QgUHJpdmF0ZSBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1OVow\n\
+HzEdMBsGA1UEAwwUeENBRCBUZXN0IFByaXZhdGUgQ0EwWTATBgcqhkjOPQIBBggq\n\
+hkjOPQMBBwNCAAQwvNhKtxSK6NGPfCDLE/0QzZg8wIwG0gOYZh5sj3GdGr7cG+5d\n\
+FJ4GK2/ruiBfSpbrpmv/HLAfokZWyW21yELKo0UwQzASBgNVHRMBAf8ECDAGAQH/\n\
+AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUrsNvGx1VKe6LnM6wx8MSqPc1\n\
+Zo4wCgYIKoZIzj0EAwIDSQAwRgIhAMShoajp/x+fpsCFbomw4c/2o+qvC/R2KEUo\n\
+FtyOc7TYAiEAtEmA4fYpwlcAlPE8M1xBKbbcsTG7m2qcZZp8k7iQcZU=\n\
+-----END CERTIFICATE-----\n";
+
+const TEST_SSO_LEAF_CERT_DER_HEX: &str = concat!(
+    "308201b83082015da003020102020102300a06082a8648ce3d040302301f311d",
+    "301b06035504030c147843414420546573742050726976617465204341302017",
+    "0d3230303130313030303030305a180f32303939313233313233353935395a30",
+    "143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d",
+    "020106082a8648ce3d0301070342000468cfa6328424b3efd1223d6f0efa1653",
+    "8ecab136290252dc943800b2f3c99ef6b7d6ab65ef60e3ceaf1b053e4c9fafc0",
+    "8c4c12cf2c60b5c773a69bcb3e8c4511a3819230818f300c0603551d130101ff",
+    "04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06",
+    "082b06010505070301301a0603551d110413301187047f00000182096c6f6361",
+    "6c686f7374301d0603551d0e0416041473e4f4d927e71d9ff4d686afab538fc4",
+    "2d905544301f0603551d23041830168014aec36f1b1d5529ee8b9cceb0c7c312",
+    "a8f735668e300a06082a8648ce3d0403020349003046022100bcedb58cd10ae8",
+    "11127822a674c1f91a7fe2fa7f511cbf434a7b17c490d3df38022100b36a4e49",
+    "22fa8e5b571c8b1b32fa2604e9b0a170e2cf2d39cfc0d8e49b6f1377"
+);
+
+const TEST_SSO_LEAF_KEY_PKCS8_DER_HEX: &str = concat!(
+    "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02",
+    "01010420450abf086226a05dc1d0152244c1315b2be4785c7ec58674bb3bb5a3",
+    "3e5d6256a1440342000468cfa6328424b3efd1223d6f0efa16538ecab1362902",
+    "52dc943800b2f3c99ef6b7d6ab65ef60e3ceaf1b053e4c9fafc08c4c12cf2c60",
+    "b5c773a69bcb3e8c4511"
+);
+
+fn build_tls12_server_hello_record() -> Vec<u8> {
+    // Minimal syntactically valid TLS 1.2 ServerHello (legacy_version 0x0303, no supported_versions ext).
+    let mut sh = vec![
+        0x02, // HandshakeType::ServerHello
+        0x00, 0x00, 0x26, // length = 38 bytes
+        0x03, 0x03, // TLS 1.2
+    ];
+    sh.extend_from_slice(&[0x11u8; 32]); // server_random
+    sh.push(0x00); // session_id_len = 0
+    sh.extend_from_slice(&[0xc0, 0x2f]); // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+    sh.push(0x00); // compression = null
+    let mut rec = vec![0x16, 0x03, 0x03, 0x00, sh.len() as u8];
+    rec.extend_from_slice(&sh);
+    rec
+}
+
+fn build_oidc_sso_test_app(
+    data_dir: &std::path::Path,
+    token_url: &str,
+    userinfo_url: Option<&str>,
+    ca_cert_path: Option<&std::path::Path>,
+) -> axum::Router {
+    let ca_str = ca_cert_path.map(|p| p.to_string_lossy().into_owned());
+    let sso_cfg = SsoConfig::from_env_map(|k| match k {
+        "XCAD_SSO_AUTH_URL" => Some("https://iam.test.invalid/authorize".to_string()),
+        "XCAD_SSO_TOKEN_URL" => Some(token_url.to_string()),
+        "XCAD_SSO_USERINFO_URL" => userinfo_url.map(str::to_string),
+        "XCAD_SSO_CLIENT_ID" => Some("xcad-tls13-client".to_string()),
+        "XCAD_SSO_CLIENT_SECRET" => Some("tls13-client-secret".to_string()),
+        "XCAD_SSO_CA_CERT_PATH" => ca_str.clone(),
+        "XCAD_SSO_CAPABILITY_MAP" => Some("cad-reviewers=workbench".to_string()),
+        "XCAD_SSO_DEFAULT_CAPABILITIES" => Some("drawing:read".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let mut cfg = ServerConfig::new(data_dir);
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: b"sso-tls13-regression-secret-32-b".to_vec(),
+    };
+    cfg.sso = sso_cfg;
+    let state =
+        AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
+    build_app_router_with_state(state)
+}
+
+async fn start_oidc_login_state_and_cookie(
+    app: &axum::Router,
+    return_to_encoded: &str,
+) -> (String, String) {
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/sso/login?return_to={return_to_encoded}"
+                ))
+                .header(header::HOST, "127.0.0.1:8090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::FOUND);
+    let cookie_kv = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("xcad_sso_nonce cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let loc = login_resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("authorize redirect")
+        .to_string();
+    let query = loc.split_once('?').expect("authorize query").1;
+    let state = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("state="))
+        .expect("state param")
+        .to_string();
+    (state, cookie_kv)
+}
+
+fn build_unsigned_test_jwt(payload_json: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let b64url = |input: &[u8]| -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if i + 1 < input.len() {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if i + 2 < input.len() {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            }
+            i += 3;
+        }
+        out
+    };
+    format!(
+        "{}.{}.sig",
+        b64url(br#"{"alg":"RS256","typ":"JWT"}"#),
+        b64url(payload_json.as_bytes())
+    )
+}
+
+#[tokio::test]
+async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_private_ca() {
+    // 1. Captured ClientHello through the real /api/v1/auth/sso/callback request path MUST offer
+    //    strictly TLS 1.3 (0x0304) and the exact shared key-exchange group order
+    //    [X25519MLKEM768, X25519, secp256r1, secp384r1].
+    let ch_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ch_addr = ch_listener.local_addr().unwrap();
+    let (ch_tx, ch_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut sock, _) = ch_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.len() >= 5 {
+                let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                if buf.len() >= 5 + rec_len {
+                    break;
+                }
+            }
+        }
+        let _ = ch_tx.send(buf);
+    });
+
+    let data_dir = TempDir::new().unwrap();
+    let app_ch = build_oidc_sso_test_app(
+        data_dir.path(),
+        &format!("https://127.0.0.1:{}/token", ch_addr.port()),
+        None,
+        None,
+    );
+    let (state_ch, cookie_ch) = start_oidc_login_state_and_cookie(&app_ch, "%2F").await;
+    let cb_ch = app_ch
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/sso/callback?code=code-ch&state={state_ch}"
+                ))
+                .header(header::HOST, "127.0.0.1:8090")
+                .header(header::COOKIE, cookie_ch)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_ch.status(), StatusCode::FOUND);
+    assert_eq!(
+        cb_ch
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok()),
+        Some("/#sso_error=exchange_failed")
+    );
+
+    let raw_hello = tokio::time::timeout(Duration::from_secs(5), ch_rx)
+        .await
+        .expect("SSO TLS ClientHello received")
+        .unwrap();
+    let (versions, groups, key_shares) = parse_client_hello_extensions(&raw_hello);
+    assert_eq!(
+        versions,
+        vec![0x0304],
+        "SSO backchannel TLS must offer TLS 1.3 only (0x0304), got {versions:?}"
+    );
+    assert_eq!(
+        groups,
+        vec![0x11ec, 0x001d, 0x0017, 0x0018],
+        "SSO backchannel must offer [X25519MLKEM768, X25519, secp256r1, secp384r1], got {groups:?}"
+    );
+    assert_eq!(
+        key_shares,
+        vec![(0x11ec, 1216), (0x001d, 32)],
+        "SSO backchannel must send X25519MLKEM768 (1216 B) + reused X25519 (32 B) key shares, got {key_shares:?}"
+    );
+
+    // 2. A TLS 1.2 ServerHello MUST be rejected with an actionable server-side error telling the
+    //    operator that the IAM endpoint must support TLS 1.3, and the login callback MUST fail
+    //    closed without leaking internal detail to the browser.
+    let tls12_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls12_addr = tls12_listener.local_addr().unwrap();
+    let tls12_server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = tls12_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(&build_tls12_server_hello_record()).await;
+        }
+    });
+
+    let tls12_url = format!("https://127.0.0.1:{}/token", tls12_addr.port());
+    let tls12_err = sso_http_request(
+        "POST",
+        &tls12_url,
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(b"grant_type=authorization_code"),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        tls12_err.contains("TLS 1.3")
+            && tls12_err.contains("must support TLS 1.3")
+            && tls12_err.contains("TLS 1.2 is disabled"),
+        "expected actionable TLS 1.3 requirement error for TLS 1.2 ServerHello, got: {tls12_err}"
+    );
+
+    let app_tls12 = build_oidc_sso_test_app(data_dir.path(), &tls12_url, None, None);
+    let (state_12, cookie_12) = start_oidc_login_state_and_cookie(&app_tls12, "%2F").await;
+    let cb_12 = app_tls12
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/sso/callback?code=code-12&state={state_12}"
+                ))
+                .header(header::HOST, "127.0.0.1:8090")
+                .header(header::COOKIE, cookie_12)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_12.status(), StatusCode::FOUND);
+    let cb_12_loc = cb_12
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("Location header");
+    assert_eq!(
+        cb_12_loc, "/#sso_error=exchange_failed",
+        "browser must only receive generic exchange_failed without leaking internal TLS details"
+    );
+    let _ = tls12_server.await;
+
+    // Also verify a TLS 1.2-only peer sending a fatal protocol_version alert (code 70) returns
+    // the same actionable TLS 1.3 error.
+    let alert_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let alert_addr = alert_listener.local_addr().unwrap();
+    let alert_server = tokio::spawn(async move {
+        let (mut sock, _) = alert_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        // TLS fatal alert: AlertDescription::ProtocolVersion (70 = 0x46)
+        let _ = sock
+            .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])
+            .await;
+    });
+    let alert_err = sso_http_request(
+        "GET",
+        &format!("https://127.0.0.1:{}/userinfo", alert_addr.port()),
+        &[],
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        alert_err.contains("must support TLS 1.3") && alert_err.contains("TLS 1.2 is disabled"),
+        "expected actionable TLS 1.3 error for protocol_version alert, got: {alert_err}"
+    );
+    let _ = alert_server.await;
+
+    // 3. A real TLS 1.3 server whose leaf cert chains to a private CA MUST fail without
+    //    XCAD_SSO_CA_CERT_PATH and MUST succeed (negotiating TLS 1.3 + X25519MLKEM768) when
+    //    XCAD_SSO_CA_CERT_PATH trusts that private CA—both via direct sso_http_request and via
+    //    the full /api/v1/auth/sso/callback token + userinfo flow.
+    let ca_path = data_dir.path().join("enterprise-test-ca.pem");
+    std::fs::write(&ca_path, TEST_SSO_PRIVATE_CA_PEM).unwrap();
+
+    let leaf_cert = CertificateDer::from(hex::decode(TEST_SSO_LEAF_CERT_DER_HEX).unwrap());
+    let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        hex::decode(TEST_SSO_LEAF_KEY_PKCS8_DER_HEX).unwrap(),
+    ));
+    let mut server_provider = rustls::crypto::aws_lc_rs::default_provider();
+    server_provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+    ];
+    let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf_cert], leaf_key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let tls13_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls13_addr = tls13_listener.local_addr().unwrap();
+    let exp_future = now_unix_secs() + 3600;
+    let id_token = build_unsigned_test_jwt(&format!(
+        r#"{{"sub":"alice-tls13","aud":"xcad-tls13-client","exp":{exp_future},"name":"Alice TLS13"}}"#
+    ));
+    let negotiated = Arc::new(tokio::sync::Mutex::new(Vec::<(
+        Option<rustls::ProtocolVersion>,
+        Option<rustls::NamedGroup>,
+    )>::new()));
+    let negotiated_srv = Arc::clone(&negotiated);
+
+    let tls13_server = tokio::spawn(async move {
+        // Expect 4 connections: 1 untrusted (fails handshake), 1 direct GET /userinfo,
+        // 1 callback POST /token, 1 callback GET /userinfo.
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (tcp, _) = tls13_listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let id_token = id_token.clone();
+            let negotiated_srv = Arc::clone(&negotiated_srv);
+            handles.push(tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let proto = tls.get_ref().1.protocol_version();
+                let kx = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name());
+                negotiated_srv.lock().await.push((proto, kx));
+
+                let mut req_buf = vec![0u8; 4096];
+                let n = tls.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let resp_body = if req_str.starts_with("POST /token ") {
+                    format!(
+                        r#"{{"access_token":"tls13-access-tok","token_type":"Bearer","id_token":"{id_token}"}}"#
+                    )
+                } else {
+                    r#"{"sub":"alice-tls13","name":"Alice TLS13","groups":["cad-reviewers"]}"#
+                        .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    });
+
+    let token_https = format!("https://127.0.0.1:{}/token", tls13_addr.port());
+    let userinfo_https = format!("https://127.0.0.1:{}/userinfo", tls13_addr.port());
+
+    // 3a. Without XCAD_SSO_CA_CERT_PATH, the private-CA server MUST be rejected as untrusted.
+    let untrusted_err = sso_http_request("GET", &userinfo_https, &[], None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        untrusted_err.contains("XCAD_SSO_CA_CERT_PATH"),
+        "expected certificate trust error pointing to XCAD_SSO_CA_CERT_PATH, got: {untrusted_err}"
+    );
+
+    // 3b. With ca_cert_path, direct sso_http_request succeeds over real TLS 1.3.
+    let (ui_status, ui_body) = sso_http_request(
+        "GET",
+        &userinfo_https,
+        &[("Authorization", "Bearer tls13-access-tok")],
+        None,
+        Some(&ca_path),
+    )
+    .await
+    .expect("direct SSO HTTPS request with private CA must succeed");
+    assert_eq!(ui_status, 200);
+    let ui_json: Value = serde_json::from_slice(&ui_body).unwrap();
+    assert_eq!(ui_json["sub"], "alice-tls13");
+
+    // 3c. Full /api/v1/auth/sso/login -> /api/v1/auth/sso/callback against both HTTPS token and
+    //     HTTPS userinfo endpoints succeeds and mints a v2. bearer token.
+    let app_tls13 = build_oidc_sso_test_app(
+        data_dir.path(),
+        &token_https,
+        Some(&userinfo_https),
+        Some(&ca_path),
+    );
+    let (state_13, cookie_13) =
+        start_oidc_login_state_and_cookie(&app_tls13, "%2F%3FdocId%3Dtls13_doc").await;
+    let cb_13 = app_tls13
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/auth/sso/callback?code=code-13&state={state_13}"
+                ))
+                .header(header::HOST, "127.0.0.1:8090")
+                .header(header::COOKIE, cookie_13)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_13.status(), StatusCode::FOUND);
+    let cb_13_loc = cb_13
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .expect("Location header");
+    assert!(
+        cb_13_loc.starts_with("/?docId=tls13_doc#xcad_token=v2."),
+        "expected minted v2. bearer token redirect over TLS 1.3 private CA, got: {cb_13_loc}"
+    );
+
+    tls13_server.await.unwrap();
+    let seen = negotiated.lock().await;
+    assert_eq!(
+        seen.len(),
+        3,
+        "expected 3 successful TLS 1.3 handshakes (direct userinfo + callback token + callback userinfo), got {seen:?}"
+    );
+    for (proto, kx) in seen.iter() {
+        assert_eq!(*proto, Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(*kx, Some(rustls::NamedGroup::X25519MLKEM768));
+    }
 }

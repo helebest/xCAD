@@ -1,8 +1,10 @@
 //! Dual-mode Enterprise IAM Single Sign-On (SSO) for standalone `XCAD_AUTH_MODE=bearer` deployments:
 //! - **Built-in OAuth2 / OIDC (`ssoMode = "oidc"`)**: Authorization Code + PKCE (`S256`),
 //!   stateless HMAC-SHA256 `state` (`SHA-256("xcad-sso-state-v1\0" || secret)`) bound to an
-//!   `HttpOnly; SameSite=Lax` nonce cookie, direct backchannel HTTP/HTTPS (`tokio-rustls` TLS 1.2+1.3
-//!   with `webpki-roots` + optional enterprise `XCAD_SSO_CA_CERT_PATH`), and pure `8+1` `Capability`
+//!   `HttpOnly; SameSite=Lax` nonce cookie, direct backchannel HTTP/HTTPS (`tokio-rustls` TLS 1.3
+//!   only — TLS 1.2 disabled — with `aws-lc-rs` hybrid `X25519MLKEM768` preferred first,
+//!   `webpki-roots` + optional enterprise `XCAD_SSO_CA_CERT_PATH`; IAM token and userinfo
+//!   endpoints must support TLS 1.3), and pure `8+1` `Capability`
 //!   claim/group mapping with anti-escalation default stripping.
 //! - **External SSO Bridge (`ssoMode = "external"`)**: Configured via `XCAD_SSO_LOGIN_URL` (+ optional
 //!   `XCAD_SSO_LOGOUT_URL`) and advertised via `GET /api/v1/embed/config`.
@@ -11,7 +13,7 @@ use crate::auth::{
     issue_bearer_token_v2, sanitize_display_name, sanitize_role_label, AuthMode, BearerV2Claims,
     Capability, CapabilitySet,
 };
-use crate::ssrf::{classify_ip, IpTier, ParsedHttpUrl};
+use crate::ssrf::{build_outbound_tls_config_with_roots, classify_ip, IpTier, ParsedHttpUrl};
 use crate::{
     extract_request_host, is_host_header_allowed, known_request_scheme, parse_host_header_strict,
     should_enforce_host_validation, ApiError, AppState,
@@ -34,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{Error as RustlsError, RootCertStore};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
@@ -876,7 +878,8 @@ pub(crate) async fn sso_callback_handler(
     .await
     {
         Ok(map) => map,
-        Err(_) => {
+        Err(err) => {
+            eprintln!("xcad-server SSO code exchange failed: {err}");
             let err_loc = format!("{return_base}#sso_error=exchange_failed");
             return redirect_response_with_cookie(&err_loc, Some(&clear_cookie));
         }
@@ -1128,16 +1131,26 @@ fn build_sso_tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<Tls
         }
     }
 
-    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[
-            &tokio_rustls::rustls::version::TLS13,
-            &tokio_rustls::rustls::version::TLS12,
-        ])
-        .map_err(|e| format!("failed configuring SSO TLS client: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let cfg = build_outbound_tls_config_with_roots(roots)
+        .map_err(|e| format!("failed configuring SSO TLS client: {e}"))?;
     Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+fn format_sso_tls_handshake_error(host: &str, err: &std::io::Error) -> String {
+    let is_cert_error = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<RustlsError>())
+        .is_some_and(|tls_err| matches!(tls_err, RustlsError::InvalidCertificate(_)));
+
+    if is_cert_error {
+        format!(
+            "TLS 1.3 handshake with '{host}' failed: {err} (verify the IAM server certificate chain or configure XCAD_SSO_CA_CERT_PATH for a private CA)"
+        )
+    } else {
+        format!(
+            "TLS 1.3 handshake with '{host}' failed: {err} (the IAM token/userinfo endpoint must support TLS 1.3; TLS 1.2 is disabled)"
+        )
+    }
 }
 
 async fn resolve_sso_target_addr(parsed: &ParsedHttpUrl) -> Result<SocketAddr, String> {
@@ -1170,9 +1183,9 @@ async fn resolve_sso_target_addr(parsed: &ParsedHttpUrl) -> Result<SocketAddr, S
     Ok(addrs[0])
 }
 
-/// Performs an outbound HTTP/1.1 (`http://` or `tokio-rustls` `https://`) request to a configured
-/// SSO IAM endpoint, permanently blocking Tier 1 cloud IMDS / link-local addresses.
-pub(crate) async fn sso_http_request(
+/// Performs an outbound HTTP/1.1 (`http://` or `tokio-rustls` TLS 1.3 `https://`) request to a
+/// configured SSO IAM endpoint, permanently blocking Tier 1 cloud IMDS / link-local addresses.
+pub async fn sso_http_request(
     method: &str,
     raw_url: &str,
     extra_headers: &[(&str, &str)],
@@ -1198,7 +1211,7 @@ pub(crate) async fn sso_http_request(
             let tls = connector
                 .connect(server_name, tcp)
                 .await
-                .map_err(|e| format!("TLS handshake with '{}' failed: {e}", parsed.host))?;
+                .map_err(|e| format_sso_tls_handshake_error(&parsed.host, &e))?;
             Box::pin(tls)
         } else {
             Box::pin(tcp)

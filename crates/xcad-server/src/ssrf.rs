@@ -648,11 +648,12 @@ pub async fn validate_notify_url(
     Ok((parsed, addrs))
 }
 
-/// Builds the outbound webhook rustls `ClientConfig` using `aws-lc-rs`, restricted strictly to
-/// TLS 1.3 (TLS 1.2 disabled) with hybrid post-quantum `X25519MLKEM768` preferred first.
-pub fn build_webhook_tls_config_with_roots(
+/// Builds the shared outbound HTTPS rustls `ClientConfig` using `aws-lc-rs`, restricted strictly
+/// to TLS 1.3 (TLS 1.2 disabled) with hybrid post-quantum `X25519MLKEM768` preferred first,
+/// followed by `[X25519, SECP256R1, SECP384R1]`.
+pub(crate) fn build_outbound_tls_config_with_roots(
     roots: RootCertStore,
-) -> Result<ClientConfig, SsrfError> {
+) -> Result<ClientConfig, String> {
     let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![
         tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
@@ -662,10 +663,17 @@ pub fn build_webhook_tls_config_with_roots(
     ];
     let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
-        .map_err(|e| SsrfError::DeliveryFailed(format!("failed configuring TLS 1.3 client: {e}")))?
+        .map_err(|e| format!("failed configuring TLS 1.3 client: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(cfg)
+}
+
+/// Builds the outbound webhook rustls `ClientConfig` using the shared outbound TLS 1.3 policy.
+pub fn build_webhook_tls_config_with_roots(
+    roots: RootCertStore,
+) -> Result<ClientConfig, SsrfError> {
+    build_outbound_tls_config_with_roots(roots).map_err(SsrfError::DeliveryFailed)
 }
 
 fn shared_tls_connector() -> Result<&'static TlsConnector, SsrfError> {
