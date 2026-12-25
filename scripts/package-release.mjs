@@ -3,7 +3,7 @@
  * Cross-platform self-contained release packager for xCAD.
  *
  * Usage:
- *   node scripts/package-release.mjs [--target host|windows-x64|linux-x64|linux-arm64|all] [--require-tag] [--skip-frontend] [--out-dir dist-release]
+ *   node scripts/package-release.mjs [--target host|windows-x64|linux-x64|linux-arm64|all] [--linux-builder auto|docker|host] [--require-tag] [--skip-frontend] [--out-dir dist-release]
  */
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';

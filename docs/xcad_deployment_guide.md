@@ -142,24 +142,26 @@ node scripts/bump-version.mjs --check --require-tag
 ```
 
 - **版本与 Git Tag 绑定**：若 `HEAD` 存在 `v*` Tag（或启用 `--require-tag`），去掉 `v` 前缀后的版本号必须与代码版本号完全一致，否则立即阻断构建。
-- **GitHub Release Tag 自动发版流水线**：向 GitHub 推送 `v<X.Y.Z>` Tag（如 `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`）会自动触发 `.github/workflows/release.yml`，在三台原生架构 Runner（`ubuntu-latest`、`ubuntu-24.04-arm`、`windows-latest`）上并行编译并通过独立冒烟探活后，将 `linux-x86_64`、`linux-arm64`、`windows-x86_64` 三份正式发行包、`amd64`/`arm64` 两份离线 Docker 部署包以及汇总 `SHA256SUMS.txt` 自动挂载到对应的 GitHub Release（全程不推送任何公共镜像仓库）。
+- **GitHub Release Tag 自动发版流水线**：向 GitHub 推送 `v<X.Y.Z>` Tag（如 `git tag -a v0.1.1 -m "Release v0.1.1" && git push origin v0.1.1`）会自动触发 `.github/workflows/release.yml`，在三台原生架构 Runner（`ubuntu-latest`、`ubuntu-24.04-arm`、`windows-latest`）上并行编译并通过独立冒烟探活后，将 `linux-x86_64`、`linux-arm64`、`windows-x86_64` 三份正式发行包、`amd64`/`arm64` 两份离线 Docker 部署包以及汇总 `SHA256SUMS.txt` 自动挂载到对应的 GitHub Release（全程不推送任何公共镜像仓库）。
 - **日常试打包溯源**：未打 Tag 的提交也可正常本地试打包，构建脚本会自动将精确 Commit SHA 写入 `BUILD_INFO.json` 与二进制编译期变量 `XCAD_GIT_SHA`。
-- **现场核验版本**：在目标服务器执行 `./xcad-server --version`（Windows 为 `.\xcad-server.exe --version`），输出格式示例：`xcad-server 0.1.0 (57998fc)`。
+- **现场核验版本**：在目标服务器执行 `./xcad-server --version`（Windows 为 `.\xcad-server.exe --version`），输出格式示例：`xcad-server 0.1.1 (39d5bf2)`。
 
 ### 2.2 构建跨平台正式发行包
 
 产物默认输出至 `dist-release/`（已在 `.gitignore` 中忽略）：
 
 ```bash
-# 仅构建当前宿主机平台正式包（无需 Docker，速度最快）
+# 构建当前宿主机平台正式包：
+# - Windows x64 或宿主机 glibc <= 2.28 的 Linux 无需 Docker 直接原生构建；
+# - 宿主机 glibc > 2.28 的 Linux（如 Ubuntu 22.04 / 24.04）默认自动通过 Docker Buildx (almalinux:8) 编译以保证 GLIBC <= 2.28 兼容基线
 pnpm release:package:host
 
 # 在 Windows x64 宿主机 + Docker Buildx 上一次性构建全部三端正式包（windows-x86_64、linux-x86_64、linux-arm64）
 # 在 Linux / macOS 宿主机上默认构建 Linux 双架构包（windows-x86_64 需在 Windows x64 宿主机上构建）
 pnpm release:package
 
-# 按需指定目标平台、跳过前端重复构建或启用正式发版 Tag 校验
-node scripts/package-release.mjs --target linux-x64 --require-tag
+# 按需指定目标平台、Linux 构建策略、跳过前端重复构建或启用正式发版 Tag 校验
+node scripts/package-release.mjs --target linux-x64 --linux-builder docker --require-tag
 node scripts/package-release.mjs --target linux-arm64 --skip-frontend
 node scripts/package-release.mjs --target windows-x64 --out-dir dist-release
 ```
@@ -169,6 +171,7 @@ node scripts/package-release.mjs --target windows-x64 --out-dir dist-release
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--target <target>` | `all` | 可选 `host`、`windows-x64`、`linux-x64`、`linux-arm64`、`all` |
+| `--linux-builder <mode>` | `auto` | Linux 二进制构建策略：`auto`（跨系统或宿主机 `glibc > 2.28` 时自动调用 Docker Buildx `almalinux:8` 构建；宿主机 `glibc <= 2.28` 时直连原生编译）、`docker`（强制走容器构建）、`host`（强制宿主机原生编译，产出仍须通过 ELF64 `GLIBC <= 2.28` 门禁） |
 | `--require-tag` | 关闭 | 启用正式发版校验（要求干净工作区与匹配的 `v<X.Y.Z>` Git Tag） |
 | `--skip-frontend` | 关闭 | 复用已有 `web-dist` 与 `XCadSDK.js` 产物，跳过重复 WASM / Vite 构建 |
 | `--out-dir <dir>` | `dist-release` | 自定义输出目录 |
@@ -192,8 +195,8 @@ node scripts/package-docker-offline.mjs --arch amd64 --require-tag
 ```
 
 产出示例：
-- `dist-release/xcad-docker-v0.1.0-amd64.tar.gz`
-- `dist-release/xcad-docker-v0.1.0-arm64.tar.gz`
+- `dist-release/xcad-docker-v0.1.1-amd64.tar.gz`
+- `dist-release/xcad-docker-v0.1.1-arm64.tar.gz`
 
 ### 2.4 `SHA256SUMS.txt` 完整性校验
 
@@ -207,7 +210,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ```powershell
 # Windows Server 校验
-Get-FileHash .\xcad-v0.1.0-windows-x86_64.zip -Algorithm SHA256
+Get-FileHash .\xcad-v0.1.1-windows-x86_64.zip -Algorithm SHA256
 # 对照 SHA256SUMS.txt 中对应文件的哈希值（不区分大小写）
 ```
 
@@ -215,16 +218,16 @@ Get-FileHash .\xcad-v0.1.0-windows-x86_64.zip -Algorithm SHA256
 
 ## 3. 方式一：正式发行包远程服务器部署（Linux & Windows Server）
 
-### 3.1 Linux 部署（`x86_64` / `arm64` `.tar.gz`，兼容 `glibc >= 2.28`）
+### 3.1 Linux 部署（`x86_64` / `arm64` `.tar.gz`，`v0.1.1+` 兼容 `glibc >= 2.28`）
 
-> **操作系统兼容基线**：Linux 裸机正式发行包（`x86_64` 与 `arm64`）统一基于 `glibc 2.28` 基线构建并通过 ELF `GLIBC <= 2.28` 符号门禁校验，仅链接标准 C 基础库（`libc` / `libm` / `libpthread` / `libdl` / `libgcc_s`），原生兼容 CentOS / RHEL / Rocky / AlmaLinux 8+、银河麒麟 Kylin V10、统信 UOS 20、openEuler 20.03+、Debian 10+ 及 Ubuntu 20.04 / 22.04 / 24.04+。
+> **操作系统兼容基线（自 `v0.1.1` 起）**：自 `v0.1.1` 及更高版本起，Linux 裸机正式发行包（`x86_64` 与 `arm64`）统一基于 `glibc 2.28` 基线构建并通过 ELF `GLIBC <= 2.28` 符号门禁校验，仅链接标准 C 基础库（`libc` / `libm` / `libpthread` / `libdl` / `libgcc_s`），原生兼容 CentOS / RHEL / Rocky / AlmaLinux 8+、银河麒麟 Kylin V10、统信 UOS 20、openEuler 20.03+、Debian 10+ 及 Ubuntu 20.04 / 22.04 / 24.04+（注：早期 `v0.1.0` Linux 裸机包需 `glibc >= 2.38`，在 `glibc 2.28` 发行版上请务必使用 `v0.1.1+`）。
 
 #### 步骤 1：解压至 `/opt/xcad` 并校验版本
 
 ```bash
 # 创建标准安装目录并解压（以 x86_64 为例；arm64 请替换文件名）
 sudo mkdir -p /opt/xcad
-sudo tar -xzf xcad-v0.1.0-linux-x86_64.tar.gz --strip-components=1 -C /opt/xcad
+sudo tar -xzf xcad-v0.1.1-linux-x86_64.tar.gz --strip-components=1 -C /opt/xcad
 cd /opt/xcad
 
 # 查看版本与 Git Commit SHA 溯源
@@ -298,7 +301,7 @@ sudo journalctl -u xcad -f -n 200
 ```powershell
 # 创建标准目录并解压（也可部署至 C:\opt\xcad）
 New-Item -ItemType Directory -Force -Path D:\xcad | Out-Null
-Expand-Archive -Path .\xcad-v0.1.0-windows-x86_64.zip -DestinationPath D:\xcad -Force
+Expand-Archive -Path .\xcad-v0.1.1-windows-x86_64.zip -DestinationPath D:\xcad -Force
 # 若解压后多了一层版本子目录，请将其内容移动至 D:\xcad 根目录
 
 Set-Location D:\xcad
@@ -394,9 +397,9 @@ sudo chown -R 10001:10001 /var/lib/xcad/data
 #### Linux 内网服务器
 
 ```bash
-# 1. 将 xcad-docker-v0.1.0-amd64.tar.gz 与 SHA256SUMS.txt 上传至服务器并解压
+# 1. 将 xcad-docker-v0.1.1-amd64.tar.gz 与 SHA256SUMS.txt 上传至服务器并解压
 sudo mkdir -p /opt/xcad-docker
-sudo tar -xzf xcad-docker-v0.1.0-amd64.tar.gz --strip-components=1 -C /opt/xcad-docker
+sudo tar -xzf xcad-docker-v0.1.1-amd64.tar.gz --strip-components=1 -C /opt/xcad-docker
 cd /opt/xcad-docker
 
 # 2. 一键完成 docker load、初始化 .env（预设离线镜像 Tag 与内网字面量 IP 直连）、启动 compose 与 healthy 轮询探活
@@ -411,7 +414,7 @@ docker compose logs -f --tail=100
 
 ```powershell
 New-Item -ItemType Directory -Force -Path D:\xcad-docker | Out-Null
-tar -xzf .\xcad-docker-v0.1.0-amd64.tar.gz --strip-components=1 -C D:\xcad-docker
+tar -xzf .\xcad-docker-v0.1.1-amd64.tar.gz --strip-components=1 -C D:\xcad-docker
 Set-Location D:\xcad-docker
 
 # 一键导入镜像、初始化 .env 并启动探活
