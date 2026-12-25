@@ -12,9 +12,10 @@
 use crate::dxf::encoding_from_dwgcodepage;
 use crate::ir::{
     CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop, CadLineweight,
-    CadPolylineVertex, CadTextStyle,
+    CadPolylineVertex, CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta,
 };
 use encoding_rs::Encoding;
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
 const MAX_STACK_DEPTH: usize = 64;
@@ -28,6 +29,32 @@ const MAX_OBLIQUE_RAD: f64 = 85.0 * PI / 180.0;
 pub struct ProxyGraphicsOutput {
     pub entities: Vec<CadEntity>,
     pub synthetic_styles: Vec<CadTextStyle>,
+    pub synthetic_style_meta: BTreeMap<String, CadTextStyleMeta>,
+    pub synthetic_style_font_flags: BTreeMap<String, CadTextStyleFontFlags>,
+}
+
+impl ProxyGraphicsOutput {
+    /// Idempotently merges synthesized text styles, GDI TrueType family metadata, and
+    /// bold/italic flags into `doc`.
+    pub fn register_styles_into_doc(&self, doc: &mut CadDocument) {
+        for st in &self.synthetic_styles {
+            if !doc
+                .styles
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&st.name))
+            {
+                doc.styles.push(st.clone());
+            }
+        }
+        for (key, meta) in &self.synthetic_style_meta {
+            doc.style_meta
+                .entry(key.clone())
+                .or_insert_with(|| meta.clone());
+        }
+        for (key, flags) in &self.synthetic_style_font_flags {
+            doc.style_font_flags.entry(key.clone()).or_insert(*flags);
+        }
+    }
 }
 
 /// Zero-allocation `$O(k)` header scan returning `true` iff `bytes` contains at least one
@@ -154,7 +181,7 @@ pub fn expand_custom_proxies_fallback(doc: &mut CadDocument) {
         header: doc.header.clone(),
         layers: doc.layers.clone(),
         linetypes: Vec::new(),
-        styles: Vec::new(),
+        styles: doc.styles.clone(),
         blocks: std::collections::BTreeMap::new(),
         layouts: Vec::new(),
         layer_table_order: doc.layer_table_order.clone(),
@@ -164,17 +191,19 @@ pub fn expand_custom_proxies_fallback(doc: &mut CadDocument) {
         layer_handle_names: std::collections::BTreeMap::new(),
         image_defs: std::collections::BTreeMap::new(),
         insert_spatial_filters: std::collections::BTreeMap::new(),
-        style_meta: std::collections::BTreeMap::new(),
+        style_meta: doc.style_meta.clone(),
         linetype_complex_elements: std::collections::BTreeMap::new(),
         polyline_vertex_widths: std::collections::BTreeMap::new(),
         layout_meta: std::collections::BTreeMap::new(),
-        style_font_flags: std::collections::BTreeMap::new(),
+        style_font_flags: doc.style_font_flags.clone(),
         mtext_line_spacing: std::collections::BTreeMap::new(),
         em_height_text_handles: std::collections::BTreeSet::new(),
         embedded_rasters: Vec::new(),
     };
 
     let mut new_styles: Vec<CadTextStyle> = Vec::new();
+    let mut new_style_meta: BTreeMap<String, CadTextStyleMeta> = BTreeMap::new();
+    let mut new_style_font_flags: BTreeMap<String, CadTextStyleFontFlags> = BTreeMap::new();
     let mut expand_vec = |entities: &mut Vec<CadEntity>| {
         if !entities
             .iter()
@@ -195,6 +224,12 @@ pub fn expand_custom_proxies_fallback(doc: &mut CadDocument) {
                     if !decoded.entities.is_empty() {
                         next.append(&mut decoded.entities);
                         new_styles.append(&mut decoded.synthetic_styles);
+                        for (k, v) in decoded.synthetic_style_meta {
+                            new_style_meta.entry(k).or_insert(v);
+                        }
+                        for (k, v) in decoded.synthetic_style_font_flags {
+                            new_style_font_flags.entry(k).or_insert(v);
+                        }
                         continue;
                     }
                 }
@@ -219,6 +254,12 @@ pub fn expand_custom_proxies_fallback(doc: &mut CadDocument) {
         {
             doc.styles.push(st);
         }
+    }
+    for (k, v) in new_style_meta {
+        doc.style_meta.entry(k).or_insert(v);
+    }
+    for (k, v) in new_style_font_flags {
+        doc.style_font_flags.entry(k).or_insert(v);
     }
 }
 
@@ -1319,9 +1360,15 @@ impl<'a> DecoderState<'a> {
         } else {
             0.0
         };
+        let style_fixed_h = out
+            .synthetic_style_meta
+            .get(&params.style_name.to_ascii_uppercase())
+            .map(|m| m.fixed_height)
+            .filter(|&h| h.is_finite() && h > 0.0)
+            .or_else(|| self.doc.style_fixed_height(params.style_name));
         let base_h = crate::ir::resolve_effective_local_text_height(
             params.height,
-            self.doc.style_fixed_height(params.style_name),
+            style_fixed_h,
             crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
         );
         let base_wf = if params.width_factor > 0.0 {
@@ -1395,11 +1442,13 @@ impl<'a> DecoderState<'a> {
         let mut font_file = String::new();
         let mut bigfont_file = String::new();
         let mut typeface = String::new();
+        let mut bold = false;
+        let mut italic = false;
 
         if is_unicode {
             if r.remaining() >= 16 {
-                let _bold = r.u32()?;
-                let _italic = r.u32()?;
+                bold = r.u32()? != 0;
+                italic = r.u32()? != 0;
                 let _charset = r.u32()?;
                 let _pitch_family = r.u32()?;
                 typeface = r.read_utf16_aligned_string().unwrap_or_default();
@@ -1442,14 +1491,46 @@ impl<'a> DecoderState<'a> {
         let eff_width_factor = x_scale * tracking;
         let oblique = normalize_oblique_rad(raw_oblique);
 
-        let eff_font = if !font_file.is_empty() {
-            font_file
-        } else {
-            typeface
-        };
+        let font_file_trimmed = font_file.trim();
+        let bigfont_trimmed = bigfont_file.trim();
+        let typeface_trimmed = typeface.trim();
+        let flags_only = font_file_trimmed.is_empty()
+            && bigfont_trimmed.is_empty()
+            && typeface_trimmed.is_empty()
+            && (bold || italic);
 
-        let style_name = if !eff_font.is_empty() || !bigfont_file.is_empty() {
-            let name = deterministic_proxy_style_name(&eff_font, &bigfont_file);
+        let style_name = if flags_only {
+            let std_style = self
+                .doc
+                .styles
+                .iter()
+                .rfind(|s| s.name.eq_ignore_ascii_case("Standard"));
+            let std_meta = self.doc.style_meta.get("STANDARD");
+            let eff_font = std_style.map(|s| s.font_file.trim()).unwrap_or("");
+            let eff_bigfont = std_style.map(|s| s.bigfont_file.trim()).unwrap_or("");
+            let eff_ttf = std_meta.map(|m| m.ttf_family.trim()).unwrap_or("");
+            let eff_fixed_h = std_meta.map(|m| m.fixed_height).unwrap_or(0.0);
+            let eff_wf = std_style
+                .map(|s| {
+                    if s.width_factor > 0.0 {
+                        s.width_factor
+                    } else {
+                        1.0
+                    }
+                })
+                .unwrap_or(1.0);
+            let eff_oblique = std_style.map(|s| s.oblique_rad).unwrap_or(0.0);
+
+            let name = deterministic_proxy_standard_style_name(
+                eff_font,
+                eff_bigfont,
+                eff_ttf,
+                eff_fixed_h,
+                eff_wf,
+                eff_oblique,
+                bold,
+                italic,
+            );
             if !out
                 .synthetic_styles
                 .iter()
@@ -1457,11 +1538,65 @@ impl<'a> DecoderState<'a> {
             {
                 out.synthetic_styles.push(CadTextStyle {
                     name: name.clone(),
-                    font_file: eff_font,
-                    bigfont_file,
+                    font_file: eff_font.to_string(),
+                    bigfont_file: eff_bigfont.to_string(),
+                    width_factor: eff_wf,
+                    oblique_rad: eff_oblique,
+                });
+            }
+            let key = name.to_ascii_uppercase();
+            if !eff_ttf.is_empty() || eff_fixed_h > 0.0 {
+                out.synthetic_style_meta
+                    .entry(key.clone())
+                    .or_insert_with(|| CadTextStyleMeta {
+                        fixed_height: eff_fixed_h,
+                        ttf_family: eff_ttf.to_string(),
+                    });
+            }
+            out.synthetic_style_font_flags
+                .entry(key)
+                .or_insert(CadTextStyleFontFlags { bold, italic });
+            name
+        } else if !font_file_trimmed.is_empty()
+            || !bigfont_trimmed.is_empty()
+            || !typeface_trimmed.is_empty()
+        {
+            let has_gdi_ttf = !typeface_trimmed.is_empty()
+                && bigfont_trimmed.is_empty()
+                && !font_file_trimmed.to_ascii_lowercase().ends_with(".shx");
+            let name = deterministic_proxy_style_name_with_face(
+                font_file_trimmed,
+                bigfont_trimmed,
+                typeface_trimmed,
+                bold,
+                italic,
+            );
+            if !out
+                .synthetic_styles
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&name))
+            {
+                out.synthetic_styles.push(CadTextStyle {
+                    name: name.clone(),
+                    font_file: font_file_trimmed.to_string(),
+                    bigfont_file: bigfont_trimmed.to_string(),
                     width_factor: 1.0,
                     oblique_rad: 0.0,
                 });
+            }
+            let key = name.to_ascii_uppercase();
+            if has_gdi_ttf {
+                out.synthetic_style_meta
+                    .entry(key.clone())
+                    .or_insert_with(|| CadTextStyleMeta {
+                        fixed_height: 0.0,
+                        ttf_family: typeface_trimmed.to_string(),
+                    });
+            }
+            if bold || italic {
+                out.synthetic_style_font_flags
+                    .entry(key)
+                    .or_insert(CadTextStyleFontFlags { bold, italic });
             }
             name
         } else {
@@ -2297,7 +2432,18 @@ struct CircularArcParams {
     arc_type: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn deterministic_proxy_style_name(font_file: &str, bigfont_file: &str) -> String {
+    deterministic_proxy_style_name_with_face(font_file, bigfont_file, "", false, false)
+}
+
+fn deterministic_proxy_style_name_with_face(
+    font_file: &str,
+    bigfont_file: &str,
+    typeface: &str,
+    bold: bool,
+    italic: bool,
+) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in font_file.trim().as_bytes() {
         hash ^= u64::from(b.to_ascii_lowercase());
@@ -2309,7 +2455,62 @@ fn deterministic_proxy_style_name(font_file: &str, bigfont_file: &str) -> String
         hash ^= u64::from(b.to_ascii_lowercase());
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    let tf = typeface.trim();
+    if !tf.is_empty() || bold || italic {
+        hash ^= 0xFE;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for b in tf.as_bytes() {
+            hash ^= u64::from(b.to_ascii_lowercase());
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xFD;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let flags = u64::from(bold) | (u64::from(italic) << 1);
+        hash ^= flags;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     format!("__xcad_proxy_style_{hash:016x}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deterministic_proxy_standard_style_name(
+    font_file: &str,
+    bigfont_file: &str,
+    typeface: &str,
+    fixed_height: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    bold: bool,
+    italic: bool,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix_u8 = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_u64 = |h: &mut u64, v: u64| {
+        for b in v.to_le_bytes() {
+            mix_u8(h, b);
+        }
+    };
+    for b in font_file.trim().as_bytes() {
+        mix_u8(&mut hash, b.to_ascii_lowercase());
+    }
+    mix_u8(&mut hash, 0xFF);
+    for b in bigfont_file.trim().as_bytes() {
+        mix_u8(&mut hash, b.to_ascii_lowercase());
+    }
+    mix_u8(&mut hash, 0xFE);
+    for b in typeface.trim().as_bytes() {
+        mix_u8(&mut hash, b.to_ascii_lowercase());
+    }
+    mix_u8(&mut hash, 0xFD);
+    mix_u64(&mut hash, fixed_height.to_bits());
+    mix_u64(&mut hash, width_factor.to_bits());
+    mix_u64(&mut hash, oblique_rad.to_bits());
+    let flags = u8::from(bold) | (u8::from(italic) << 1);
+    mix_u8(&mut hash, flags);
+    format!("__xcad_proxy_std_style_{hash:016x}")
 }
 
 fn tessellate_ocs_polyline_bulges(verts: &[CadPolylineVertex], closed: bool) -> Vec<[f64; 2]> {

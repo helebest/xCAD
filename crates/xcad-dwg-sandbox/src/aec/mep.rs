@@ -12,9 +12,10 @@ use crate::aec::cipher::{
 use crate::aec::class_registry::AecClassKind;
 use crate::ir::{
     CadColor, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon, CadEntityKind,
-    CadPolylineVertex, CadTextStyle,
+    CadPolylineVertex, CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta,
 };
 use crate::proxy_graphics::ProxyGraphicsDecoder;
+use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// Kind of MEP linear segment for R-Tree crossing classification and tie-breaking.
@@ -101,6 +102,8 @@ pub enum MepParsedItem {
     Entities {
         entities: Vec<CadEntity>,
         synthetic_styles: Vec<CadTextStyle>,
+        synthetic_style_meta: BTreeMap<String, CadTextStyleMeta>,
+        synthetic_style_font_flags: BTreeMap<String, CadTextStyleFontFlags>,
         used_proxy_fallback: bool,
     },
     Segment(Box<MepSegmentDescriptor>),
@@ -129,6 +132,8 @@ pub fn parse_mep_entity(
             return Ok(MepParsedItem::Entities {
                 entities: decoded.entities,
                 synthetic_styles: decoded.synthetic_styles,
+                synthetic_style_meta: decoded.synthetic_style_meta,
+                synthetic_style_font_flags: decoded.synthetic_style_font_flags,
                 used_proxy_fallback: true,
             });
         }
@@ -146,6 +151,8 @@ pub fn parse_mep_entity(
             parse_fitting(kind, raw, &header, common).map(|entities| MepParsedItem::Entities {
                 entities,
                 synthetic_styles: Vec::new(),
+                synthetic_style_meta: BTreeMap::new(),
+                synthetic_style_font_flags: BTreeMap::new(),
                 used_proxy_fallback: false,
             })
         }
@@ -155,6 +162,8 @@ pub fn parse_mep_entity(
             parse_pipe_fitting(raw, &header, common).map(|entities| MepParsedItem::Entities {
                 entities,
                 synthetic_styles: Vec::new(),
+                synthetic_style_meta: BTreeMap::new(),
+                synthetic_style_font_flags: BTreeMap::new(),
                 used_proxy_fallback: false,
             })
         }
@@ -167,6 +176,8 @@ pub fn parse_mep_entity(
             parse_efitting(raw, &header, common).map(|entities| MepParsedItem::Entities {
                 entities,
                 synthetic_styles: Vec::new(),
+                synthetic_style_meta: BTreeMap::new(),
+                synthetic_style_font_flags: BTreeMap::new(),
                 used_proxy_fallback: false,
             })
         }
@@ -196,22 +207,27 @@ fn validate_mep_parsed_item(item: &MepParsedItem) -> Result<(), AecError> {
 
 /// Immediately materializes an `MepParsedItem` without crossing splits.
 #[must_use]
-pub fn materialize_mep_standalone(
-    item: &MepParsedItem,
-) -> (Vec<CadEntity>, Vec<CadTextStyle>, bool) {
+pub fn materialize_mep_standalone(item: &MepParsedItem) -> crate::aec::AecExpandOutput {
     match item {
         MepParsedItem::Entities {
             entities,
             synthetic_styles,
+            synthetic_style_meta,
+            synthetic_style_font_flags,
             used_proxy_fallback,
-        } => (
-            entities.clone(),
-            synthetic_styles.clone(),
-            *used_proxy_fallback,
-        ),
+        } => crate::aec::AecExpandOutput {
+            entities: entities.clone(),
+            synthetic_styles: synthetic_styles.clone(),
+            synthetic_style_meta: synthetic_style_meta.clone(),
+            synthetic_style_font_flags: synthetic_style_font_flags.clone(),
+            used_proxy_fallback: *used_proxy_fallback,
+        },
         MepParsedItem::Segment(seg) => {
-            let (ents, _needs_hidden) = emit_mep_segment_geometry(seg, &[]);
-            (ents, Vec::new(), false)
+            let (entities, _needs_hidden) = emit_mep_segment_geometry(seg, &[]);
+            crate::aec::AecExpandOutput {
+                entities,
+                ..crate::aec::AecExpandOutput::default()
+            }
         }
     }
 }
@@ -697,6 +713,8 @@ fn parse_pipe(
         return Ok(MepParsedItem::Entities {
             entities: ents,
             synthetic_styles: Vec::new(),
+            synthetic_style_meta: BTreeMap::new(),
+            synthetic_style_font_flags: BTreeMap::new(),
             used_proxy_fallback: false,
         });
     }
@@ -949,6 +967,8 @@ fn try_validated_proxy_fallback(
             return Some(MepParsedItem::Entities {
                 entities: decoded.entities,
                 synthetic_styles: decoded.synthetic_styles,
+                synthetic_style_meta: decoded.synthetic_style_meta,
+                synthetic_style_font_flags: decoded.synthetic_style_font_flags,
                 used_proxy_fallback: true,
             });
         }
@@ -1033,6 +1053,8 @@ fn parse_pipe_valve(
                     },
                 }],
                 synthetic_styles: Vec::new(),
+                synthetic_style_meta: BTreeMap::new(),
+                synthetic_style_font_flags: BTreeMap::new(),
                 used_proxy_fallback: false,
             });
         }
@@ -1078,6 +1100,8 @@ fn parse_pipe_valve(
     Ok(MepParsedItem::Entities {
         entities: out,
         synthetic_styles: Vec::new(),
+        synthetic_style_meta: BTreeMap::new(),
+        synthetic_style_font_flags: BTreeMap::new(),
         used_proxy_fallback: false,
     })
 }
@@ -1150,6 +1174,8 @@ fn parse_equipment(
                         },
                     }],
                     synthetic_styles: Vec::new(),
+                    synthetic_style_meta: BTreeMap::new(),
+                    synthetic_style_font_flags: BTreeMap::new(),
                     used_proxy_fallback: false,
                 });
             }
@@ -1189,6 +1215,8 @@ fn parse_equipment(
             ),
         ],
         synthetic_styles: Vec::new(),
+        synthetic_style_meta: BTreeMap::new(),
+        synthetic_style_font_flags: BTreeMap::new(),
         used_proxy_fallback: false,
     })
 }

@@ -50,6 +50,7 @@ pub use sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC
 pub use text_codes::{
     decode_mtext, decode_single_line_text, decode_single_line_text_for_font,
     decode_unicode_and_mif_escapes, is_cjk_char, is_engineering_rebar_font, is_truetype_font_style,
+    lookup_builtin_family_ascii_advance_norm, lookup_builtin_raw_family_ascii_advance_norm,
     map_percent_numeric_code, wrap_mtext_block, wrap_mtext_block_with_measure, DecodedTextBlock,
     DecodedTextSpan, InlineStyle, ParagraphFormatting, ResolvedParagraphFormatting, StackStyle,
     REBAR_ALT_PUA_BASE, REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR,

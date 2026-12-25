@@ -9390,3 +9390,314 @@ fn micro_scale_aligned_text_shrink_floors_at_min_height_instead_of_jumping_to_fa
         "micro-scale Aligned shrink must stay ~100 mm (never jump to 2.5e14), got {world_h:.2} ext={ext:?}"
     );
 }
+
+#[test]
+fn proxy_text2_unicode_five_part_mixed_cjk_light_alignment_zero_overlap_and_zero_fake_gap() {
+    use xcad_dwg_sandbox::{expand_document_custom_entities, CadCustomEntity};
+
+    fn push_utf16_aligned(buf: &mut Vec<u8>, s: &str) {
+        let mut units: Vec<u16> = s.encode_utf16().collect();
+        units.push(0);
+        for u in &units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    let height = 18_578.323_79_f64;
+    let x_scale = 0.6_f64;
+    let typeface = "Microsoft YaHei Light";
+    let parts: [(&str, f64); 5] = [
+        ("6F(", -212_957.751),
+        ("\u{9152}\u{5E97}", -192_873.012),
+        ("A)/6F(", -163_397.164),
+        ("\u{9152}\u{5E97}", -122_983.013),
+        ("B)", -93_507.165),
+    ];
+
+    let mut body = Vec::new();
+    for &(msg, x0) in &parts {
+        let mut payload = Vec::new();
+        for v in [x0, 0.0, 0.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 1.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1.0f64, 0.0, 0.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        push_utf16_aligned(&mut payload, msg);
+        payload.extend_from_slice(&(-1i32).to_le_bytes()); // char_len
+        payload.extend_from_slice(&0u32.to_le_bytes()); // raw_flag
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.extend_from_slice(&x_scale.to_le_bytes());
+        payload.extend_from_slice(&0.0f64.to_le_bytes()); // oblique
+        payload.extend_from_slice(&1.0f64.to_le_bytes()); // tracking
+        for _ in 0..5 {
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        payload.extend_from_slice(&0u32.to_le_bytes()); // bold = false
+        payload.extend_from_slice(&0u32.to_le_bytes()); // italic = false
+        payload.extend_from_slice(&134u32.to_le_bytes()); // charset
+        payload.extend_from_slice(&0u32.to_le_bytes()); // pitch_family
+        push_utf16_aligned(&mut payload, typeface);
+        push_utf16_aligned(&mut payload, ""); // font_file = ""
+        push_utf16_aligned(&mut payload, ""); // bigfont_file = ""
+
+        let rec_size = (8 + payload.len()) as u32;
+        body.extend_from_slice(&rec_size.to_le_bytes());
+        body.extend_from_slice(&0x26i32.to_le_bytes());
+        body.extend_from_slice(&payload);
+    }
+    let mut stream = Vec::with_capacity(8 + body.len());
+    stream.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+    stream.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&body);
+
+    let mut doc = CadDocument::new("dwg");
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            7001,
+            CadEntityKind::CustomProxy(CadCustomEntity {
+                dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                proxy_graphics: stream,
+                ..CadCustomEntity::default()
+            }),
+        )],
+    });
+
+    expand_document_custom_entities(&mut doc);
+    let layouts = vectorize_document(&doc).expect("vectorize 5-part proxy text");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+
+    // 1. 100% TXT0 routing: 0 LIN0 SHX strokes, exactly 5 TXT0 runs using "Microsoft YaHei Light".
+    assert_eq!(
+        scene.lines.len(),
+        0,
+        "all 5 Microsoft YaHei Light proxy sub-records must route 100% to TXT0 with 0 LIN0 SHX strokes"
+    );
+    assert_eq!(
+        scene.texts.len(),
+        5,
+        "expected 5 TXT0 runs, got {}",
+        scene.texts.len()
+    );
+
+    let ox = scene.head.origin_f64[0];
+    let expected_em_h = height * (2048.0 / 1549.0);
+    let mut spans: Vec<(String, f64, f64)> = Vec::with_capacity(5);
+    for run in &scene.texts {
+        let text = std::str::from_utf8(
+            &scene.strings[run.text_off as usize..(run.text_off + run.text_len) as usize],
+        )
+        .expect("valid UTF-8 text")
+        .to_string();
+        let font_name = std::str::from_utf8(
+            &scene.strings[run.font_off as usize..(run.font_off + run.font_len) as usize],
+        )
+        .expect("valid UTF-8 font_name");
+        assert_eq!(
+            font_name, "Microsoft YaHei Light",
+            "TXT0 font_name for {text:?} must preserve 'Microsoft YaHei Light'"
+        );
+        let bv_len = f64::from(run.basis_v[0]).hypot(f64::from(run.basis_v[1]));
+        assert!(
+            ((bv_len - expected_em_h) / expected_em_h).abs() < 0.002,
+            "TXT0 |basis_v| for {text:?} must use 2048/1549 cap-height ratio ({expected_em_h:.2}), got {bv_len:.2}"
+        );
+        let ent = &scene.entities[run.entity_idx as usize];
+        let x_left = ox + f64::from(ent.bbox_rte[0]);
+        let x_right = ox + f64::from(ent.bbox_rte[2]);
+        spans.push((text, x_left, x_right));
+    }
+    spans.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    // 2. Every sub-record boundary residual < 0.5% of height:
+    //    - zero overlap between '(' and '\u{9152}' (sub[0]->sub[1] and sub[2]->sub[3])
+    //    - zero fake space gap between '\u{9152}\u{5E97}' and "A)"/"B)" (sub[1]->sub[2] and sub[3]->sub[4])
+    for i in 0..4 {
+        let (ref left_txt, left_x0, left_x1) = spans[i];
+        let (ref right_txt, right_x0, _) = spans[i + 1];
+        assert_eq!(left_txt, parts[i].0);
+        assert_eq!(right_txt, parts[i + 1].0);
+        assert!(
+            (left_x0 - parts[i].1).abs() < 1.0,
+            "sub[{i}] start X drifted: got {left_x0:.3}, expected {:.3}",
+            parts[i].1
+        );
+        let boundary_err = (left_x1 - right_x0).abs();
+        let rel_err = boundary_err / height;
+        assert!(
+            rel_err < 0.005,
+            "sub[{i}] ({left_txt:?}, right={left_x1:.3}) -> sub[{}] ({right_txt:?}, left={right_x0:.3}): boundary error {boundary_err:.3} ({:.3}% of height) exceeds 0.5%",
+            i + 1,
+            rel_err * 100.0
+        );
+    }
+}
+
+#[test]
+fn direct_vectorize_document_stamps_head_encoder_v13_and_applies_lazy_proxy_style_overlay() {
+    use xcad_core::TEXT_DECOR_BOLD;
+    use xcad_dwg_sandbox::CadCustomEntity;
+
+    fn push_utf16_aligned(buf: &mut Vec<u8>, s: &str) {
+        let mut units: Vec<u16> = s.encode_utf16().collect();
+        units.push(0);
+        for u in &units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    let records: &[(&str, f64, f64, f64, &str, &str, bool)] = &[
+        ("6F(", 0.0, 100.0, 0.6, "Microsoft YaHei Light", "", false),
+        ("STD-BOLD", 500.0, 0.0, 1.0, "", "", true),
+    ];
+
+    let mut body = Vec::new();
+    for &(msg, x0, height, x_scale, typeface, font_file, bold) in records {
+        let mut payload = Vec::new();
+        for v in [x0, 0.0, 0.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 1.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1.0f64, 0.0, 0.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        push_utf16_aligned(&mut payload, msg);
+        payload.extend_from_slice(&(-1i32).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.extend_from_slice(&x_scale.to_le_bytes());
+        payload.extend_from_slice(&0.0f64.to_le_bytes());
+        payload.extend_from_slice(&1.0f64.to_le_bytes());
+        for _ in 0..5 {
+            payload.extend_from_slice(&0u32.to_le_bytes());
+        }
+        payload.extend_from_slice(&(u32::from(bold)).to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes()); // italic = false
+        payload.extend_from_slice(&134u32.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        push_utf16_aligned(&mut payload, typeface);
+        push_utf16_aligned(&mut payload, font_file);
+        push_utf16_aligned(&mut payload, "");
+
+        let rec_size = (8 + payload.len()) as u32;
+        body.extend_from_slice(&rec_size.to_le_bytes());
+        body.extend_from_slice(&0x26i32.to_le_bytes());
+        body.extend_from_slice(&payload);
+    }
+    let mut stream = Vec::with_capacity(8 + body.len());
+    stream.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+    stream.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&body);
+
+    let mut doc = CadDocument::new("dwg");
+    doc.styles
+        .retain(|s| !s.name.eq_ignore_ascii_case("Standard"));
+    doc.styles.push(CadTextStyle {
+        name: "Standard".to_string(),
+        font_file: "msyh.ttc".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "STANDARD".to_string(),
+        CadTextStyleMeta {
+            fixed_height: 50.0,
+            ttf_family: "Microsoft YaHei".to_string(),
+        },
+    );
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            7002,
+            CadEntityKind::CustomProxy(CadCustomEntity {
+                dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                proxy_graphics: stream,
+                ..CadCustomEntity::default()
+            }),
+        )],
+    });
+
+    // Deliberately skip `expand_document_custom_entities` to exercise the lazy vectorizer fallback!
+    let layouts = vectorize_document(&doc).expect("direct vectorize_document must succeed");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+
+    // 1. Atomic HEAD.encoder_version() == 13 when hosted server passes encoder_version.
+    let stamped_bundle = xcad_vectorizer::vectorize_single_layout_bundle_with_encoder_version(
+        &doc,
+        0,
+        &xcad_vectorizer::VectorizeOptions::default(),
+        xcad_vectorizer::STANDALONE_DEFAULT_ENCODER_VERSION,
+    )
+    .expect("stamped bundle must succeed");
+    let (_, stamped_scene, _) =
+        XcfScene::decode_with_analytic(&stamped_bundle.primary_xcf_raw_bytes).unwrap();
+    assert_eq!(
+        stamped_scene.head.encoder_version(),
+        xcad_vectorizer::STANDALONE_DEFAULT_ENCODER_VERSION,
+        "hosted vectorized XCF1 HEAD must atomically stamp encoder_version == 13"
+    );
+
+    // 2. Both lazy proxy sub-records must route 100% to TXT0 with 0 LIN0 SHX strokes.
+    assert_eq!(
+        scene.lines.len(),
+        0,
+        "lazy CustomProxy fallback must overlay synthetic TrueType styles (0 LIN0 strokes)"
+    );
+    assert_eq!(scene.texts.len(), 2);
+
+    let mut seen_light = false;
+    let mut seen_std_bold = false;
+    for run in &scene.texts {
+        let text = std::str::from_utf8(
+            &scene.strings[run.text_off as usize..(run.text_off + run.text_len) as usize],
+        )
+        .unwrap();
+        let font_name = std::str::from_utf8(
+            &scene.strings[run.font_off as usize..(run.font_off + run.font_len) as usize],
+        )
+        .unwrap();
+        let bv_len = f64::from(run.basis_v[0]).hypot(f64::from(run.basis_v[1]));
+        match text {
+            "6F(" => {
+                assert_eq!(font_name, "Microsoft YaHei Light");
+                assert!((bv_len - 100.0 * (2048.0 / 1549.0)).abs() < 0.25);
+                assert_eq!(run.decor_flags & TEXT_DECOR_BOLD, 0);
+                seen_light = true;
+            }
+            "STD-BOLD" => {
+                assert_eq!(font_name, "Microsoft YaHei");
+                assert!(
+                    (bv_len - 50.0 * (2048.0 / 1549.0)).abs() < 0.25,
+                    "flags-only lazy proxy must inherit Standard.fixed_height=50.0, got |basis_v|={bv_len:.3}"
+                );
+                assert_ne!(
+                    run.decor_flags & TEXT_DECOR_BOLD,
+                    0,
+                    "flags-only lazy proxy must preserve TEXT_DECOR_BOLD"
+                );
+                seen_std_bold = true;
+            }
+            other => panic!("unexpected TXT0 text: {other:?}"),
+        }
+    }
+    assert!(seen_light && seen_std_bold);
+}

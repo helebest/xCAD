@@ -835,6 +835,46 @@ export class XCadViewer {
     }
   }
 
+  private _prepareSnapQuery(
+    worldX: number,
+    worldY: number,
+    options: { sceneKey?: string; radiusWorld?: number; lockedViewportId?: number | null },
+  ): {
+    _record: ViewerSceneRecord;
+    _snap: WasmSnapScene;
+    _ox: number;
+    _oy: number;
+    _rx: number;
+    _ry: number;
+    _radius: number;
+    _bitset: Uint32Array;
+    _lockedVpt: number;
+  } | null {
+    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
+    if (!record) return null;
+    const snap = this._ensureRecordSnapScene(record);
+    if (!snap) return null;
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
+    return {
+      _record: record,
+      _snap: snap,
+      _ox: ox,
+      _oy: oy,
+      _rx: worldX - ox,
+      _ry: worldY - oy,
+      _radius:
+        options.radiusWorld !== undefined
+          ? options.radiusWorld
+          : this._snapAperturePx / Math.max(1e-9, record._camera.scale),
+      _bitset: this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset,
+      _lockedVpt:
+        options.lockedViewportId !== undefined && options.lockedViewportId !== null
+          ? options.lockedViewportId
+          : -1,
+    };
+  }
+
   /**
    * Synchronous 7-level OSnap query in world (WCS) coordinates against the main-thread `WasmSnapScene`.
    * Respects `snapEnabled` (`F3`) unless `options.ignoreEnabledFlag` is true.
@@ -849,46 +889,27 @@ export class XCadViewer {
       this._options.onSnapResult?.(null);
       return null;
     }
-    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
-    if (!record) {
-      this._options.onSnapResult?.(null);
-      return null;
-    }
-    const snap = this._ensureRecordSnapScene(record);
-    if (!snap) {
+    const q = this._prepareSnapQuery(worldX, worldY, options);
+    if (!q) {
       this._options.onSnapResult?.(null);
       return null;
     }
 
-    const ox = record._camera.originX;
-    const oy = record._camera.originY;
-    const cursorRteX = worldX - ox;
-    const cursorRteY = worldY - oy;
-    const radiusRte =
-      options.radiusWorld !== undefined
-        ? options.radiusWorld
-        : this._snapAperturePx / Math.max(1e-9, record._camera.scale);
     const mask = (options.maskOverride ?? this._snapMask) & SNAP_MASK_ALL;
     const hasBase = options.basePointWorld !== undefined && options.basePointWorld !== null;
-    const baseRteX = hasBase ? options.basePointWorld!.x - ox : 0;
-    const baseRteY = hasBase ? options.basePointWorld!.y - oy : 0;
-    const layerBitset =
-      this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset;
-    const lockedVpt =
-      options.lockedViewportId !== undefined && options.lockedViewportId !== null
-        ? options.lockedViewportId
-        : -1;
+    const baseRteX = hasBase ? options.basePointWorld!.x - q._ox : 0;
+    const baseRteY = hasBase ? options.basePointWorld!.y - q._oy : 0;
 
-    const raw = snap.query_snap(
-      cursorRteX,
-      cursorRteY,
-      radiusRte,
+    const raw = q._snap.query_snap(
+      q._rx,
+      q._ry,
+      q._radius,
       mask,
       hasBase,
       baseRteX,
       baseRteY,
-      layerBitset,
-      lockedVpt,
+      q._bitset,
+      q._lockedVpt,
     );
     if (raw.length < 8) {
       this._options.onSnapResult?.(null);
@@ -898,8 +919,8 @@ export class XCadViewer {
     const rteY = raw[1]!;
     const kindCode = Math.round(raw[2]!);
     const hit: SnapQueryResult = {
-      x: rteX + ox,
-      y: rteY + oy,
+      x: rteX + q._ox,
+      y: rteY + q._oy,
       rteX,
       rteY,
       kind: snapKindCodeToName(kindCode),
@@ -935,27 +956,12 @@ export class XCadViewer {
     options: PickPrimitiveOptions = {},
   ): PickPrimitiveResult | null {
     this._assertActive();
-    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
-    if (!record) return null;
-    const snap = this._ensureRecordSnapScene(record);
-    if (!snap) return null;
+    const q = this._prepareSnapQuery(worldX, worldY, options);
+    if (!q) return null;
+    const ox = q._ox;
+    const oy = q._oy;
 
-    const ox = record._camera.originX;
-    const oy = record._camera.originY;
-    const cursorRteX = worldX - ox;
-    const cursorRteY = worldY - oy;
-    const radiusRte =
-      options.radiusWorld !== undefined
-        ? options.radiusWorld
-        : this._snapAperturePx / Math.max(1e-9, record._camera.scale);
-    const layerBitset =
-      this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset;
-    const lockedVpt =
-      options.lockedViewportId !== undefined && options.lockedViewportId !== null
-        ? options.lockedViewportId
-        : -1;
-
-    const raw = snap.query_pick_primitive(cursorRteX, cursorRteY, radiusRte, layerBitset, lockedVpt);
+    const raw = q._snap.query_pick_primitive(q._rx, q._ry, q._radius, q._bitset, q._lockedVpt);
     if (raw.length < 15) return null;
 
     const kindCode = Math.round(raw[0]!);
@@ -1108,7 +1114,7 @@ export class XCadViewer {
     space: MeasureSpaceDescriptor,
     rteX: number,
     rteY: number,
-  ): { true2: [number, number]; wcs3: [number, number, number] } {
+  ): { _true2: [number, number]; _wcs3: [number, number, number] } {
     const ox = record._camera.originX;
     const oy = record._camera.originY;
     const snap = this._ensureRecordSnapScene(record);
@@ -1120,14 +1126,39 @@ export class XCadViewer {
       );
       if (raw.length >= 5) {
         return {
-          true2: [raw[0]!, raw[1]!],
-          wcs3: [raw[2]!, raw[3]!, raw[4]!],
+          _true2: [raw[0]!, raw[1]!],
+          _wcs3: [raw[2]!, raw[3]!, raw[4]!],
         };
       }
     }
     return {
-      true2: [ox + rteX, oy + rteY],
-      wcs3: [ox + rteX, oy + rteY, 0],
+      _true2: [ox + rteX, oy + rteY],
+      _wcs3: [ox + rteX, oy + rteY, 0],
+    };
+  }
+
+  private _prepareMeasureContext(
+    anchor: { x: number; y: number },
+    space: MeasureSpaceDescriptor | undefined,
+    sceneKey: string,
+  ): {
+    _space: MeasureSpaceDescriptor;
+    _ox: number;
+    _oy: number;
+    _unproj: (p: { x: number; y: number }) => [number, number];
+  } {
+    const record = this._sceneRecords.get(sceneKey);
+    const _space = space ?? this.resolveMeasureSpaceAtWorld(anchor.x, anchor.y, null, sceneKey);
+    const _ox = record?._camera.originX ?? 0;
+    const _oy = record?._camera.originY ?? 0;
+    return {
+      _space,
+      _ox,
+      _oy,
+      _unproj: (p) =>
+        record
+          ? this._unprojectRteWithRecord(record, _space, p.x - _ox, p.y - _oy)._true2
+          : [p.x, p.y],
     };
   }
 
@@ -1303,7 +1334,7 @@ export class XCadViewer {
     }
     const rteX = worldX - record._camera.originX;
     const rteY = worldY - record._camera.originY;
-    const { wcs3 } = this._unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
+    const { _wcs3: wcs3 } = this._unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
     return {
       kind: 'coordinate',
       space: resolvedSpace,
@@ -1323,19 +1354,15 @@ export class XCadViewer {
     sceneKey = this._activeSceneKey,
   ): Omit<LengthMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
     this._assertActive();
-    const record = this._sceneRecords.get(sceneKey);
-    const resolvedSpace =
-      space ?? this.resolveMeasureSpaceAtWorld(p0World.x, p0World.y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      p0World,
+      space,
+      sceneKey,
+    );
     const p0Rte: [number, number] = [p0World.x - ox, p0World.y - oy];
     const p1Rte: [number, number] = [p1World.x - ox, p1World.y - oy];
-    const p0True = record
-      ? this._unprojectRteWithRecord(record, resolvedSpace, p0Rte[0], p0Rte[1]).true2
-      : ([p0World.x, p0World.y] as [number, number]);
-    const p1True = record
-      ? this._unprojectRteWithRecord(record, resolvedSpace, p1Rte[0], p1Rte[1]).true2
-      : ([p1World.x, p1World.y] as [number, number]);
+    const p0True = unproj(p0World);
+    const p1True = unproj(p1World);
     const dx = p1True[0] - p0True[0];
     const dy = p1True[1] - p0True[1];
     const length = Math.hypot(dx, dy);
@@ -1363,22 +1390,16 @@ export class XCadViewer {
     sceneKey = this._activeSceneKey,
   ): Omit<PolylineMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
     this._assertActive();
-    const record = this._sceneRecords.get(sceneKey);
-    const first = pointsWorld[0] ?? { x: 0, y: 0 };
-    const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(first.x, first.y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      pointsWorld[0] ?? { x: 0, y: 0 },
+      space,
+      sceneKey,
+    );
     const pointsRte: [number, number][] = [];
     const pointsTrue: [number, number][] = [];
     for (const p of pointsWorld) {
-      const rx = p.x - ox;
-      const ry = p.y - oy;
-      pointsRte.push([rx, ry]);
-      pointsTrue.push(
-        record
-          ? this._unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
-          : [p.x, p.y],
-      );
+      pointsRte.push([p.x - ox, p.y - oy]);
+      pointsTrue.push(unproj(p));
     }
     const rawSegmentLengths: number[] = [];
     let rawTotalLength = 0;
@@ -1410,27 +1431,13 @@ export class XCadViewer {
     options: PickPrimitiveOptions = {},
   ): Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
     this._assertActive();
-    const sceneKey = options.sceneKey ?? this._activeSceneKey;
-    const record = this._sceneRecords.get(sceneKey);
-    if (!record) return null;
-    const snap = this._ensureRecordSnapScene(record);
-    if (!snap) return null;
-    const ox = record._camera.originX;
-    const oy = record._camera.originY;
-    const radiusRte =
-      options.radiusWorld !== undefined
-        ? options.radiusWorld
-        : this._snapAperturePx / Math.max(1e-9, record._camera.scale);
-    const layerBitset =
-      this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset;
-    const lockedVpt =
-      options.lockedViewportId !== undefined && options.lockedViewportId !== null
-        ? options.lockedViewportId
-        : -1;
-    const raw = snap.measure_scene_op(
+    const q = this._prepareSnapQuery(worldX, worldY, options);
+    if (!q) return null;
+    const record = q._record;
+    const raw = q._snap.measure_scene_op(
       MEASURE_SCENE_OP_PICK_RING,
-      new Float64Array([worldX - ox, worldY - oy, radiusRte, lockedVpt]),
-      layerBitset,
+      new Float64Array([q._rx, q._ry, q._radius, q._lockedVpt]),
+      q._bitset,
     );
     if (raw.length < 15) return null;
 
@@ -1479,11 +1486,11 @@ export class XCadViewer {
   ): Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
     this._assertActive();
     if (pointsWorld.length < 3 || pointsWorld.length > 256) return null;
-    const record = this._sceneRecords.get(sceneKey);
-    const first = pointsWorld[0]!;
-    const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(first.x, first.y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      pointsWorld[0]!,
+      space,
+      sceneKey,
+    );
     const pointsRte: [number, number][] = [];
     const flatTrue = new Float64Array(pointsWorld.length * 2);
     let minX = Infinity;
@@ -1503,9 +1510,7 @@ export class XCadViewer {
       if (ry > maxY) maxY = ry;
       cx += rx / pointsWorld.length;
       cy += ry / pointsWorld.length;
-      const t2 = record
-        ? this._unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
-        : ([p.x, p.y] as [number, number]);
+      const t2 = unproj(p);
       flatTrue[i * 2] = t2[0];
       flatTrue[i * 2 + 1] = t2[1];
     }
@@ -1564,15 +1569,11 @@ export class XCadViewer {
     sceneKey = this._activeSceneKey,
   ): Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
     this._assertActive();
-    const record = this._sceneRecords.get(sceneKey);
-    const resolvedSpace =
-      space ?? this.resolveMeasureSpaceAtWorld(lineA[0].x, lineA[0].y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
-    const unproj = (p: { x: number; y: number }): [number, number] =>
-      record
-        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
-        : [p.x, p.y];
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      lineA[0],
+      space,
+      sceneKey,
+    );
     const a0 = unproj(lineA[0]);
     const a1 = unproj(lineA[1]);
     const b0 = unproj(lineB[0]);
@@ -1620,10 +1621,10 @@ export class XCadViewer {
       const trueDa: [number, number] = [a1[0] - a0[0], a1[1] - a0[1]];
       const trueDb: [number, number] = [b1[0] - b0[0], b1[1] - b0[1]];
       const mapped = [
-        { rteAng: Math.atan2(da[1]!, da[0]!), trueAng: Math.atan2(trueDa[1], trueDa[0]) },
-        { rteAng: Math.atan2(-da[1]!, -da[0]!), trueAng: Math.atan2(-trueDa[1], -trueDa[0]) },
-        { rteAng: Math.atan2(db[1]!, db[0]!), trueAng: Math.atan2(trueDb[1], trueDb[0]) },
-        { rteAng: Math.atan2(-db[1]!, -db[0]!), trueAng: Math.atan2(-trueDb[1], -trueDb[0]) },
+        { _rteAng: Math.atan2(da[1]!, da[0]!), _trueAng: Math.atan2(trueDa[1], trueDa[0]) },
+        { _rteAng: Math.atan2(-da[1]!, -da[0]!), _trueAng: Math.atan2(-trueDa[1], -trueDa[0]) },
+        { _rteAng: Math.atan2(db[1]!, db[0]!), _trueAng: Math.atan2(trueDb[1], trueDb[0]) },
+        { _rteAng: Math.atan2(-db[1]!, -db[0]!), _trueAng: Math.atan2(-trueDb[1], -trueDb[0]) },
       ];
       const angDist = (a: number, b: number) => {
         let d = (a - b) % (Math.PI * 2);
@@ -1633,15 +1634,15 @@ export class XCadViewer {
       };
       const pickClosestRteAng = (targetTrueAng: number): number => {
         let best = mapped[0]!;
-        let bestErr = angDist(best.trueAng, targetTrueAng);
+        let bestErr = angDist(best._trueAng, targetTrueAng);
         for (let i = 1; i < mapped.length; i += 1) {
-          const err = angDist(mapped[i]!.trueAng, targetTrueAng);
+          const err = angDist(mapped[i]!._trueAng, targetTrueAng);
           if (err < bestErr) {
             bestErr = err;
             best = mapped[i]!;
           }
         }
-        return best.rteAng;
+        return best._rteAng;
       };
       ray1RteAngleRad = pickClosestRteAng(ray1AngleRad);
       ray2RteAngleRad = pickClosestRteAng(ray2AngleRad);
@@ -1674,15 +1675,11 @@ export class XCadViewer {
     sceneKey = this._activeSceneKey,
   ): Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
     this._assertActive();
-    const record = this._sceneRecords.get(sceneKey);
-    const resolvedSpace =
-      space ?? this.resolveMeasureSpaceAtWorld(vertexWorld.x, vertexWorld.y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
-    const unproj = (p: { x: number; y: number }): [number, number] =>
-      record
-        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
-        : [p.x, p.y];
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      vertexWorld,
+      space,
+      sceneKey,
+    );
     const v = unproj(vertexWorld);
     const a = unproj(p1World);
     const b = unproj(p2World);
@@ -1776,15 +1773,11 @@ export class XCadViewer {
     sceneKey = this._activeSceneKey,
   ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
     this._assertActive();
-    const record = this._sceneRecords.get(sceneKey);
-    const resolvedSpace =
-      space ?? this.resolveMeasureSpaceAtWorld(p1World.x, p1World.y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
-    const unproj = (p: { x: number; y: number }): [number, number] =>
-      record
-        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
-        : [p.x, p.y];
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      p1World,
+      space,
+      sceneKey,
+    );
     const t1 = unproj(p1World);
     const tm = unproj(pMidWorld);
     const t2 = unproj(p2World);
@@ -1830,15 +1823,11 @@ export class XCadViewer {
     sceneKey = this._activeSceneKey,
   ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
     this._assertActive();
-    const record = this._sceneRecords.get(sceneKey);
-    const resolvedSpace =
-      space ?? this.resolveMeasureSpaceAtWorld(pStartWorld.x, pStartWorld.y, null, sceneKey);
-    const ox = record?._camera.originX ?? 0;
-    const oy = record?._camera.originY ?? 0;
-    const unproj = (p: { x: number; y: number }): [number, number] =>
-      record
-        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
-        : [p.x, p.y];
+    const { _space: resolvedSpace, _ox: ox, _oy: oy, _unproj: unproj } = this._prepareMeasureContext(
+      pStartWorld,
+      space,
+      sceneKey,
+    );
     const tStart = unproj(pStartWorld);
     const tEnd = unproj(pEndWorld);
     const tOn = unproj(pOnWorld);
@@ -2950,7 +2939,7 @@ export class XCadViewer {
       prevRecord._streamCleanup = null;
     }
 
-    this._renderer.uploadScene(indexed, sceneKey, shouldActivate);
+    this._renderer.uploadScene(indexed, sceneKey, shouldActivate, options.encoderVersion ?? 0);
     if (options.rasterBindings) {
       this._renderer.updateRasterBindings(options.rasterBindings, sceneKey);
     }
@@ -3054,7 +3043,7 @@ export class XCadViewer {
       _vpc0Bytes: vpc0Bytes,
       _driftReloadAttempted: false,
       _encoderUpgradeTimer: null,
-      _encoderVersion: options.encoderVersion ?? indexed.head.encoderVersion ?? null,
+      _encoderVersion: indexed.head.encoderVersion || options.encoderVersion || null,
       _etag: options.etag ?? xcfChecksumHex,
       _layoutGeneration: options.layoutGeneration ?? null,
       _xcfChecksumHex: xcfChecksumHex,
@@ -3265,10 +3254,11 @@ export class XCadViewer {
       record._rasterLoadPromise = combinedRasters;
     }
 
+    const effectiveEncoderVersion = indexed.head.encoderVersion || options.encoderVersion;
     if (
       indexed.mode === XCF_MODE_COMPACT &&
-      options.encoderVersion !== undefined &&
-      options.encoderVersion < 2 &&
+      effectiveEncoderVersion !== undefined &&
+      effectiveEncoderVersion < 13 &&
       record._docId &&
       record._layoutId &&
       activeClient
@@ -3374,7 +3364,8 @@ export class XCadViewer {
           if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
           const layout = detail.layouts.find((l) => l.layoutId === record._layoutId);
           if (!layout) return;
-          if ((layout.encoderVersion ?? 1) >= 2) {
+          const prevEnc = record._encoderVersion ?? 0;
+          if ((layout.encoderVersion ?? prevEnc) > prevEnc) {
             const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
             if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
             await this.loadSceneBuffer(record._sceneKey, freshBuf, {
@@ -3541,6 +3532,16 @@ export class XCadViewer {
     }
   }
 
+  private _notifySceneUpdated(sceneKey: string): void {
+    const participating = this._isSceneParticipatingInCompare(sceneKey);
+    if (this._activeSceneKey === sceneKey || participating) {
+      this.scheduleRender();
+      if (this._compareMode === 'diff' && participating) {
+        this._scheduleHotspotRefresh();
+      }
+    }
+  }
+
   private async _decodeInlineRastersForRecord(
     record: ViewerSceneRecord,
     rasters: readonly XcfInlineRasterSlice[],
@@ -3580,13 +3581,7 @@ export class XCadViewer {
     }
 
     if (uploadedAny && !this._disposed) {
-      const participating = this._isSceneParticipatingInCompare(record._sceneKey);
-      if (this._activeSceneKey === record._sceneKey || participating) {
-        this.scheduleRender();
-        if (this._compareMode === 'diff' && participating) {
-          this._scheduleHotspotRefresh();
-        }
-      }
+      this._notifySceneUpdated(record._sceneKey);
     }
   }
 
@@ -3643,13 +3638,7 @@ export class XCadViewer {
             }
             this._renderer.uploadImageTexture(hashHex, bitmap, record._sceneKey);
             bitmap.close();
-            const participating = this._isSceneParticipatingInCompare(record._sceneKey);
-            if (this._activeSceneKey === record._sceneKey || participating) {
-              this.scheduleRender();
-              if (this._compareMode === 'diff' && participating) {
-                this._scheduleHotspotRefresh();
-              }
-            }
+            this._notifySceneUpdated(record._sceneKey);
           }
         } catch {
           // Transient raster load failures remain retryable on next switch/rebind.
@@ -4069,25 +4058,25 @@ export class XCadViewer {
     try {
       if (startCompareMode !== 'none') {
         this._multiTileScheduler.updateCamera(capCam);
-        const waitTargets: Array<{ sceneKey: string; bbox: readonly [number, number, number, number] }> = [];
+        const waitTargets: Array<{ _sceneKey: string; _bbox: readonly [number, number, number, number] }> = [];
         if (startCompareMode === 'diff' && startDiffCfg) {
-          waitTargets.push({ sceneKey: startDiffCfg.baseSceneKey, bbox: captureBboxWcs });
+          waitTargets.push({ _sceneKey: startDiffCfg.baseSceneKey, _bbox: captureBboxWcs });
           waitTargets.push({
-            sceneKey: startDiffCfg.targetSceneKey,
-            bbox: this._mapBboxWcsInverse(captureBboxWcs, startDiffCfg.alignment),
+            _sceneKey: startDiffCfg.targetSceneKey,
+            _bbox: this._mapBboxWcsInverse(captureBboxWcs, startDiffCfg.alignment),
           });
         } else if (startCompareMode === 'overlay' && startOverlayCfg) {
           for (let i = 0; i < startOverlayCfg.sheets.length; i += 1) {
             const sheet = startOverlayCfg.sheets[i]!;
             if (!sheet.visible || sheet.opacity <= 0.001) continue;
             waitTargets.push({
-              sceneKey: sheet.sceneKey,
-              bbox: i === 0 ? captureBboxWcs : this._mapBboxWcsInverse(captureBboxWcs, sheet.alignment),
+              _sceneKey: sheet.sceneKey,
+              _bbox: i === 0 ? captureBboxWcs : this._mapBboxWcsInverse(captureBboxWcs, sheet.alignment),
             });
           }
         }
         await Promise.all(
-          waitTargets.map((t) => this.waitForRegionTilesReady(t.bbox, 1500, t.sceneKey)),
+          waitTargets.map((t) => this.waitForRegionTilesReady(t._bbox, 1500, t._sceneKey)),
         );
       } else {
         activeRecord?._tileStreamer?.updateViewport(capCam);

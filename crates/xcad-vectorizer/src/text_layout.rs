@@ -174,8 +174,21 @@ pub fn canonical_ttf_family(raw: &str) -> String {
         "kaiti" | "simkai" | "kaiti_gb2312" | "stkaiti" | "楷体" | "楷体_gb2312" => {
             "KaiTi".to_string()
         }
-        "msyh" | "msyhbd" | "microsoft yahei" | "微软雅黑" => "Microsoft YaHei".to_string(),
-        "deng" | "dengb" | "dengl" | "dengxian" | "等线" => "DengXian".to_string(),
+        "msyhl" | "microsoft yahei light" | "microsoft yahei ui light" | "微软雅黑 light" => {
+            "Microsoft YaHei Light".to_string()
+        }
+        "msyh"
+        | "msyhbd"
+        | "microsoft yahei"
+        | "microsoft yahei bold"
+        | "microsoft yahei ui"
+        | "microsoft yahei ui bold"
+        | "微软雅黑" => "Microsoft YaHei".to_string(),
+        "dengl" | "dengxian light" | "等线 light" => "DengXian Light".to_string(),
+        "deng" | "dengb" | "dengxian" | "dengxian bold" | "等线" => "DengXian".to_string(),
+        "arialn" | "arialnb" | "arialni" | "arialnbi" | "arial narrow" => {
+            "Arial Narrow".to_string()
+        }
         "arial" | "arialbd" | "ariali" | "arialbi" => "Arial".to_string(),
         "times" | "timesbd" | "timesi" | "timesbi" | "times new roman" => {
             "Times New Roman".to_string()
@@ -192,8 +205,17 @@ pub fn canonical_ttf_family(raw: &str) -> String {
                 "FangSong".to_string()
             }
             "kaiti" | "stkaiti" | "楷体" | "楷体_gb2312" => "KaiTi".to_string(),
-            "microsoft yahei" | "微软雅黑" => "Microsoft YaHei".to_string(),
-            "dengxian" | "等线" => "DengXian".to_string(),
+            "microsoft yahei light" | "microsoft yahei ui light" | "微软雅黑 light" => {
+                "Microsoft YaHei Light".to_string()
+            }
+            "microsoft yahei"
+            | "microsoft yahei bold"
+            | "microsoft yahei ui"
+            | "microsoft yahei ui bold"
+            | "微软雅黑" => "Microsoft YaHei".to_string(),
+            "dengxian light" | "等线 light" => "DengXian Light".to_string(),
+            "dengxian" | "dengxian bold" | "等线" => "DengXian".to_string(),
+            "arial narrow" => "Arial Narrow".to_string(),
             "noto sans sc" | "notosanssc-xcad" => "NotoSansSC-xCAD".to_string(),
             _ => {
                 // Strip directory path and font file extensions (.ttf/.ttc/.otf/.woff/.woff2/.shx)
@@ -218,6 +240,31 @@ pub fn canonical_ttf_family(raw: &str) -> String {
     }
 }
 
+fn implied_ttf_font_flags(raw: &str) -> (bool, bool) {
+    let stem = normalize_font_stem(raw);
+    match stem.as_str() {
+        "msyhbd"
+        | "microsoft yahei bold"
+        | "microsoft yahei ui bold"
+        | "dengb"
+        | "dengxian bold"
+        | "arialbd"
+        | "arialnb"
+        | "arial black"
+        | "ariblk"
+        | "timesbd"
+        | "courbd"
+        | "tahomabd"
+        | "verdanab"
+        | "calibrib"
+        | "segoeuib"
+        | "gothicb" => (true, false),
+        "ariali" | "arialni" | "timesi" | "couri" | "verdanai" | "calibrii" => (false, true),
+        "arialbi" | "arialnbi" | "timesbi" | "courbi" | "verdanaz" | "calibriz" => (true, true),
+        _ => (false, false),
+    }
+}
+
 /// Built-in Tier-2 TrueType `unitsPerEm / capHeight` ratio for standard CAD TrueType families.
 #[must_use]
 pub fn builtin_ttf_cap_height_ratio(canonical_family: &str) -> f64 {
@@ -225,9 +272,9 @@ pub fn builtin_ttf_cap_height_ratio(canonical_family: &str) -> f64 {
         "SimSun" | "NSimSun" => 256.0 / 179.0,
         "FangSong" => 256.0 / 175.0,
         "SimHei" | "KaiTi" => 256.0 / 178.0,
-        "Microsoft YaHei" => 2048.0 / 1506.0,
-        "DengXian" => 2048.0 / 1456.0,
-        "Arial" | "Tahoma" | "Verdana" => 2048.0 / 1466.0,
+        "Microsoft YaHei" | "Microsoft YaHei Light" => 2048.0 / 1549.0,
+        "DengXian" | "DengXian Light" => 2048.0 / 1329.0,
+        "Arial" | "Arial Narrow" | "Tahoma" | "Verdana" => 2048.0 / 1466.0,
         "Times New Roman" => 2048.0 / 1356.0,
         "Courier New" => 2048.0 / 1170.0,
         "NotoSansSC-xCAD" => 1.0,
@@ -244,7 +291,9 @@ fn is_cjk_ttf_family(canonical_family: &str) -> bool {
             | "FangSong"
             | "KaiTi"
             | "Microsoft YaHei"
+            | "Microsoft YaHei Light"
             | "DengXian"
+            | "DengXian Light"
             | "NotoSansSC-xCAD"
     )
 }
@@ -463,6 +512,11 @@ impl TextFontResources {
             return 1.0;
         }
         if (0x20..=0x7E).contains(&cp) {
+            if let Some(norm) =
+                xcad_dwg_sandbox::lookup_builtin_family_ascii_advance_norm(canonical_family, ch)
+            {
+                return norm;
+            }
             if is_fixed_halfwidth_cjk_ttf(canonical_family) {
                 return 0.5;
             }
@@ -571,6 +625,9 @@ impl<'a> ResolvedSpanFont<'a> {
             let make_truetype = |raw_family: &str| {
                 let fam = canonical_ttf_family(raw_family);
                 let em_scale = fonts.ttf_em_scale(&fam, base.height_mode);
+                let (imp_b, imp_i) = implied_ttf_font_flags(raw_family);
+                let eff_bold = inline.bold.unwrap_or(base.bold || imp_b);
+                let eff_italic = inline.italic.unwrap_or(base.italic || imp_i);
                 Self {
                     is_truetype: true,
                     canonical_family: fam,
@@ -582,8 +639,8 @@ impl<'a> ResolvedSpanFont<'a> {
                     cjk_x_scale: 1.0,
                     use_bigfont_space: false,
                     use_bigfont_punct: false,
-                    bold,
-                    italic,
+                    bold: eff_bold,
+                    italic: eff_italic,
                     codepage_enc,
                 }
             };
@@ -649,6 +706,12 @@ impl<'a> ResolvedSpanFont<'a> {
             };
             let fam = canonical_ttf_family(raw_fam);
             let em_scale = fonts.ttf_em_scale(&fam, base.height_mode);
+            let (imp_b_file, imp_i_file) = implied_ttf_font_flags(base.font_file);
+            let (imp_b_fam, imp_i_fam) = implied_ttf_font_flags(base.ttf_family);
+            let eff_bold = inline.bold.unwrap_or(base.bold || imp_b_file || imp_b_fam);
+            let eff_italic = inline
+                .italic
+                .unwrap_or(base.italic || imp_i_file || imp_i_fam);
             return Self {
                 is_truetype: true,
                 canonical_family: fam,
@@ -660,8 +723,8 @@ impl<'a> ResolvedSpanFont<'a> {
                 cjk_x_scale: 1.0,
                 use_bigfont_space: false,
                 use_bigfont_punct: false,
-                bold,
-                italic,
+                bold: eff_bold,
+                italic: eff_italic,
                 codepage_enc,
             };
         }
@@ -3828,5 +3891,102 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn explicit_ttf_variant_stems_preserve_implied_bold_italic_unless_inline_overrides() {
+        let fonts = TextFontResources::load_open_assets();
+        let enc = xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936");
+        let cases: &[(&str, &str, bool, bool)] = &[
+            ("msyhbd.ttc", "Microsoft YaHei", true, false),
+            ("Microsoft YaHei Bold", "Microsoft YaHei", true, false),
+            ("Microsoft YaHei UI Bold", "Microsoft YaHei", true, false),
+            ("dengb.ttf", "DengXian", true, false),
+            ("DengXian Bold", "DengXian", true, false),
+            ("arialnb.ttf", "Arial Narrow", true, false),
+            ("arialni.ttf", "Arial Narrow", false, true),
+            ("arialnbi.ttf", "Arial Narrow", true, true),
+            ("msyhl.ttc", "Microsoft YaHei Light", false, false),
+        ];
+
+        for &(raw_font, expected_family, exp_bold, exp_italic) in cases {
+            let style = TextStyleInput {
+                font_file: raw_font,
+                ..TextStyleInput::default()
+            };
+            let out = route_single_line_text_with_profile(
+                &fonts,
+                "AB",
+                raw_font,
+                &style,
+                enc,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                100.0,
+                0.0,
+                1.0,
+                0.0,
+                0,
+                0,
+            );
+            assert_eq!(out.ttf_runs.len(), 1, "raw_font={raw_font}");
+            let run = &out.ttf_runs[0];
+            assert_eq!(run.font_name, expected_family, "raw_font={raw_font}");
+            assert_eq!(
+                (run.decor_flags & TEXT_DECOR_BOLD) != 0,
+                exp_bold,
+                "raw_font={raw_font} bold mismatch"
+            );
+            assert_eq!(
+                (run.decor_flags & TEXT_DECOR_ITALIC) != 0,
+                exp_italic,
+                "raw_font={raw_font} italic mismatch"
+            );
+        }
+
+        // Inline override `\farialnbi|b0|i0;` must explicitly disable implied bold/italic,
+        // while `\farialnbi;` with no explicit `|b`/`|i` inherits implied bold+italic.
+        let mtext_implied = route_mtext_with_profile(
+            &fonts,
+            r"\farialnbi;BoldItalicNarrow",
+            &TextStyleInput::default(),
+            CadMTextLineSpacing::default(),
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert_eq!(mtext_implied.ttf_runs.len(), 1);
+        assert_eq!(mtext_implied.ttf_runs[0].font_name, "Arial Narrow");
+        assert_eq!(
+            mtext_implied.ttf_runs[0].decor_flags & (TEXT_DECOR_BOLD | TEXT_DECOR_ITALIC),
+            TEXT_DECOR_BOLD | TEXT_DECOR_ITALIC,
+            "inline \\farialnbi; without |b/|i must preserve implied bold+italic"
+        );
+
+        let mtext_override = route_mtext_with_profile(
+            &fonts,
+            r"\farialnbi|b0|i0;PlainNarrow",
+            &TextStyleInput::default(),
+            CadMTextLineSpacing::default(),
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert_eq!(mtext_override.ttf_runs.len(), 1);
+        let ov_run = &mtext_override.ttf_runs[0];
+        assert_eq!(ov_run.font_name, "Arial Narrow");
+        assert_eq!(
+            ov_run.decor_flags & (TEXT_DECOR_BOLD | TEXT_DECOR_ITALIC),
+            0,
+            "explicit |b0|i0 inline override must disable implied bold/italic"
+        );
     }
 }

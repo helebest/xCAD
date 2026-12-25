@@ -3043,3 +3043,557 @@ fn micro_scale_paragraph_indent_tabs_and_wrap_preserve_scale_homogeneity() {
     assert!((resolved_compat.first_indent - (-1000.0)).abs() < 1.0e-9);
     assert!((resolved_compat.left_indent - 1500.0).abs() < 1.0e-9);
 }
+
+struct SyntheticText2Record<'a> {
+    msg: &'a str,
+    pos: [f64; 3],
+    height: f64,
+    x_scale: f64,
+    typeface: &'a str,
+    font_file: &'a str,
+    bigfont_file: &'a str,
+    bold: bool,
+    italic: bool,
+}
+
+fn build_text2_unicode_proxy_stream(records: &[SyntheticText2Record<'_>]) -> Vec<u8> {
+    fn push_utf16_aligned(buf: &mut Vec<u8>, s: &str) {
+        let mut units: Vec<u16> = s.encode_utf16().collect();
+        units.push(0);
+        for u in &units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    let mut body = Vec::new();
+    for rec in records {
+        let mut payload = Vec::new();
+        for v in rec.pos {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 1.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1.0f64, 0.0, 0.0] {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        push_utf16_aligned(&mut payload, rec.msg);
+        payload.extend_from_slice(&(-1i32).to_le_bytes()); // char_len
+        payload.extend_from_slice(&0u32.to_le_bytes()); // raw_flag
+        payload.extend_from_slice(&rec.height.to_le_bytes());
+        payload.extend_from_slice(&rec.x_scale.to_le_bytes());
+        payload.extend_from_slice(&0.0f64.to_le_bytes()); // oblique
+        payload.extend_from_slice(&1.0f64.to_le_bytes()); // tracking
+        for _ in 0..5 {
+            payload.extend_from_slice(&0u32.to_le_bytes()); // backward/upside/vert/over/under
+        }
+        payload.extend_from_slice(&(u32::from(rec.bold)).to_le_bytes());
+        payload.extend_from_slice(&(u32::from(rec.italic)).to_le_bytes());
+        payload.extend_from_slice(&134u32.to_le_bytes()); // charset
+        payload.extend_from_slice(&0u32.to_le_bytes()); // pitch_family
+        push_utf16_aligned(&mut payload, rec.typeface);
+        push_utf16_aligned(&mut payload, rec.font_file);
+        push_utf16_aligned(&mut payload, rec.bigfont_file);
+
+        let rec_size = (8 + payload.len()) as u32;
+        body.extend_from_slice(&rec_size.to_le_bytes());
+        body.extend_from_slice(&0x26i32.to_le_bytes());
+        body.extend_from_slice(&payload);
+    }
+
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn proxy_graphics_text2_unicode_propagates_gdi_typeface_flags_and_distinct_style_hashes() {
+    use xcad_dwg_sandbox::{
+        expand_custom_proxies_fallback, expand_document_custom_entities, CadCustomEntity,
+        CadDocument, CadEntity, CadEntityCommon, CadLayout, CadTextStyleFontFlags,
+    };
+
+    let stream = build_text2_unicode_proxy_stream(&[
+        SyntheticText2Record {
+            msg: "6F(",
+            pos: [0.0, 0.0, 0.0],
+            height: 100.0,
+            x_scale: 0.6,
+            typeface: "Microsoft YaHei Light",
+            font_file: "",
+            bigfont_file: "",
+            bold: true,
+            italic: true,
+        },
+        SyntheticText2Record {
+            msg: "6F(",
+            pos: [100.0, 0.0, 0.0],
+            height: 100.0,
+            x_scale: 0.6,
+            typeface: "Microsoft YaHei Light",
+            font_file: "",
+            bigfont_file: "",
+            bold: false,
+            italic: false,
+        },
+        SyntheticText2Record {
+            msg: "SHX",
+            pos: [200.0, 0.0, 0.0],
+            height: 100.0,
+            x_scale: 1.0,
+            typeface: "",
+            font_file: "simplex.shx",
+            bigfont_file: "gbcbig.shx",
+            bold: false,
+            italic: false,
+        },
+    ]);
+
+    let make_doc = || {
+        let mut doc = CadDocument::new("DWG");
+        doc.layouts.push(CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                    dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                    proxy_graphics: stream.clone(),
+                    ..CadCustomEntity::default()
+                }),
+            }],
+        });
+        doc
+    };
+
+    // Legacy FNV-1a hash of ("simplex.shx", "gbcbig.shx") when typeface="" && !bold && !italic.
+    let expected_legacy_shx_style = {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in b"simplex.shx" {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xFF;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        for b in b"gbcbig.shx" {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("__xcad_proxy_style_{h:016x}")
+    };
+
+    for use_aec_expander in [true, false] {
+        let mut doc = make_doc();
+        if use_aec_expander {
+            expand_document_custom_entities(&mut doc);
+        } else {
+            expand_custom_proxies_fallback(&mut doc);
+        }
+
+        let ents = &doc.layouts[0].entities;
+        assert_eq!(ents.len(), 3, "mode={use_aec_expander}: expected 3 texts");
+
+        let style_names: Vec<&str> = ents
+            .iter()
+            .map(|e| match &e.kind {
+                CadEntityKind::Text { style, .. } => style.as_str(),
+                other => panic!("expected Text, got {other:?}"),
+            })
+            .collect();
+
+        // 1. Bold+italic TrueType style vs regular TrueType style must not collide.
+        assert_ne!(
+            style_names[0], style_names[1],
+            "mode={use_aec_expander}: bold/italic flags must produce distinct style names"
+        );
+        assert_ne!(style_names[0], style_names[2]);
+        assert_ne!(style_names[1], style_names[2]);
+
+        // 2. Pure SHX (empty typeface, !bold, !italic) keeps exact legacy hash.
+        assert_eq!(
+            style_names[2], expected_legacy_shx_style,
+            "mode={use_aec_expander}: pure SHX proxy style must keep exact legacy hash"
+        );
+
+        // 3. First style: font_file == "", style_meta.ttf_family == "Microsoft YaHei Light", bold+italic true.
+        let st0 = doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(style_names[0]))
+            .expect("style[0] must be registered on doc.styles");
+        assert_eq!(
+            st0.font_file, "",
+            "mode={use_aec_expander}: GDI typeface must not masquerade as CadTextStyle.font_file"
+        );
+        let key0 = style_names[0].to_ascii_uppercase();
+        let meta0 = doc
+            .style_meta
+            .get(&key0)
+            .expect("style[0] must populate doc.style_meta");
+        assert_eq!(meta0.ttf_family, "Microsoft YaHei Light");
+        let flags0 = doc
+            .style_font_flags
+            .get(&key0)
+            .copied()
+            .expect("style[0] must populate doc.style_font_flags");
+        assert_eq!(
+            flags0,
+            CadTextStyleFontFlags {
+                bold: true,
+                italic: true,
+            }
+        );
+
+        // 4. Second style (regular): style_meta populated, style_font_flags absent.
+        let key1 = style_names[1].to_ascii_uppercase();
+        let meta1 = doc
+            .style_meta
+            .get(&key1)
+            .expect("style[1] must populate doc.style_meta");
+        assert_eq!(meta1.ttf_family, "Microsoft YaHei Light");
+        assert!(
+            !doc.style_font_flags.contains_key(&key1),
+            "mode={use_aec_expander}: regular style must not emit spurious bold/italic flags"
+        );
+    }
+}
+
+#[test]
+fn truetype_font_style_detection_is_source_aware_and_preserves_custom_shx_boundary() {
+    use xcad_dwg_sandbox::{
+        expand_document_custom_entities, is_truetype_font_style, CadCustomEntity, CadDocument,
+        CadEntity, CadEntityCommon, CadLayout,
+    };
+
+    // 1. Source-aware GDI typeface ("Technical", empty font_file) via 0x26 Text2Unicode.
+    let stream = build_text2_unicode_proxy_stream(&[SyntheticText2Record {
+        msg: "TECH-01",
+        pos: [0.0, 0.0, 0.0],
+        height: 100.0,
+        x_scale: 1.0,
+        typeface: "Technical",
+        font_file: "",
+        bigfont_file: "",
+        bold: false,
+        italic: false,
+    }]);
+    let mut doc = CadDocument::new("DWG");
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![CadEntity {
+            common: CadEntityCommon::default(),
+            kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                proxy_graphics: stream,
+                ..CadCustomEntity::default()
+            }),
+        }],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let style_name = match &doc.layouts[0].entities[0].kind {
+        CadEntityKind::Text { style, .. } => style.as_str(),
+        other => panic!("expected Text, got {other:?}"),
+    };
+    let st = doc
+        .styles
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(style_name))
+        .expect("synthetic style must exist");
+    let ttf_family = doc
+        .style_meta
+        .get(&style_name.to_ascii_uppercase())
+        .map(|m| m.ttf_family.as_str())
+        .unwrap_or("");
+    assert_eq!(st.font_file, "");
+    assert_eq!(ttf_family, "Technical");
+    assert!(
+        is_truetype_font_style(&st.font_file, ttf_family),
+        "source-aware GDI typeface 'Technical' must resolve as TrueType"
+    );
+
+    // 2. Mainstream extensionless TrueType font_file variants must resolve as TrueType.
+    for ttf_name in [
+        "msyhl",
+        "Microsoft YaHei Light",
+        "Microsoft YaHei UI",
+        "DengXian Light",
+        "dengl",
+        "Arial Narrow",
+        "arialn",
+        "calibri",
+        "Segoe UI",
+        "PingFang SC",
+    ] {
+        assert!(
+            is_truetype_font_style(ttf_name, ""),
+            "mainstream extensionless TrueType '{ttf_name}' must resolve as TrueType"
+        );
+    }
+
+    // 3. Custom extensionless engineering SHX names must strictly remain SHX (false).
+    for shx_name in ["JZFZ_ENA", "SYSZ", "$ GAD E", "COMPLEX", "GBENOR"] {
+        assert!(
+            !is_truetype_font_style(shx_name, ""),
+            "custom extensionless SHX '{shx_name}' must NOT be misclassified as TrueType"
+        );
+    }
+}
+
+#[test]
+fn proxy_graphics_text2_flags_only_inherits_standard_style_and_fixed_height() {
+    use xcad_dwg_sandbox::{
+        expand_custom_proxies_fallback, expand_document_custom_entities, CadCustomEntity,
+        CadDocument, CadEntity, CadEntityCommon, CadLayout, CadTextStyle, CadTextStyleFontFlags,
+        CadTextStyleMeta,
+    };
+
+    // 0x26 Text2Unicode with bold=true, italic=false and ALL font fields empty.
+    let stream = build_text2_unicode_proxy_stream(&[SyntheticText2Record {
+        msg: "BOLD-STD",
+        pos: [0.0, 0.0, 0.0],
+        height: 0.0,
+        x_scale: 1.0,
+        typeface: "",
+        font_file: "",
+        bigfont_file: "",
+        bold: true,
+        italic: false,
+    }]);
+
+    let make_doc = || {
+        let mut doc = CadDocument::new("DWG");
+        doc.styles
+            .retain(|s| !s.name.eq_ignore_ascii_case("Standard"));
+        doc.styles.push(CadTextStyle {
+            name: "Standard".to_string(),
+            font_file: "msyh.ttc".to_string(),
+            bigfont_file: String::new(),
+            width_factor: 0.85,
+            oblique_rad: 0.0,
+        });
+        doc.style_meta.insert(
+            "STANDARD".to_string(),
+            CadTextStyleMeta {
+                fixed_height: 3.5,
+                ttf_family: "Microsoft YaHei".to_string(),
+            },
+        );
+        doc.layouts.push(CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                    dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                    proxy_graphics: stream.clone(),
+                    ..CadCustomEntity::default()
+                }),
+            }],
+        });
+        doc
+    };
+
+    for use_aec_expander in [true, false] {
+        let mut doc = make_doc();
+        if use_aec_expander {
+            expand_document_custom_entities(&mut doc);
+        } else {
+            expand_custom_proxies_fallback(&mut doc);
+        }
+
+        let (style_name, emitted_height) = match &doc.layouts[0].entities[0].kind {
+            CadEntityKind::Text { style, height, .. } => (style.as_str(), *height),
+            other => panic!("expected Text, got {other:?}"),
+        };
+        assert_ne!(style_name, "Standard");
+        assert!(
+            (emitted_height - 3.5).abs() < 1.0e-9,
+            "mode={use_aec_expander}: zero-height flags-only 0x26 record must inherit Standard.fixed_height (3.5), not fallback 2.5, got {emitted_height}"
+        );
+
+        let st = doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(style_name))
+            .expect("flags-only synthetic style must be registered");
+        assert_eq!(
+            st.font_file, "msyh.ttc",
+            "mode={use_aec_expander}: flags-only proxy style must inherit Standard.font_file"
+        );
+        assert!(
+            (st.width_factor - 0.85).abs() < 1.0e-9,
+            "mode={use_aec_expander}: flags-only proxy style must inherit Standard.width_factor"
+        );
+
+        let key = style_name.to_ascii_uppercase();
+        let meta = doc
+            .style_meta
+            .get(&key)
+            .expect("flags-only proxy style must inherit Standard style_meta");
+        assert_eq!(meta.ttf_family, "Microsoft YaHei");
+        assert!(
+            (meta.fixed_height - 3.5).abs() < 1.0e-9,
+            "mode={use_aec_expander}: flags-only proxy style must inherit Standard.fixed_height"
+        );
+
+        let flags = doc
+            .style_font_flags
+            .get(&key)
+            .copied()
+            .expect("flags-only proxy style must preserve bold/italic flags");
+        assert_eq!(
+            flags,
+            CadTextStyleFontFlags {
+                bold: true,
+                italic: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn proxy_graphics_text2_mixed_explicit_and_flags_only_preserve_distinct_styles_both_orders() {
+    use xcad_dwg_sandbox::{
+        expand_document_custom_entities, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon,
+        CadLayout, CadTextStyle, CadTextStyleMeta,
+    };
+
+    let explicit_rec = || SyntheticText2Record {
+        msg: "EXPLICIT-BOLD",
+        pos: [0.0, 0.0, 0.0],
+        height: 0.0,
+        x_scale: 1.0,
+        typeface: "Microsoft YaHei",
+        font_file: "msyh.ttc",
+        bigfont_file: "",
+        bold: true,
+        italic: false,
+    };
+    let flags_only_rec = || SyntheticText2Record {
+        msg: "STD-BOLD",
+        pos: [100.0, 0.0, 0.0],
+        height: 0.0,
+        x_scale: 1.0,
+        typeface: "",
+        font_file: "",
+        bigfont_file: "",
+        bold: true,
+        italic: false,
+    };
+
+    for explicit_first in [true, false] {
+        let recs = if explicit_first {
+            vec![explicit_rec(), flags_only_rec()]
+        } else {
+            vec![flags_only_rec(), explicit_rec()]
+        };
+        let stream = build_text2_unicode_proxy_stream(&recs);
+
+        let mut doc = CadDocument::new("DWG");
+        doc.styles
+            .retain(|s| !s.name.eq_ignore_ascii_case("Standard"));
+        doc.styles.push(CadTextStyle {
+            name: "Standard".to_string(),
+            font_file: "msyh.ttc".to_string(),
+            bigfont_file: String::new(),
+            width_factor: 0.85,
+            oblique_rad: 0.0,
+        });
+        doc.style_meta.insert(
+            "STANDARD".to_string(),
+            CadTextStyleMeta {
+                fixed_height: 3.5,
+                ttf_family: "Microsoft YaHei".to_string(),
+            },
+        );
+        doc.layouts.push(CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                    dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                    proxy_graphics: stream,
+                    ..CadCustomEntity::default()
+                }),
+            }],
+        });
+
+        expand_document_custom_entities(&mut doc);
+
+        let ents = &doc.layouts[0].entities;
+        assert_eq!(ents.len(), 2);
+
+        let mut exp_style = None;
+        let mut exp_h = None;
+        let mut std_style = None;
+        let mut std_h = None;
+        for ent in ents {
+            match &ent.kind {
+                CadEntityKind::Text {
+                    raw_text,
+                    style,
+                    height,
+                    ..
+                } if raw_text == "EXPLICIT-BOLD" => {
+                    exp_style = Some(style.as_str());
+                    exp_h = Some(*height);
+                }
+                CadEntityKind::Text {
+                    raw_text,
+                    style,
+                    height,
+                    ..
+                } if raw_text == "STD-BOLD" => {
+                    std_style = Some(style.as_str());
+                    std_h = Some(*height);
+                }
+                other => panic!("unexpected entity: {other:?}"),
+            }
+        }
+        let exp_style = exp_style.expect("explicit text must exist");
+        let std_style = std_style.expect("flags-only text must exist");
+        let exp_h = exp_h.unwrap();
+        let std_h = std_h.unwrap();
+
+        assert_ne!(
+            exp_style, std_style,
+            "explicit_first={explicit_first}: explicit and flags-only Standard-inherited styles must never collide"
+        );
+        assert!(
+            (exp_h - 2.5).abs() < 1.0e-9,
+            "explicit_first={explicit_first}: explicit zero-height record must resolve to fallback 2.5, got {exp_h}"
+        );
+        assert!(
+            (std_h - 3.5).abs() < 1.0e-9,
+            "explicit_first={explicit_first}: flags-only zero-height record must inherit Standard.fixed_height 3.5, got {std_h}"
+        );
+        let st_exp = doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(exp_style))
+            .expect("explicit synthetic style registered");
+        let st_std = doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(std_style))
+            .expect("Standard-inherited synthetic style registered");
+        assert!((st_exp.width_factor - 1.0).abs() < 1.0e-9);
+        assert!((st_std.width_factor - 0.85).abs() < 1.0e-9);
+    }
+}

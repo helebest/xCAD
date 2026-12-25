@@ -51,10 +51,10 @@ pub use topology::{
 
 use crate::ir::{
     CadCustomEntity, CadDocument, CadEntity, CadEntityKind, CadLinetype, CadLinetypeElement,
-    CadTextStyle,
+    CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta,
 };
 use crate::proxy_graphics::{has_drawable_proxy_graphics, ProxyGraphicsDecoder};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Options controlling custom entity expansion routing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,7 +98,37 @@ pub const MAX_DOCUMENT_EXPANDED_ENTITIES: usize = 500_000;
 pub struct AecExpandOutput {
     pub entities: Vec<CadEntity>,
     pub synthetic_styles: Vec<CadTextStyle>,
+    pub synthetic_style_meta: BTreeMap<String, CadTextStyleMeta>,
+    pub synthetic_style_font_flags: BTreeMap<String, CadTextStyleFontFlags>,
     pub used_proxy_fallback: bool,
+}
+
+#[derive(Default)]
+struct SyntheticStyleAccum {
+    styles: Vec<CadTextStyle>,
+    style_meta: BTreeMap<String, CadTextStyleMeta>,
+    style_font_flags: BTreeMap<String, CadTextStyleFontFlags>,
+}
+
+impl SyntheticStyleAccum {
+    fn extend_from_proxy(
+        &mut self,
+        styles: &mut Vec<CadTextStyle>,
+        meta: BTreeMap<String, CadTextStyleMeta>,
+        flags: BTreeMap<String, CadTextStyleFontFlags>,
+    ) {
+        self.styles.append(styles);
+        for (k, v) in meta {
+            self.style_meta.entry(k).or_insert(v);
+        }
+        for (k, v) in flags {
+            self.style_font_flags.entry(k).or_insert(v);
+        }
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        self.extend_from_proxy(&mut other.styles, other.style_meta, other.style_font_flags);
+    }
 }
 
 /// Expands a single `CadEntityKind::CustomProxy` entity using the native AEC bitstream
@@ -120,8 +150,7 @@ pub fn expand_custom_entity_with_options(
     let CadEntityKind::CustomProxy(ref custom) = ent.kind else {
         return AecExpandOutput {
             entities: vec![ent.clone()],
-            synthetic_styles: Vec::new(),
-            used_proxy_fallback: false,
+            ..AecExpandOutput::default()
         };
     };
 
@@ -133,6 +162,8 @@ pub fn expand_custom_entity_with_options(
                 return AecExpandOutput {
                     entities: decoded.entities,
                     synthetic_styles: decoded.synthetic_styles,
+                    synthetic_style_meta: decoded.synthetic_style_meta,
+                    synthetic_style_font_flags: decoded.synthetic_style_font_flags,
                     used_proxy_fallback: true,
                 };
             }
@@ -142,15 +173,13 @@ pub fn expand_custom_entity_with_options(
                 StandardEngineItem::Arch(StandardArchParsed::Wall(w)) => {
                     return AecExpandOutput {
                         entities: emit_std_wall_geometry(&w, &[]),
-                        synthetic_styles: Vec::new(),
-                        used_proxy_fallback: false,
+                        ..AecExpandOutput::default()
                     };
                 }
                 StandardEngineItem::Arch(StandardArchParsed::CircleWall(cw)) => {
                     return AecExpandOutput {
                         entities: emit_std_circle_wall_geometry(&cw, &[]),
-                        synthetic_styles: Vec::new(),
-                        used_proxy_fallback: false,
+                        ..AecExpandOutput::default()
                     };
                 }
                 StandardEngineItem::Arch(StandardArchParsed::PolyWall(segs)) => {
@@ -160,8 +189,7 @@ pub fn expand_custom_entity_with_options(
                     }
                     return AecExpandOutput {
                         entities,
-                        synthetic_styles: Vec::new(),
-                        used_proxy_fallback: false,
+                        ..AecExpandOutput::default()
                     };
                 }
                 StandardEngineItem::Arch(StandardArchParsed::Opening { entities, .. })
@@ -174,16 +202,14 @@ pub fn expand_custom_entity_with_options(
                 )) => {
                     return AecExpandOutput {
                         entities,
-                        synthetic_styles: Vec::new(),
-                        used_proxy_fallback: false,
+                        ..AecExpandOutput::default()
                     };
                 }
                 StandardEngineItem::Mep(StandardMepParsed::Segment(seg)) => {
                     let (entities, _) = mep::emit_mep_segment_geometry(&seg, &[]);
                     return AecExpandOutput {
                         entities,
-                        synthetic_styles: Vec::new(),
-                        used_proxy_fallback: false,
+                        ..AecExpandOutput::default()
                     };
                 }
                 StandardEngineItem::Arch(StandardArchParsed::Outcome(
@@ -218,14 +244,9 @@ pub fn expand_custom_entity_with_options(
             let mut reader = AecBitStreamReader::from_custom_entity(custom, &doc.header.codepage);
             if kind.is_mep() {
                 if let Ok(parsed) = parse_mep_entity(kind, custom, &mut reader, &ent.common, doc) {
-                    let (entities, synthetic_styles, used_proxy_fallback) =
-                        materialize_mep_standalone(&parsed);
-                    if !entities.is_empty() {
-                        return AecExpandOutput {
-                            entities,
-                            synthetic_styles,
-                            used_proxy_fallback,
-                        };
+                    let out = materialize_mep_standalone(&parsed);
+                    if !out.entities.is_empty() {
+                        return out;
                     }
                 }
             } else if let Ok(parsed) = parse_arch_entity_with_proxy(
@@ -239,8 +260,7 @@ pub fn expand_custom_entity_with_options(
                 if !entities.is_empty() {
                     return AecExpandOutput {
                         entities,
-                        synthetic_styles: Vec::new(),
-                        used_proxy_fallback: false,
+                        ..AecExpandOutput::default()
                     };
                 }
             }
@@ -262,6 +282,8 @@ fn decode_proxy_fallback(
             return AecExpandOutput {
                 entities: decoded.entities,
                 synthetic_styles: decoded.synthetic_styles,
+                synthetic_style_meta: decoded.synthetic_style_meta,
+                synthetic_style_font_flags: decoded.synthetic_style_font_flags,
                 used_proxy_fallback: true,
             };
         }
@@ -433,13 +455,13 @@ pub fn expand_document_custom_entities_with_options(
         linetype_complex_elements: std::collections::BTreeMap::new(),
         polyline_vertex_widths: std::collections::BTreeMap::new(),
         layout_meta: std::collections::BTreeMap::new(),
-        style_font_flags: std::collections::BTreeMap::new(),
+        style_font_flags: doc.style_font_flags.clone(),
         mtext_line_spacing: std::collections::BTreeMap::new(),
         em_height_text_handles: std::collections::BTreeSet::new(),
         embedded_rasters: Vec::new(),
     };
 
-    let mut new_styles: Vec<CadTextStyle> = Vec::new();
+    let mut style_accum = SyntheticStyleAccum::default();
     let mut em_height_handles: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let mut mtext_spacings: std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing> =
         std::collections::BTreeMap::new();
@@ -453,7 +475,7 @@ pub fn expand_document_custom_entities_with_options(
         if layout_block_names.contains(&blk_name.to_ascii_uppercase()) {
             continue;
         }
-        let (mut styles, hidden, blk_tel) = expand_entity_container(
+        let (blk_styles, hidden, blk_tel) = expand_entity_container(
             &mut blk.entities,
             &snapshot_doc,
             opts,
@@ -463,14 +485,14 @@ pub fn expand_document_custom_entities_with_options(
             &mut mtext_spacings,
             &mut next_mtext_synth_handle,
         );
-        new_styles.append(&mut styles);
+        style_accum.merge(blk_styles);
         needs_hidden_linetype |= hidden;
         telemetry.merge(blk_tel);
     }
 
     // 2. Expand & topology-solve every CadLayout ONCE (and sync matching mirror block if present).
     for lay in &mut doc.layouts {
-        let (mut styles, hidden, lay_tel) = expand_entity_container(
+        let (lay_styles, hidden, lay_tel) = expand_entity_container(
             &mut lay.entities,
             &snapshot_doc,
             opts,
@@ -480,7 +502,7 @@ pub fn expand_document_custom_entities_with_options(
             &mut mtext_spacings,
             &mut next_mtext_synth_handle,
         );
-        new_styles.append(&mut styles);
+        style_accum.merge(lay_styles);
         needs_hidden_linetype |= hidden;
         telemetry.merge(lay_tel);
 
@@ -497,8 +519,8 @@ pub fn expand_document_custom_entities_with_options(
     doc.em_height_text_handles.extend(em_height_handles);
     doc.mtext_line_spacing.extend(mtext_spacings);
 
-    // 3. Register any synthesized text styles from proxy fallback.
-    for st in new_styles {
+    // 3. Register any synthesized text styles, GDI TrueType metadata, and bold/italic flags.
+    for st in style_accum.styles {
         if !doc
             .styles
             .iter()
@@ -506,6 +528,12 @@ pub fn expand_document_custom_entities_with_options(
         {
             doc.styles.push(st);
         }
+    }
+    for (key, meta) in style_accum.style_meta {
+        doc.style_meta.entry(key).or_insert(meta);
+    }
+    for (key, flags) in style_accum.style_font_flags {
+        doc.style_font_flags.entry(key).or_insert(flags);
     }
 
     // 4. Auto-register "HIDDEN" linetype on CadDocument if absent and requested by MEP crossings.
@@ -581,19 +609,19 @@ fn expand_entity_container(
     next_em_synth_handle: &mut u64,
     mtext_spacings: &mut std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
     next_mtext_synth_handle: &mut u64,
-) -> (Vec<CadTextStyle>, bool, AecExpandTelemetry) {
+) -> (SyntheticStyleAccum, bool, AecExpandTelemetry) {
     let mut telemetry = AecExpandTelemetry::default();
     if !entities
         .iter()
         .any(|e| matches!(e.kind, CadEntityKind::CustomProxy(_)))
     {
         *remaining_budget = remaining_budget.saturating_sub(entities.len());
-        return (Vec::new(), false, telemetry);
+        return (SyntheticStyleAccum::default(), false, telemetry);
     }
 
     let old = core::mem::take(entities);
     let mut slots: Vec<ContainerSlot> = Vec::with_capacity(old.len());
-    let mut styles = Vec::new();
+    let mut styles = SyntheticStyleAccum::default();
 
     let mut walls = Vec::new();
     let mut openings = Vec::new();
@@ -635,7 +663,11 @@ fn expand_entity_container(
                     ProxyGraphicsDecoder::decode(&custom.proxy_graphics, &ent.common, doc);
                 if !decoded.entities.is_empty() {
                     telemetry.proxy_fastpath += 1;
-                    styles.append(&mut decoded.synthetic_styles);
+                    styles.extend_from_proxy(
+                        &mut decoded.synthetic_styles,
+                        decoded.synthetic_style_meta,
+                        decoded.synthetic_style_font_flags,
+                    );
                     slots.push(ContainerSlot::Direct(decoded.entities));
                     continue;
                 }
@@ -741,7 +773,11 @@ fn expand_entity_container(
                                 let mut fallback = decode_proxy_fallback(custom, &ent, doc);
                                 if !fallback.entities.is_empty() {
                                     telemetry.proxy_fastpath += 1;
-                                    styles.append(&mut fallback.synthetic_styles);
+                                    styles.extend_from_proxy(
+                                        &mut fallback.synthetic_styles,
+                                        fallback.synthetic_style_meta,
+                                        fallback.synthetic_style_font_flags,
+                                    );
                                     slots.push(ContainerSlot::Direct(fallback.entities));
                                     continue;
                                 }
@@ -756,7 +792,11 @@ fn expand_entity_container(
                         let mut fallback = decode_proxy_fallback(custom, &ent, doc);
                         if !fallback.entities.is_empty() {
                             telemetry.proxy_fastpath += 1;
-                            styles.append(&mut fallback.synthetic_styles);
+                            styles.extend_from_proxy(
+                                &mut fallback.synthetic_styles,
+                                fallback.synthetic_style_meta,
+                                fallback.synthetic_style_font_flags,
+                            );
                             slots.push(ContainerSlot::Direct(fallback.entities));
                             continue;
                         }
@@ -781,10 +821,16 @@ fn expand_entity_container(
                             MepParsedItem::Entities {
                                 entities: ents,
                                 mut synthetic_styles,
+                                synthetic_style_meta,
+                                synthetic_style_font_flags,
                                 used_proxy_fallback,
                             } => {
                                 if !ents.is_empty() {
-                                    styles.append(&mut synthetic_styles);
+                                    styles.extend_from_proxy(
+                                        &mut synthetic_styles,
+                                        synthetic_style_meta,
+                                        synthetic_style_font_flags,
+                                    );
                                     handled_used_proxy = used_proxy_fallback;
                                     handled_slot = Some(ContainerSlot::Direct(ents));
                                 }
@@ -912,7 +958,11 @@ fn expand_entity_container(
             let mut fallback = decode_proxy_fallback(custom, &ent, doc);
             if !fallback.entities.is_empty() {
                 telemetry.proxy_fastpath += 1;
-                styles.append(&mut fallback.synthetic_styles);
+                styles.extend_from_proxy(
+                    &mut fallback.synthetic_styles,
+                    fallback.synthetic_style_meta,
+                    fallback.synthetic_style_font_flags,
+                );
                 slots.push(ContainerSlot::Direct(fallback.entities));
                 continue;
             }
@@ -1100,7 +1150,7 @@ fn splice_or_fallback(
     orig: CadEntity,
     doc: &CadDocument,
     next: &mut Vec<CadEntity>,
-    styles: &mut Vec<CadTextStyle>,
+    styles: &mut SyntheticStyleAccum,
     remaining_budget: &mut usize,
     telemetry: &mut AecExpandTelemetry,
 ) {
@@ -1113,7 +1163,11 @@ fn splice_or_fallback(
         let mut fallback = decode_proxy_fallback(custom, &orig, doc);
         if !fallback.entities.is_empty() {
             telemetry.proxy_fastpath += 1;
-            styles.append(&mut fallback.synthetic_styles);
+            styles.extend_from_proxy(
+                &mut fallback.synthetic_styles,
+                fallback.synthetic_style_meta,
+                fallback.synthetic_style_font_flags,
+            );
             push_with_budget(next, fallback.entities, remaining_budget);
             return;
         }

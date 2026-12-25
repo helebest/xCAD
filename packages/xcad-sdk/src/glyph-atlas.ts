@@ -59,6 +59,8 @@ export interface GlyphFontStyle {
 
 const SERIF_CJK_TAIL = `'Songti SC', 'STSong', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`;
 const SANS_CJK_TAIL = `'PingFang SC', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`;
+const YAHEI_STACK = `'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`;
+const ARIAL_STACK = `'Arial', 'Helvetica Neue', 'Liberation Sans', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`;
 
 const CANONICAL_FONT_STACKS: ReadonlyMap<string, string> = new Map<string, string>([
   ['simsun', `'SimSun', 'NSimSun', ${SERIF_CJK_TAIL}`],
@@ -66,49 +68,55 @@ const CANONICAL_FONT_STACKS: ReadonlyMap<string, string> = new Map<string, strin
   ['simhei', `'SimHei', 'Heiti SC', 'STHeiti', ${SANS_CJK_TAIL}`],
   ['fangsong', `'FangSong', 'FangSong_GB2312', 'STFangsong', ${SERIF_CJK_TAIL}`],
   ['kaiti', `'KaiTi', 'KaiTi_GB2312', 'Kaiti SC', 'STKaiti', ${SERIF_CJK_TAIL}`],
-  ['microsoft yahei', `'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['microsoft yahei', YAHEI_STACK],
+  ['microsoft yahei light', `'Microsoft YaHei Light', ${YAHEI_STACK}`],
   ['dengxian', `'DengXian', ${SANS_CJK_TAIL}`],
-  ['arial', `'Arial', 'Helvetica Neue', 'Liberation Sans', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['dengxian light', `'DengXian Light', 'DengXian', ${SANS_CJK_TAIL}`],
+  ['arial', ARIAL_STACK],
+  ['arial narrow', `'Arial Narrow', ${ARIAL_STACK}`],
   ['times new roman', `'Times New Roman', 'Times', 'Liberation Serif', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
   ['courier new', `'Courier New', 'Courier', 'Liberation Mono', '${PRIMARY_CJK_FONT_FAMILY}', monospace`],
   ['tahoma', `'Tahoma', 'Geneva', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
   ['verdana', `'Verdana', 'Geneva', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
 ]);
 
-const CANONICAL_FONT_ALIASES: ReadonlyMap<string, string> = new Map<string, string>([
-  ['simsun', 'SimSun'],
-  ['nsimsun', 'NSimSun'],
-  ['stsong', 'SimSun'],
-  ['宋体', 'SimSun'],
-  ['新宋体', 'NSimSun'],
-  ['simhei', 'SimHei'],
-  ['stheiti', 'SimHei'],
-  ['黑体', 'SimHei'],
-  ['fangsong', 'FangSong'],
-  ['fangsong_gb2312', 'FangSong'],
-  ['simfang', 'FangSong'],
-  ['stfangsong', 'FangSong'],
-  ['仿宋', 'FangSong'],
-  ['仿宋_gb2312', 'FangSong'],
-  ['kaiti', 'KaiTi'],
-  ['kaiti_gb2312', 'KaiTi'],
-  ['simkai', 'KaiTi'],
-  ['stkaiti', 'KaiTi'],
-  ['楷体', 'KaiTi'],
-  ['楷体_gb2312', 'KaiTi'],
-  ['microsoft yahei', 'Microsoft YaHei'],
-  ['msyh', 'Microsoft YaHei'],
-  ['微软雅黑', 'Microsoft YaHei'],
-  ['dengxian', 'DengXian'],
-  ['等线', 'DengXian'],
-  ['arial', 'Arial'],
-  ['times new roman', 'Times New Roman'],
-  ['courier new', 'Courier New'],
-  ['tahoma', 'Tahoma'],
-  ['verdana', 'Verdana'],
-  ['notosanssc-xcad', PRIMARY_CJK_FONT_FAMILY],
-  ['noto sans sc', PRIMARY_CJK_FONT_FAMILY],
-]);
+const CANONICAL_FONT_ALIASES: ReadonlyMap<string, string> = (() => {
+  const m = new Map<string, string>();
+  const groups: ReadonlyArray<readonly [string, string]> = [
+    ['SimSun', 'simsun|stsong|宋体'],
+    ['NSimSun', 'nsimsun|新宋体'],
+    ['SimHei', 'simhei|stheiti|黑体'],
+    ['FangSong', 'fangsong|fangsong_gb2312|simfang|stfangsong|仿宋|仿宋_gb2312'],
+    ['KaiTi', 'kaiti|kaiti_gb2312|simkai|stkaiti|楷体|楷体_gb2312'],
+    ['Microsoft YaHei', 'microsoft yahei|msyh|msyhbd|microsoft yahei bold|microsoft yahei ui|microsoft yahei ui bold|微软雅黑'],
+    ['Microsoft YaHei Light', 'microsoft yahei light|msyhl|microsoft yahei ui light|微软雅黑 light'],
+    ['DengXian', 'dengxian|deng|dengb|dengxian bold|等线'],
+    ['DengXian Light', 'dengxian light|dengl|等线 light'],
+    ['Arial', 'arial'],
+    ['Arial Narrow', 'arial narrow|arialn|arialnb|arialni|arialnbi'],
+    ['Times New Roman', 'times new roman'],
+    ['Courier New', 'courier new'],
+    ['Tahoma', 'tahoma'],
+    ['Verdana', 'verdana'],
+    [PRIMARY_CJK_FONT_FAMILY, 'notosanssc-xcad|noto sans sc'],
+  ];
+  for (const [canon, aliases] of groups) {
+    for (const alias of aliases.split('|')) m.set(alias, canon);
+  }
+  return m;
+})();
+
+/** Resolves the CSS font-weight (`'300'` for Light families, `'700'` for bold, `'400'` otherwise). */
+export function resolveGlyphCssWeight(
+  canonicalFamily: string,
+  bold?: boolean,
+): '300' | '400' | '700' {
+  if (bold) return '700';
+  if (canonicalFamily === 'Microsoft YaHei Light' || canonicalFamily === 'DengXian Light') {
+    return '300';
+  }
+  return '400';
+}
 
 function sanitizeCssFamilyName(raw: string): string {
   return raw.replace(/['"\\\r\n;]/g, '').trim();
@@ -526,7 +534,7 @@ export class GlyphAtlas {
     );
 
     const cssStyle = fontStyle?.italic ? 'italic ' : '';
-    const cssWeight = fontStyle?.bold ? '700' : '400';
+    const cssWeight = resolveGlyphCssWeight(canonical, fontStyle?.bold);
     const formatCssFamilyToken = (family: string) =>
       /\s/.test(family) ? `"${family}"` : family;
 
@@ -656,7 +664,7 @@ export class GlyphAtlas {
     return [x, y];
   }
 
-  private _allocateCellAcrossPages(w: number, h: number): { page: number; x: number; y: number } | null {
+  private _allocateCellAcrossPages(w: number, h: number): { _page: number; _x: number; _y: number } | null {
     const paddedW = w + GLYPH_PADDING_PX * 2;
     const paddedH = h + GLYPH_PADDING_PX * 2;
     if (paddedW > ATLAS_SIZE || paddedH > ATLAS_SIZE) return null;
@@ -665,7 +673,7 @@ export class GlyphAtlas {
     for (let p = 0; p < this._pages.length; p += 1) {
       const pos = this._tryAllocateInPage(p, w, h);
       if (pos) {
-        return { page: p, x: pos[0], y: pos[1] };
+        return { _page: p, _x: pos[0], _y: pos[1] };
       }
     }
 
@@ -679,7 +687,7 @@ export class GlyphAtlas {
       this._generation += 1;
       const pos = this._tryAllocateInPage(0, w, h);
       if (pos) {
-        return { page: 0, x: pos[0], y: pos[1] };
+        return { _page: 0, _x: pos[0], _y: pos[1] };
       }
       return null;
     }
@@ -706,7 +714,7 @@ export class GlyphAtlas {
 
     const pos = this._tryAllocateInPage(lruPage, w, h);
     if (pos) {
-      return { page: lruPage, x: pos[0], y: pos[1] };
+      return { _page: lruPage, _x: pos[0], _y: pos[1] };
     }
     return null;
   }
@@ -744,13 +752,14 @@ export class GlyphAtlas {
     const baselineY = Math.round(bucket * 1.08) + pad;
     const drawX = Math.round(bucket * 0.15) + pad;
 
+    const canonical = normalizeCanonicalFontFamily(fontStyle?.fontFamily);
     const fontStack = resolveGlyphFontStack(
       fontStyle?.fontFamily,
       this._fontFamily,
       this._registeredWebFonts,
     );
     const cssStyle = fontStyle?.italic ? 'italic ' : '';
-    const cssWeight = fontStyle?.bold ? '700' : '400';
+    const cssWeight = resolveGlyphCssWeight(canonical, fontStyle?.bold);
 
     ctx.clearRect(0, 0, cellW, cellH);
     ctx.font = `${cssStyle}${cssWeight} ${bucket}px ${fontStack}`;
@@ -795,7 +804,7 @@ export class GlyphAtlas {
           }
         }
       }
-      return { minX: bMinX, minY: bMinY, maxX: bMaxX, maxY: bMaxY };
+      return { _minX: bMinX, _minY: bMinY, _maxX: bMaxX, _maxY: bMaxY };
     };
 
     ctx.fillText(char, drawX, baselineY);
@@ -806,7 +815,7 @@ export class GlyphAtlas {
     // Guard U+25CB ('○'): some fonts draw a small geometric circle (< 0.72 * bucket) instead of
     // a fullwidth CJK-height ring. Synthesize a crisp 0.82 * bucket vector ring so dates like
     // "二○二六年" align uniformly with surrounding fullwidth CJK glyphs.
-    const measuredH = bounds.maxY >= bounds.minY ? bounds.maxY - bounds.minY + 1 : 0;
+    const measuredH = bounds._maxY >= bounds._minY ? bounds._maxY - bounds._minY + 1 : 0;
     if (
       char === '\u25cb' &&
       measuredH < 0.72 * bucket &&
@@ -831,7 +840,7 @@ export class GlyphAtlas {
       bounds = scanAlphaBounds(data);
     }
 
-    const { minX, minY, maxX, maxY } = bounds;
+    const { _minX: minX, _minY: minY, _maxX: maxX, _maxY: maxY } = bounds;
     if (maxX < minX || maxY < minY) {
       return {
         status: 'ok',
@@ -854,7 +863,7 @@ export class GlyphAtlas {
     const gh = maxY - minY + 1;
     const slot = this._allocateCellAcrossPages(gw, gh);
     if (!slot) return { status: 'atlas-full' };
-    const { page: atlasPage, x: atlasX, y: atlasY } = slot;
+    const { _page: atlasPage, _x: atlasX, _y: atlasY } = slot;
 
     // Upload glyph bitmap surrounded by 2px zeroed anti-bleed border.
     const uploadW = gw + pad * 2;

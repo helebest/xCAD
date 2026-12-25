@@ -14,7 +14,12 @@ use xxhash_rust::xxh3::xxh3_64;
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
-/// Current XCF geometric encoder version (`12`: scale-invariant block text layout removing
+/// Current XCF geometric encoder version (`13`: `ProxyGraphics` `0x26 Text2Unicode` GDI
+/// TrueType `typeface`/`bold`/`italic` metadata propagation across all AEC/MEP proxy paths,
+/// source-aware TrueType vs SHX detection with conservative extensionless mainstream family
+/// coverage, Tier-2 calibrated `unitsPerEm / capHeight` ratios and 95-entry printable ASCII
+/// per-mille advance tables for `Microsoft YaHei`, `Microsoft YaHei Light`, `DengXian`,
+/// `DengXian Light`, and `Arial Narrow`; `12`: scale-invariant block text layout removing
 /// `1e-4`/`1e-6` local text height floors, unified `STYLE.fixed_height` C1->C2->C3 inheritance
 /// across DXF/DWG/ProxyGraphics/vectorizer, `MTEXT` `\A1`/`\A2` inline vertical alignment,
 /// micro-scale `\p` auto-unit disambiguation, and relative local tolerances for `Aligned`/`Fit`,
@@ -39,7 +44,7 @@ pub const XCAD_SCHEMA_VERSION: i64 = 2;
 /// with `$INSUNITS` mm scaling, block spline caching, `2000`-period dash guard, and Stage 8
 /// post-`f32` RTE sliver elision with isolated `1-ULP` micro-entity nudging; `4` added
 /// CJK/BigFont/GB-narrow & TrueType Cap-Height typography metrics).
-pub const CURRENT_XCF_ENCODER_VERSION: i64 = 12;
+pub const CURRENT_XCF_ENCODER_VERSION: i64 = 13;
 
 /// Default number of read-only SQLite WAL connections in `StorageRepo`'s read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 16;

@@ -241,6 +241,20 @@ export interface TileGpuSlot {
 
 const utf8Decoder = new TextDecoder('utf-8');
 
+function getSliceU32(
+  buf: ArrayBuffer,
+  srcU32: Uint32Array | null,
+  s: XcfChunkSlice,
+): { _u32: Uint32Array; _base: number } {
+  if (srcU32 && (s.byteOffset & 3) === 0) {
+    return { _u32: srcU32, _base: s.byteOffset >>> 2 };
+  }
+  return {
+    _u32: new Uint32Array(buf.slice(s.byteOffset, s.byteOffset + (s.byteLength & ~3))),
+    _base: 0,
+  };
+}
+
 function getAllSlices(
   indexed: XcfIndexedPayload,
   tag: 'LIN0' | 'TRI0' | 'TXT0' | 'VPC0',
@@ -253,6 +267,25 @@ function getAllSlices(
 
 type VaoAttribSpec = readonly [size: number, kind: 0 | 1 | 2, offset: number];
 
+const TRI_VAO_SPECS: readonly VaoAttribSpec[] = [[2, 0, 0], [2, 0, 8], [2, 0, 16], [4, 1, 24], [1, 2, 28], [1, 2, 32]];
+const LINE_VAO_SPECS: readonly VaoAttribSpec[] = [[2, 0, 0], [2, 0, 8], [4, 1, 16], [1, 2, 20], [1, 2, 24]];
+
+function bindVaoSpecs(
+  gl: WebGL2RenderingContext,
+  stride: number,
+  baseByteOffset: number,
+  specs: readonly VaoAttribSpec[],
+  enableAndDivisor = false,
+  instanced = false,
+): void {
+  specs.forEach(([size, kind, off], loc) => {
+    if (enableAndDivisor) gl.enableVertexAttribArray(loc);
+    if (kind === 2) gl.vertexAttribIPointer(loc, size, gl.UNSIGNED_INT, stride, baseByteOffset + off);
+    else gl.vertexAttribPointer(loc, size, kind === 1 ? gl.UNSIGNED_BYTE : gl.FLOAT, kind === 1, stride, baseByteOffset + off);
+    if (enableAndDivisor && instanced) gl.vertexAttribDivisor(loc, 1);
+  });
+}
+
 function configureVao(
   gl: WebGL2RenderingContext,
   vao: WebGLVertexArrayObject,
@@ -263,12 +296,7 @@ function configureVao(
 ): void {
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  specs.forEach(([size, kind, off], loc) => {
-    gl.enableVertexAttribArray(loc);
-    if (kind === 2) gl.vertexAttribIPointer(loc, size, gl.UNSIGNED_INT, stride, off);
-    else gl.vertexAttribPointer(loc, size, kind === 1 ? gl.UNSIGNED_BYTE : gl.FLOAT, kind === 1, stride, off);
-    if (instanced) gl.vertexAttribDivisor(loc, 1);
-  });
+  bindVaoSpecs(gl, stride, 0, specs, true, instanced);
   gl.bindVertexArray(null);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
@@ -277,10 +305,10 @@ const configureFlatVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObjec
   configureVao(gl, vao, vbo, FLAT_VERTEX_STRIDE, [[2, 0, 0], [4, 1, 8], [1, 2, 12], [1, 2, 16]]);
 
 const configureTriVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
-  configureVao(gl, vao, vbo, XCF_TRI0_RECORD_BYTES, [[2, 0, 0], [2, 0, 8], [2, 0, 16], [4, 1, 24], [1, 2, 28], [1, 2, 32]], true);
+  configureVao(gl, vao, vbo, XCF_TRI0_RECORD_BYTES, TRI_VAO_SPECS, true);
 
 const configureLineVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
-  configureVao(gl, vao, vbo, XCF_LIN0_RECORD_BYTES, [[2, 0, 0], [2, 0, 8], [4, 1, 16], [1, 2, 20], [1, 2, 24]], true);
+  configureVao(gl, vao, vbo, XCF_LIN0_RECORD_BYTES, LINE_VAO_SPECS, true);
 
 const configureTextVao = (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void =>
   configureVao(gl, vao, vbo, TEXT_VERTEX_STRIDE, [[2, 0, 0], [2, 0, 8], [4, 1, 16], [1, 2, 20], [1, 2, 24]]);
@@ -335,6 +363,7 @@ export class SceneGpuResident implements GpuResidentHandle {
 
   _sceneGen = 0;
   _layerMaskGen = 0;
+  _hostEncoderVersion = 0;
   pass2Batches: Pass2Batch[] = [];
   _pass2Dirty = false;
   pass2MergeCount = 0;
@@ -424,31 +453,22 @@ export class SceneGpuResident implements GpuResidentHandle {
     }
   }
 
+  private _makeVaoVbo(
+    configure: (gl: WebGL2RenderingContext, vao: WebGLVertexArrayObject, vbo: WebGLBuffer) => void,
+  ): [WebGLVertexArrayObject, WebGLBuffer] {
+    const vbo = this._allocBuffer();
+    const vao = this._allocVao();
+    configure(this._ctx.gl, vao, vbo);
+    return [vao, vbo];
+  }
+
   private _allocateSlot(slotId: number, hairlineCutoff: number): TileGpuSlot {
-    const gl = this._ctx.gl;
-    const opaqueTriVbo = this._allocBuffer();
-    const opaqueTriVao = this._allocVao();
-    configureFlatVao(gl, opaqueTriVao, opaqueTriVbo);
-
-    const transTriVbo = this._allocBuffer();
-    const transTriVao = this._allocVao();
-    configureTriVao(gl, transTriVao, transTriVbo);
-
-    const opaqueHairlineVbo = this._allocBuffer();
-    const opaqueHairlineVao = this._allocVao();
-    configureFlatVao(gl, opaqueHairlineVao, opaqueHairlineVbo);
-
-    const opaqueDotVbo = this._allocBuffer();
-    const opaqueDotVao = this._allocVao();
-    configureFlatVao(gl, opaqueDotVao, opaqueDotVbo);
-
-    const opaqueLineVbo = this._allocBuffer();
-    const opaqueLineVao = this._allocVao();
-    configureLineVao(gl, opaqueLineVao, opaqueLineVbo);
-
-    const transLineVbo = this._allocBuffer();
-    const transLineVao = this._allocVao();
-    configureLineVao(gl, transLineVao, transLineVbo);
+    const [opaqueTriVao, opaqueTriVbo] = this._makeVaoVbo(configureFlatVao);
+    const [transTriVao, transTriVbo] = this._makeVaoVbo(configureTriVao);
+    const [opaqueHairlineVao, opaqueHairlineVbo] = this._makeVaoVbo(configureFlatVao);
+    const [opaqueDotVao, opaqueDotVbo] = this._makeVaoVbo(configureFlatVao);
+    const [opaqueLineVao, opaqueLineVbo] = this._makeVaoVbo(configureLineVao);
+    const [transLineVao, transLineVbo] = this._makeVaoVbo(configureLineVao);
 
     return {
       slotId,
@@ -480,18 +500,26 @@ export class SceneGpuResident implements GpuResidentHandle {
   }
 
   private _freeSlot(slot: TileGpuSlot): void {
-    this._freeVao(slot.opaqueTriVao);
-    this._freeBuffer(slot.opaqueTriVbo);
-    this._freeVao(slot.transTriVao);
-    this._freeBuffer(slot.transTriVbo);
-    this._freeVao(slot.opaqueHairlineVao);
-    this._freeBuffer(slot.opaqueHairlineVbo);
-    this._freeVao(slot.opaqueDotVao);
-    this._freeBuffer(slot.opaqueDotVbo);
-    this._freeVao(slot.opaqueLineVao);
-    this._freeBuffer(slot.opaqueLineVbo);
-    this._freeVao(slot.transLineVao);
-    this._freeBuffer(slot.transLineVbo);
+    for (const vao of [
+      slot.opaqueTriVao,
+      slot.transTriVao,
+      slot.opaqueHairlineVao,
+      slot.opaqueDotVao,
+      slot.opaqueLineVao,
+      slot.transLineVao,
+    ]) {
+      this._freeVao(vao);
+    }
+    for (const vbo of [
+      slot.opaqueTriVbo,
+      slot.transTriVbo,
+      slot.opaqueHairlineVbo,
+      slot.opaqueDotVbo,
+      slot.opaqueLineVbo,
+      slot.transLineVbo,
+    ]) {
+      this._freeBuffer(vbo);
+    }
   }
 
   private _allocateCoreHandles(): void {
@@ -505,27 +533,15 @@ export class SceneGpuResident implements GpuResidentHandle {
 
     this.baseSlot = this._allocateSlot(-1, HAIRLINE_LWT_MAX_01MM);
 
-    this._textVbo = this._allocBuffer();
-    this._textVao = this._allocVao();
-    configureTextVao(gl, this._textVao, this._textVbo);
+    [this._textVao, this._textVbo] = this._makeVaoVbo(configureTextVao);
     this._textVboByteCapacity = 0;
 
-    this._clipVbo = this._allocBuffer();
-    this._clipVao = this._allocVao();
-    gl.bindVertexArray(this._clipVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this._clipVbo);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
-    gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    [this._clipVao, this._clipVbo] = this._makeVaoVbo((g, vao, vbo) =>
+      configureVao(g, vao, vbo, 8, [[2, 0, 0]]),
+    );
 
-    this._imageQuadVbo = this._allocBuffer();
-    this._imageQuadVao = this._allocVao();
-    configureImageQuadVao(gl, this._imageQuadVao, this._imageQuadVbo);
-
-    this._placeholderLineVbo = this._allocBuffer();
-    this._placeholderLineVao = this._allocVao();
-    configureFlatVao(gl, this._placeholderLineVao, this._placeholderLineVbo);
+    [this._imageQuadVao, this._imageQuadVbo] = this._makeVaoVbo(configureImageQuadVao);
+    [this._placeholderLineVao, this._placeholderLineVbo] = this._makeVaoVbo(configureFlatVao);
 
     this._resident = true;
   }
@@ -596,6 +612,14 @@ export class SceneGpuResident implements GpuResidentHandle {
     );
   }
 
+  private _syncLayerUbo(byteOffset = 0, data: Uint32Array = this._layerMaskWords): void {
+    if (!this._resident || !this._layerUbo) return;
+    const gl = this._ctx.gl;
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, byteOffset, data);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+  }
+
   setLayerVisibility(layerId: number, visible: boolean): void {
     if (this._disposed) return;
     const id = layerId & 0xffff;
@@ -606,29 +630,14 @@ export class SceneGpuResident implements GpuResidentHandle {
     if (next === prev) return;
     this._layerMaskWords[wordIdx] = next;
     this._layerMaskGen += 1;
-
-    if (this._resident && this._layerUbo) {
-      const gl = this._ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
-      gl.bufferSubData(
-        gl.UNIFORM_BUFFER,
-        wordIdx * 4,
-        this._layerMaskWords.subarray(wordIdx, wordIdx + 1),
-      );
-      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-    }
+    this._syncLayerUbo(wordIdx * 4, this._layerMaskWords.subarray(wordIdx, wordIdx + 1));
   }
 
   setAllLayersVisibility(visible: boolean): void {
     if (this._disposed) return;
     this._layerMaskWords.fill(visible ? 0xffffffff : 0x00000000);
     this._layerMaskGen += 1;
-    if (this._resident && this._layerUbo) {
-      const gl = this._ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this._layerMaskWords);
-      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-    }
+    this._syncLayerUbo();
   }
 
   getLayerVisibleBitset(): Uint32Array {
@@ -642,12 +651,7 @@ export class SceneGpuResident implements GpuResidentHandle {
       this._layerMaskWords[i] = words[i]!;
     }
     this._layerMaskGen += 1;
-    if (this._resident && this._layerUbo) {
-      const gl = this._ctx.gl;
-      gl.bindBuffer(gl.UNIFORM_BUFFER, this._layerUbo);
-      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this._layerMaskWords);
-      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-    }
+    this._syncLayerUbo();
   }
 
   private _packOpaqueLinesIntoSlot(
@@ -656,14 +660,13 @@ export class SceneGpuResident implements GpuResidentHandle {
     linSlices: readonly XcfChunkSlice[],
     hairlineCutoff: number,
     collectTransAndHist: boolean,
-  ): Array<{ byteOff: number; drawOrder: number; viewportId: number }> {
+  ): Array<{ _byteOff: number; _drawOrder: number; _viewportId: number }> {
     const gl = this._ctx.gl;
-    const dv = new DataView(buf);
     const srcU32 = (buf.byteLength & 3) === 0 ? new Uint32Array(buf) : null;
     const hairCounts = new Uint32Array(256);
     const heavyCounts = new Uint32Array(256);
     const dotCounts = new Uint32Array(256);
-    const transLines: Array<{ byteOff: number; drawOrder: number; viewportId: number }> = [];
+    const transLines: Array<{ _byteOff: number; _drawOrder: number; _viewportId: number }> = [];
     let totalHair = 0;
     let totalHeavy = 0;
     let totalDot = 0;
@@ -674,93 +677,47 @@ export class SceneGpuResident implements GpuResidentHandle {
 
     for (const s of linSlices) {
       const count = Math.floor(s.byteLength / XCF_LIN0_RECORD_BYTES);
-      if (srcU32 && (s.byteOffset & 3) === 0) {
-        let base = s.byteOffset >>> 2;
-        for (let i = 0; i < count; i += 1, base += LIN0_U32S) {
-          const rgbaWord = srcU32[base + 4]!;
-          const alpha = (rgbaWord >>> 24) & 0xff;
-          const metaWord = srcU32[base + 5]!;
-          const viewportId = (metaWord >>> 16) & 0xff;
-          const orderAndFlags = srcU32[base + 6]!;
-          if (alpha < 255) {
-            if (collectTransAndHist) {
-              transLines.push({
-                byteOff: base << 2,
-                drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
-                viewportId,
-              });
-            }
-          } else {
-            const p0x = srcU32[base]!;
-            const p0y = srcU32[base + 1]!;
-            const p1x = srcU32[base + 2]!;
-            const p1y = srcU32[base + 3]!;
-            const isZeroLen =
-              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
-              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
-            const lwt01mm = (metaWord >>> 24) & 0xff;
-            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
-              dotCounts[viewportId] = (dotCounts[viewportId] ?? 0) + 1;
-              totalDot += 1;
-            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0) {
-              hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
-              totalHair += 1;
-            } else {
-              if (collectTransAndHist) {
-                slot.opaqueLineLwtHist[lwt01mm] = (slot.opaqueLineLwtHist[lwt01mm] ?? 0) + 1;
-              }
-              if (lwt01mm <= hairlineCutoff) {
-                hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
-                totalHair += 1;
-              } else {
-                heavyCounts[viewportId] = (heavyCounts[viewportId] ?? 0) + 1;
-                totalHeavy += 1;
-              }
-            }
+      const { _u32: u32, _base: startBase } = getSliceU32(buf, srcU32, s);
+      for (let i = 0, base = startBase; i < count; i += 1, base += LIN0_U32S) {
+        const rgbaWord = u32[base + 4]!;
+        const alpha = (rgbaWord >>> 24) & 0xff;
+        const metaWord = u32[base + 5]!;
+        const viewportId = (metaWord >>> 16) & 0xff;
+        const orderAndFlags = u32[base + 6]!;
+        if (alpha < 255) {
+          if (collectTransAndHist) {
+            transLines.push({
+              _byteOff: s.byteOffset + i * XCF_LIN0_RECORD_BYTES,
+              _drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+              _viewportId: viewportId,
+            });
           }
-        }
-      } else {
-        for (let i = 0; i < count; i += 1) {
-          const o = s.byteOffset + i * XCF_LIN0_RECORD_BYTES;
-          const alpha = dv.getUint8(o + 19);
-          const viewportId = dv.getUint8(o + 22);
-          const lwt01mm = dv.getUint8(o + 23);
-          const orderAndFlags = dv.getUint32(o + 24, true);
-          if (alpha < 255) {
-            if (collectTransAndHist) {
-              transLines.push({
-                byteOff: o,
-                drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
-                viewportId,
-              });
-            }
+        } else {
+          const p0x = u32[base]!;
+          const p0y = u32[base + 1]!;
+          const p1x = u32[base + 2]!;
+          const p1y = u32[base + 3]!;
+          const isZeroLen =
+            (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
+            (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
+          const lwt01mm = (metaWord >>> 24) & 0xff;
+          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+          if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
+            dotCounts[viewportId] = (dotCounts[viewportId] ?? 0) + 1;
+            totalDot += 1;
+          } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0) {
+            hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
+            totalHair += 1;
           } else {
-            const p0x = dv.getUint32(o, true);
-            const p0y = dv.getUint32(o + 4, true);
-            const p1x = dv.getUint32(o + 8, true);
-            const p1y = dv.getUint32(o + 12, true);
-            const isZeroLen =
-              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
-              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
-            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
-              dotCounts[viewportId] = (dotCounts[viewportId] ?? 0) + 1;
-              totalDot += 1;
-            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0) {
+            if (collectTransAndHist) {
+              slot.opaqueLineLwtHist[lwt01mm] = (slot.opaqueLineLwtHist[lwt01mm] ?? 0) + 1;
+            }
+            if (lwt01mm <= hairlineCutoff) {
               hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
               totalHair += 1;
             } else {
-              if (collectTransAndHist) {
-                slot.opaqueLineLwtHist[lwt01mm] = (slot.opaqueLineLwtHist[lwt01mm] ?? 0) + 1;
-              }
-              if (lwt01mm <= hairlineCutoff) {
-                hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
-                totalHair += 1;
-              } else {
-                heavyCounts[viewportId] = (heavyCounts[viewportId] ?? 0) + 1;
-                totalHeavy += 1;
-              }
+              heavyCounts[viewportId] = (heavyCounts[viewportId] ?? 0) + 1;
+              totalHeavy += 1;
             }
           }
         }
@@ -805,110 +762,56 @@ export class SceneGpuResident implements GpuResidentHandle {
     if (packedHair || packedHeavy || packedDot) {
       for (const s of linSlices) {
         const count = Math.floor(s.byteLength / XCF_LIN0_RECORD_BYTES);
-        if (srcU32 && (s.byteOffset & 3) === 0) {
-          let base = s.byteOffset >>> 2;
-          for (let i = 0; i < count; i += 1, base += LIN0_U32S) {
-            const rgbaWord = srcU32[base + 4]!;
-            if (((rgbaWord >>> 24) & 0xff) < 255) continue;
-            const metaWord = srcU32[base + 5]!;
-            const viewportId = (metaWord >>> 16) & 0xff;
-            const lwt01mm = (metaWord >>> 24) & 0xff;
-            const orderAndFlags = srcU32[base + 6]!;
-            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+        const { _u32: u32, _base: startBase } = getSliceU32(buf, srcU32, s);
+        for (let i = 0, base = startBase; i < count; i += 1, base += LIN0_U32S) {
+          const rgbaWord = u32[base + 4]!;
+          if (((rgbaWord >>> 24) & 0xff) < 255) continue;
+          const metaWord = u32[base + 5]!;
+          const viewportId = (metaWord >>> 16) & 0xff;
+          const lwt01mm = (metaWord >>> 24) & 0xff;
+          const orderAndFlags = u32[base + 6]!;
+          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
 
-            const p0x = srcU32[base]!;
-            const p0y = srcU32[base + 1]!;
-            const p1x = srcU32[base + 2]!;
-            const p1y = srcU32[base + 3]!;
-            const isZeroLen =
-              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
-              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
+          const p0x = u32[base]!;
+          const p0y = u32[base + 1]!;
+          const p1x = u32[base + 2]!;
+          const p1y = u32[base + 3]!;
+          const isZeroLen =
+            (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
+            (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
 
-            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
-              const w = dotWrite[viewportId]!;
-              packedDot![w] = p0x;
-              packedDot![w + 1] = p0y;
-              packedDot![w + 2] = rgbaWord;
-              packedDot![w + 3] = metaWord;
-              packedDot![w + 4] = orderAndFlags;
-              dotWrite[viewportId] = w + FLAT_VERTEX_U32S;
-            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= hairlineCutoff) {
-              const w = hairWrite[viewportId]!;
-              packedHair![w] = p0x;
-              packedHair![w + 1] = p0y;
-              packedHair![w + 2] = rgbaWord;
-              packedHair![w + 3] = metaWord;
-              packedHair![w + 4] = orderAndFlags;
-              packedHair![w + 5] = p1x;
-              packedHair![w + 6] = p1y;
-              packedHair![w + 7] = rgbaWord;
-              packedHair![w + 8] = metaWord;
-              packedHair![w + 9] = orderAndFlags;
-              hairWrite[viewportId] = w + FLAT_VERTEX_U32S * 2;
-            } else {
-              const w = heavyWrite[viewportId]!;
-              packedHeavy![w] = p0x;
-              packedHeavy![w + 1] = p0y;
-              packedHeavy![w + 2] = p1x;
-              packedHeavy![w + 3] = p1y;
-              packedHeavy![w + 4] = rgbaWord;
-              packedHeavy![w + 5] = metaWord;
-              packedHeavy![w + 6] = orderAndFlags;
-              packedHeavy![w + 7] = srcU32[base + 7]!;
-              heavyWrite[viewportId] = w + LIN0_U32S;
-            }
-          }
-        } else {
-          for (let i = 0; i < count; i += 1) {
-            const o = s.byteOffset + i * XCF_LIN0_RECORD_BYTES;
-            const rgbaWord = dv.getUint32(o + 16, true);
-            if (((rgbaWord >>> 24) & 0xff) < 255) continue;
-            const metaWord = dv.getUint32(o + 20, true);
-            const viewportId = (metaWord >>> 16) & 0xff;
-            const lwt01mm = (metaWord >>> 24) & 0xff;
-            const orderAndFlags = dv.getUint32(o + 24, true);
-            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-            const p0x = dv.getUint32(o, true);
-            const p0y = dv.getUint32(o + 4, true);
-            const p1x = dv.getUint32(o + 8, true);
-            const p1y = dv.getUint32(o + 12, true);
-            const isZeroLen =
-              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
-              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
-
-            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
-              const w = dotWrite[viewportId]!;
-              packedDot![w] = p0x;
-              packedDot![w + 1] = p0y;
-              packedDot![w + 2] = rgbaWord;
-              packedDot![w + 3] = metaWord;
-              packedDot![w + 4] = orderAndFlags;
-              dotWrite[viewportId] = w + FLAT_VERTEX_U32S;
-            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= hairlineCutoff) {
-              const w = hairWrite[viewportId]!;
-              packedHair![w] = p0x;
-              packedHair![w + 1] = p0y;
-              packedHair![w + 2] = rgbaWord;
-              packedHair![w + 3] = metaWord;
-              packedHair![w + 4] = orderAndFlags;
-              packedHair![w + 5] = p1x;
-              packedHair![w + 6] = p1y;
-              packedHair![w + 7] = rgbaWord;
-              packedHair![w + 8] = metaWord;
-              packedHair![w + 9] = orderAndFlags;
-              hairWrite[viewportId] = w + FLAT_VERTEX_U32S * 2;
-            } else {
-              const w = heavyWrite[viewportId]!;
-              packedHeavy![w] = p0x;
-              packedHeavy![w + 1] = p0y;
-              packedHeavy![w + 2] = p1x;
-              packedHeavy![w + 3] = p1y;
-              packedHeavy![w + 4] = rgbaWord;
-              packedHeavy![w + 5] = metaWord;
-              packedHeavy![w + 6] = orderAndFlags;
-              packedHeavy![w + 7] = dv.getUint32(o + 28, true);
-              heavyWrite[viewportId] = w + LIN0_U32S;
-            }
+          if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
+            const w = dotWrite[viewportId]!;
+            packedDot![w] = p0x;
+            packedDot![w + 1] = p0y;
+            packedDot![w + 2] = rgbaWord;
+            packedDot![w + 3] = metaWord;
+            packedDot![w + 4] = orderAndFlags;
+            dotWrite[viewportId] = w + FLAT_VERTEX_U32S;
+          } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= hairlineCutoff) {
+            const w = hairWrite[viewportId]!;
+            packedHair![w] = p0x;
+            packedHair![w + 1] = p0y;
+            packedHair![w + 2] = rgbaWord;
+            packedHair![w + 3] = metaWord;
+            packedHair![w + 4] = orderAndFlags;
+            packedHair![w + 5] = p1x;
+            packedHair![w + 6] = p1y;
+            packedHair![w + 7] = rgbaWord;
+            packedHair![w + 8] = metaWord;
+            packedHair![w + 9] = orderAndFlags;
+            hairWrite[viewportId] = w + FLAT_VERTEX_U32S * 2;
+          } else {
+            const w = heavyWrite[viewportId]!;
+            packedHeavy![w] = p0x;
+            packedHeavy![w + 1] = p0y;
+            packedHeavy![w + 2] = p1x;
+            packedHeavy![w + 3] = p1y;
+            packedHeavy![w + 4] = rgbaWord;
+            packedHeavy![w + 5] = metaWord;
+            packedHeavy![w + 6] = orderAndFlags;
+            packedHeavy![w + 7] = u32[base + 7]!;
+            heavyWrite[viewportId] = w + LIN0_U32S;
           }
         }
       }
@@ -939,6 +842,27 @@ export class SceneGpuResident implements GpuResidentHandle {
     return transLines;
   }
 
+  private _uploadTransRecords(
+    vbo: WebGLBuffer,
+    fullBytes: Uint8Array,
+    records: Array<{ _byteOff: number; _drawOrder: number; _viewportId: number }>,
+    recordBytes: number,
+  ): Pass2PrimMeta[] {
+    const gl = this._ctx.gl;
+    records.sort((a, b) => a._drawOrder - b._drawOrder);
+    if (records.length === 0) {
+      this._uploadBufferData(gl.ARRAY_BUFFER, vbo, 0, gl.STATIC_DRAW);
+      return [];
+    }
+    const packed = new Uint8Array(records.length * recordBytes);
+    for (let i = 0; i < records.length; i += 1) {
+      const srcOff = records[i]!._byteOff;
+      packed.set(fullBytes.subarray(srcOff, srcOff + recordBytes), i * recordBytes);
+    }
+    this._uploadBufferData(gl.ARRAY_BUFFER, vbo, packed, gl.STATIC_DRAW);
+    return records.map((t) => ({ _drawOrder: t._drawOrder, _viewportId: t._viewportId }));
+  }
+
   private _populateSlot(slot: TileGpuSlot, indexed: XcfIndexedPayload, hairlineCutoff: number): void {
     const gl = this._ctx.gl;
     const buf = indexed.buffer;
@@ -949,75 +873,40 @@ export class SceneGpuResident implements GpuResidentHandle {
     // 1. LIN0
     const linSlices = getAllSlices(indexed, 'LIN0');
     const transLines = this._packOpaqueLinesIntoSlot(slot, buf, linSlices, hairlineCutoff, true);
-    transLines.sort((a, b) => a.drawOrder - b.drawOrder);
-    if (transLines.length > 0) {
-      const packedTrans = new Uint8Array(transLines.length * XCF_LIN0_RECORD_BYTES);
-      for (let i = 0; i < transLines.length; i += 1) {
-        const srcOff = transLines[i]!.byteOff;
-        packedTrans.set(
-          fullBytes.subarray(srcOff, srcOff + XCF_LIN0_RECORD_BYTES),
-          i * XCF_LIN0_RECORD_BYTES,
-        );
-      }
-      slot.transLineMeta = transLines.map((t) => ({
-        _drawOrder: t.drawOrder,
-        _viewportId: t.viewportId,
-      }));
-      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transLineVbo, packedTrans, gl.STATIC_DRAW);
-    } else {
-      slot.transLineMeta = [];
-      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transLineVbo, 0, gl.STATIC_DRAW);
-    }
+    slot.transLineMeta = this._uploadTransRecords(
+      slot.transLineVbo,
+      fullBytes,
+      transLines,
+      XCF_LIN0_RECORD_BYTES,
+    );
 
     // 2. TRI0
     const triSlices = getAllSlices(indexed, 'TRI0');
     const triCounts = new Uint32Array(256);
-    const transTris: Array<{ byteOff: number; drawOrder: number; viewportId: number }> = [];
+    const transTris: Array<{ _byteOff: number; _drawOrder: number; _viewportId: number }> = [];
     let totalOpaqueTris = 0;
 
     for (const s of triSlices) {
       const count = Math.floor(s.byteLength / XCF_TRI0_RECORD_BYTES);
-      if (srcU32 && (s.byteOffset & 3) === 0) {
-        let base = s.byteOffset >>> 2;
-        for (let i = 0; i < count; i += 1, base += TRI0_U32S) {
-          const rgbaWord = srcU32[base + 6]!;
-          const alpha = (rgbaWord >>> 24) & 0xff;
-          const metaWord = srcU32[base + 7]!;
-          const viewportId = (metaWord >>> 16) & 0xff;
-          const orderAndFlags = srcU32[base + 8]!;
-          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-          const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
-          const isTranslucent = !isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255);
-          if (isTranslucent) {
-            transTris.push({
-              byteOff: base << 2,
-              drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
-              viewportId,
-            });
-          } else {
-            triCounts[viewportId] = (triCounts[viewportId] ?? 0) + 1;
-            totalOpaqueTris += 1;
-          }
-        }
-      } else {
-        for (let i = 0; i < count; i += 1) {
-          const o = s.byteOffset + i * XCF_TRI0_RECORD_BYTES;
-          const alpha = dv.getUint8(o + 27);
-          const viewportId = dv.getUint8(o + 30);
-          const orderAndFlags = dv.getUint32(o + 32, true);
-          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-          const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
-          const isTranslucent = !isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255);
-          if (isTranslucent) {
-            transTris.push({
-              byteOff: o,
-              drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
-              viewportId,
-            });
-          } else {
-            triCounts[viewportId] = (triCounts[viewportId] ?? 0) + 1;
-            totalOpaqueTris += 1;
-          }
+      const { _u32: u32, _base: startBase } = getSliceU32(buf, srcU32, s);
+      for (let i = 0, base = startBase; i < count; i += 1, base += TRI0_U32S) {
+        const rgbaWord = u32[base + 6]!;
+        const alpha = (rgbaWord >>> 24) & 0xff;
+        const metaWord = u32[base + 7]!;
+        const viewportId = (metaWord >>> 16) & 0xff;
+        const orderAndFlags = u32[base + 8]!;
+        const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+        const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
+        const isTranslucent = !isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255);
+        if (isTranslucent) {
+          transTris.push({
+            _byteOff: s.byteOffset + i * XCF_TRI0_RECORD_BYTES,
+            _drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+            _viewportId: viewportId,
+          });
+        } else {
+          triCounts[viewportId] = (triCounts[viewportId] ?? 0) + 1;
+          totalOpaqueTris += 1;
         }
       }
     }
@@ -1038,70 +927,27 @@ export class SceneGpuResident implements GpuResidentHandle {
       const packedTris = new Uint32Array(totalOpaqueTris * FLAT_VERTEX_U32S * 3);
       for (const s of triSlices) {
         const count = Math.floor(s.byteLength / XCF_TRI0_RECORD_BYTES);
-        if (srcU32 && (s.byteOffset & 3) === 0) {
-          let base = s.byteOffset >>> 2;
-          for (let i = 0; i < count; i += 1, base += TRI0_U32S) {
-            const rgbaWord = srcU32[base + 6]!;
-            const alpha = (rgbaWord >>> 24) & 0xff;
-            const metaWord = srcU32[base + 7]!;
-            const viewportId = (metaWord >>> 16) & 0xff;
-            const orderAndFlags = srcU32[base + 8]!;
-            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-            const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
-            if (!isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255)) continue;
+        const { _u32: u32, _base: startBase } = getSliceU32(buf, srcU32, s);
+        for (let i = 0, base = startBase; i < count; i += 1, base += TRI0_U32S) {
+          const rgbaWord = u32[base + 6]!;
+          const alpha = (rgbaWord >>> 24) & 0xff;
+          const metaWord = u32[base + 7]!;
+          const viewportId = (metaWord >>> 16) & 0xff;
+          const orderAndFlags = u32[base + 8]!;
+          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+          const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
+          if (!isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255)) continue;
 
-            const w = triWrite[viewportId]!;
-            packedTris[w] = srcU32[base]!;
-            packedTris[w + 1] = srcU32[base + 1]!;
-            packedTris[w + 2] = rgbaWord;
-            packedTris[w + 3] = metaWord;
-            packedTris[w + 4] = orderAndFlags;
-
-            packedTris[w + 5] = srcU32[base + 2]!;
-            packedTris[w + 6] = srcU32[base + 3]!;
-            packedTris[w + 7] = rgbaWord;
-            packedTris[w + 8] = metaWord;
-            packedTris[w + 9] = orderAndFlags;
-
-            packedTris[w + 10] = srcU32[base + 4]!;
-            packedTris[w + 11] = srcU32[base + 5]!;
-            packedTris[w + 12] = rgbaWord;
-            packedTris[w + 13] = metaWord;
-            packedTris[w + 14] = orderAndFlags;
-            triWrite[viewportId] = w + FLAT_VERTEX_U32S * 3;
+          const w = triWrite[viewportId]!;
+          for (let v = 0; v < 3; v += 1) {
+            const dst = w + v * FLAT_VERTEX_U32S;
+            packedTris[dst] = u32[base + v * 2]!;
+            packedTris[dst + 1] = u32[base + v * 2 + 1]!;
+            packedTris[dst + 2] = rgbaWord;
+            packedTris[dst + 3] = metaWord;
+            packedTris[dst + 4] = orderAndFlags;
           }
-        } else {
-          for (let i = 0; i < count; i += 1) {
-            const o = s.byteOffset + i * XCF_TRI0_RECORD_BYTES;
-            const rgbaWord = dv.getUint32(o + 24, true);
-            const alpha = (rgbaWord >>> 24) & 0xff;
-            const metaWord = dv.getUint32(o + 28, true);
-            const viewportId = (metaWord >>> 16) & 0xff;
-            const orderAndFlags = dv.getUint32(o + 32, true);
-            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-            const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
-            if (!isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255)) continue;
-
-            const w = triWrite[viewportId]!;
-            packedTris[w] = dv.getUint32(o, true);
-            packedTris[w + 1] = dv.getUint32(o + 4, true);
-            packedTris[w + 2] = rgbaWord;
-            packedTris[w + 3] = metaWord;
-            packedTris[w + 4] = orderAndFlags;
-
-            packedTris[w + 5] = dv.getUint32(o + 8, true);
-            packedTris[w + 6] = dv.getUint32(o + 12, true);
-            packedTris[w + 7] = rgbaWord;
-            packedTris[w + 8] = metaWord;
-            packedTris[w + 9] = orderAndFlags;
-
-            packedTris[w + 10] = dv.getUint32(o + 16, true);
-            packedTris[w + 11] = dv.getUint32(o + 20, true);
-            packedTris[w + 12] = rgbaWord;
-            packedTris[w + 13] = metaWord;
-            packedTris[w + 14] = orderAndFlags;
-            triWrite[viewportId] = w + FLAT_VERTEX_U32S * 3;
-          }
+          triWrite[viewportId] = w + FLAT_VERTEX_U32S * 3;
         }
       }
       this._uploadBufferData(gl.ARRAY_BUFFER, slot.opaqueTriVbo, packedTris, gl.STATIC_DRAW);
@@ -1109,25 +955,12 @@ export class SceneGpuResident implements GpuResidentHandle {
       this._uploadBufferData(gl.ARRAY_BUFFER, slot.opaqueTriVbo, 0, gl.STATIC_DRAW);
     }
 
-    transTris.sort((a, b) => a.drawOrder - b.drawOrder);
-    if (transTris.length > 0) {
-      const packedTrans = new Uint8Array(transTris.length * XCF_TRI0_RECORD_BYTES);
-      for (let i = 0; i < transTris.length; i += 1) {
-        const srcOff = transTris[i]!.byteOff;
-        packedTrans.set(
-          fullBytes.subarray(srcOff, srcOff + XCF_TRI0_RECORD_BYTES),
-          i * XCF_TRI0_RECORD_BYTES,
-        );
-      }
-      slot.transTriMeta = transTris.map((t) => ({
-        _drawOrder: t.drawOrder,
-        _viewportId: t.viewportId,
-      }));
-      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transTriVbo, packedTrans, gl.STATIC_DRAW);
-    } else {
-      slot.transTriMeta = [];
-      this._uploadBufferData(gl.ARRAY_BUFFER, slot.transTriVbo, 0, gl.STATIC_DRAW);
-    }
+    slot.transTriMeta = this._uploadTransRecords(
+      slot.transTriVbo,
+      fullBytes,
+      transTris,
+      XCF_TRI0_RECORD_BYTES,
+    );
 
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
@@ -1187,12 +1020,16 @@ export class SceneGpuResident implements GpuResidentHandle {
     indexed: XcfIndexedPayload,
     hairlineCutoff = HAIRLINE_LWT_MAX_01MM,
     preserveRasterBindings = false,
+    hostEncoderVersion?: number,
   ): void {
     if (this._disposed) {
       throw new Error('SceneGpuResident has been disposed');
     }
     if (!this._resident) {
       this._allocateCoreHandles();
+    }
+    if (hostEncoderVersion !== undefined) {
+      this._hostEncoderVersion = hostEncoderVersion > 0 ? hostEncoderVersion : 0;
     }
 
     const gl = this._ctx.gl;
@@ -1918,7 +1755,12 @@ export class XCadWebGL2Renderer {
   }
 
   /** Uploads a validated/indexed `XCF Raw(0)` payload into the active (or specified) scene. */
-  uploadScene(indexed: XcfIndexedPayload, sceneKey?: string, activate = true): void {
+  uploadScene(
+    indexed: XcfIndexedPayload,
+    sceneKey?: string,
+    activate = true,
+    hostEncoderVersion = 0,
+  ): void {
     if (this._disposed) {
       throw new Error('XCadWebGL2Renderer has been disposed');
     }
@@ -1927,7 +1769,12 @@ export class XCadWebGL2Renderer {
         ? this.setActiveScene(sceneKey)
         : this.getOrCreateScene(sceneKey)
       : this._activeScene;
-    target.uploadBaseScene(indexed, computeHairlineCutoff01mm(this._lineweightScale));
+    target.uploadBaseScene(
+      indexed,
+      computeHairlineCutoff01mm(this._lineweightScale),
+      false,
+      hostEncoderVersion,
+    );
   }
 
   /** Mounts a validated `ProgressiveTile(2)` into an independent `TileGpuSlot` on the active (or specified) scene. */
@@ -2082,24 +1929,24 @@ export class XCadWebGL2Renderer {
     };
 
     const gl = this._gl;
-    const makeTransientRgbaTex = (w: number, h: number): { tex: WebGLTexture; fbo: WebGLFramebuffer } => {
-      const tex = gl.createTexture();
-      const fbo = gl.createFramebuffer();
-      if (!tex || !fbo) {
-        if (tex) gl.deleteTexture(tex);
-        if (fbo) gl.deleteFramebuffer(fbo);
+    const makeTransientRgbaTex = (w: number, h: number): { _tex: WebGLTexture; _fbo: WebGLFramebuffer } => {
+      const _tex = gl.createTexture();
+      const _fbo = gl.createFramebuffer();
+      if (!_tex || !_fbo) {
+        if (_tex) gl.deleteTexture(_tex);
+        if (_fbo) gl.deleteFramebuffer(_fbo);
         throw new Error('Failed to allocate transient capture composite texture/FBO');
       }
       try {
-        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.bindTexture(gl.TEXTURE_2D, _tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, null);
         gl.bindTexture(gl.TEXTURE_2D, null);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-        gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, _fbo);
+        gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, _tex, 0);
         if (typeof gl.checkFramebufferStatus === 'function') {
           const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
           const complete = gl.FRAMEBUFFER_COMPLETE ?? 0x8cd5;
@@ -2108,12 +1955,12 @@ export class XCadWebGL2Renderer {
           }
         }
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        return { tex, fbo };
+        return { _tex, _fbo };
       } catch (err) {
         gl.bindTexture(gl.TEXTURE_2D, null);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.deleteFramebuffer(fbo);
-        gl.deleteTexture(tex);
+        gl.deleteFramebuffer(_fbo);
+        gl.deleteTexture(_tex);
         throw err;
       }
     };
@@ -2130,8 +1977,8 @@ export class XCadWebGL2Renderer {
         const sceneB = this._ensureSceneReadyForComposite(diffCfg.targetSceneKey);
         if (sceneA && sceneB) {
           const progs = this._ctx.ensureComparePrograms();
-          let tmpA: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
-          let tmpB: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
+          let tmpA: { _tex: WebGLTexture; _fbo: WebGLFramebuffer } | null = null;
+          let tmpB: { _tex: WebGLTexture; _fbo: WebGLFramebuffer } | null = null;
           try {
             tmpA = makeTransientRgbaTex(w, h);
             tmpB = makeTransientRgbaTex(w, h);
@@ -2160,7 +2007,7 @@ export class XCadWebGL2Renderer {
             });
             this._disableClip();
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, targetFbo);
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpA.fbo);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpA._fbo);
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
             const matB = computeAlignedRteToClipMatrix3(
@@ -2183,7 +2030,7 @@ export class XCadWebGL2Renderer {
             });
             this._disableClip();
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, targetFbo);
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpB.fbo);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpB._fbo);
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
             const bg: readonly [number, number, number, number] =
@@ -2200,49 +2047,31 @@ export class XCadWebGL2Renderer {
               ? [0.74, 0.74, 0.74, 1]
               : (diffCfg.palette?.unchangedRgba ?? DEFAULT_DIFF_PALETTE.unchangedRgba);
 
-            gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
-            gl.viewport(0, 0, w, h);
-            this._disableClip();
-            gl.disable(gl.DEPTH_TEST);
-            gl.depthMask(false);
-            gl.disable(gl.BLEND);
-            const diffProg = progs.diffCompositeProg;
-            gl.useProgram(diffProg.program);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, tmpA.tex);
-            gl.uniform1i(diffProg.uniforms['u_texA'] ?? null, 0);
-            gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
-            gl.bindTexture(gl.TEXTURE_2D, tmpB.tex);
-            gl.uniform1i(diffProg.uniforms['u_texB'] ?? null, 1);
-            gl.uniform2f(diffProg.uniforms['u_texSize'] ?? null, w, h);
-            gl.uniform1f(diffProg.uniforms['u_dpr'] ?? null, effDpr);
-            gl.uniform4f(diffProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-            gl.uniform4f(diffProg.uniforms['u_colorAdded'] ?? null, added[0], added[1], added[2], added[3]);
-            gl.uniform4f(diffProg.uniforms['u_colorRemoved'] ?? null, removed[0], removed[1], removed[2], removed[3]);
-            gl.uniform4f(diffProg.uniforms['u_colorUnchanged'] ?? null, unchanged[0], unchanged[1], unchanged[2], unchanged[3]);
-            gl.uniform1i(diffProg.uniforms['u_showAdded'] ?? null, diffCfg.visibility.added ? 1 : 0);
-            gl.uniform1i(diffProg.uniforms['u_showRemoved'] ?? null, diffCfg.visibility.removed ? 1 : 0);
-            gl.uniform1i(diffProg.uniforms['u_showUnchanged'] ?? null, diffCfg.visibility.unchanged ? 1 : 0);
-            gl.uniform1i(diffProg.uniforms['u_curtainEnabled'] ?? null, diffCfg.curtainEnabled ? 1 : 0);
-            gl.uniform1f(diffProg.uniforms['u_curtainX'] ?? null, Math.min(1, Math.max(0, diffCfg.curtainX)));
-            gl.uniform1i(diffProg.uniforms['u_hotspotEncode'] ?? null, 0);
-            gl.bindVertexArray(progs.fullscreenVao);
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-            gl.bindVertexArray(null);
-            gl.activeTexture(gl.TEXTURE1 ?? 0x84c1);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, null);
-            gl.depthMask(true);
+            this._drawDiffCompositePass(
+              targetFbo,
+              w,
+              h,
+              progs,
+              tmpA._tex,
+              tmpB._tex,
+              w,
+              h,
+              effDpr,
+              bg,
+              added,
+              removed,
+              unchanged,
+              diffCfg,
+            );
             return;
           } finally {
             if (tmpA) {
-              gl.deleteFramebuffer(tmpA.fbo);
-              gl.deleteTexture(tmpA.tex);
+              gl.deleteFramebuffer(tmpA._fbo);
+              gl.deleteTexture(tmpA._tex);
             }
             if (tmpB) {
-              gl.deleteFramebuffer(tmpB.fbo);
-              gl.deleteTexture(tmpB.tex);
+              gl.deleteFramebuffer(tmpB._fbo);
+              gl.deleteTexture(tmpB._tex);
             }
           }
         }
@@ -2253,8 +2082,8 @@ export class XCadWebGL2Renderer {
         usedOverlayComposite = true;
         const overlayCfg = options.overlayConfig;
         const progs = this._ctx.ensureComparePrograms();
-        let tmpScratch: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
-        let tmpAccum: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
+        let tmpScratch: { _tex: WebGLTexture; _fbo: WebGLFramebuffer } | null = null;
+        let tmpAccum: { _tex: WebGLTexture; _fbo: WebGLFramebuffer } | null = null;
         try {
           tmpScratch = makeTransientRgbaTex(w, h);
           tmpAccum = makeTransientRgbaTex(w, h);
@@ -2262,7 +2091,7 @@ export class XCadWebGL2Renderer {
             monochrome || paperThemeOverride === 'light'
               ? [1, 1, 1, 1]
               : this._getThemeBackgroundRgba();
-          gl.bindFramebuffer(gl.FRAMEBUFFER, tmpAccum.fbo);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, tmpAccum._fbo);
           gl.viewport(0, 0, w, h);
           this._disableClip();
           gl.colorMask(true, true, true, true);
@@ -2327,56 +2156,34 @@ export class XCadWebGL2Renderer {
             });
             this._disableClip();
             gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, targetFbo);
-            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpScratch.fbo);
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, tmpScratch._fbo);
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
-            gl.bindFramebuffer(gl.FRAMEBUFFER, tmpAccum.fbo);
-            gl.viewport(0, 0, w, h);
-            this._disableClip();
-            gl.disable(gl.DEPTH_TEST);
-            gl.depthMask(false);
-            gl.enable(gl.BLEND);
+            this._beginFullscreenPass(tmpAccum._fbo, w, h, true);
             gl.blendEquation?.(gl.FUNC_ADD ?? 0x8006);
             gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-            gl.useProgram(overlayProg.program);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, tmpScratch.tex);
-            gl.uniform1i(overlayProg.uniforms['u_sheetTex'] ?? null, 0);
-            gl.uniform1f(
-              overlayProg.uniforms['u_opacityScale'] ?? null,
+            this._drawOverlayQuad(
+              overlayProg,
+              progs.fullscreenVao,
+              tmpScratch._tex,
               Math.min(1, Math.max(0, sheetCfg.opacity)),
             );
-            gl.bindVertexArray(progs.fullscreenVao);
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-            gl.bindVertexArray(null);
-            gl.bindTexture(gl.TEXTURE_2D, null);
             gl.disable(gl.BLEND);
           }
 
           // Copy accumulated overlay image into targetFbo for unified resolve/readback.
-          gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
-          gl.viewport(0, 0, w, h);
-          gl.disable(gl.DEPTH_TEST);
-          gl.disable(gl.BLEND);
-          gl.useProgram(overlayProg.program);
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, tmpAccum.tex);
-          gl.uniform1i(overlayProg.uniforms['u_sheetTex'] ?? null, 0);
-          gl.uniform1f(overlayProg.uniforms['u_opacityScale'] ?? null, 1.0);
-          gl.bindVertexArray(progs.fullscreenVao);
-          gl.drawArrays(gl.TRIANGLES, 0, 3);
-          gl.bindVertexArray(null);
-          gl.bindTexture(gl.TEXTURE_2D, null);
+          this._beginFullscreenPass(targetFbo, w, h, false);
+          this._drawOverlayQuad(overlayProg, progs.fullscreenVao, tmpAccum._tex, 1.0);
           gl.depthMask(true);
           return;
         } finally {
           if (tmpScratch) {
-            gl.deleteFramebuffer(tmpScratch.fbo);
-            gl.deleteTexture(tmpScratch.tex);
+            gl.deleteFramebuffer(tmpScratch._fbo);
+            gl.deleteTexture(tmpScratch._tex);
           }
           if (tmpAccum) {
-            gl.deleteFramebuffer(tmpAccum.fbo);
-            gl.deleteTexture(tmpAccum.tex);
+            gl.deleteFramebuffer(tmpAccum._fbo);
+            gl.deleteTexture(tmpAccum._tex);
           }
         }
       }
@@ -2447,6 +2254,41 @@ export class XCadWebGL2Renderer {
     gl.disable(gl.STENCIL_TEST);
   }
 
+  private _applyStencilClipFan(
+    vao: WebGLVertexArrayObject,
+    first: number,
+    count: number,
+    rteToClip: Float32Array,
+    restoreDepthMask: boolean,
+  ): void {
+    const gl = this._gl;
+    this._disableClip();
+    gl.stencilMask(0xff);
+    gl.clearStencil(0);
+    gl.clear(gl.STENCIL_BUFFER_BIT);
+
+    gl.colorMask(false, false, false, false);
+    gl.depthMask(false);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.STENCIL_TEST);
+    gl.stencilMask(0x01);
+    gl.stencilFunc(gl.ALWAYS, 0, 0x01);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
+
+    gl.useProgram(this._ctx.clipProg.program);
+    gl.uniformMatrix3fv(this._ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+    gl.bindVertexArray(vao);
+    gl.drawArrays(gl.TRIANGLE_FAN, first, count);
+    gl.bindVertexArray(null);
+
+    gl.colorMask(true, true, true, true);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(restoreDepthMask);
+    gl.stencilMask(0x00);
+    gl.stencilFunc(gl.EQUAL, 0x01, 0x01);
+    gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+  }
+
   private _activateViewportClip(
     scene: SceneGpuResident,
     vp: XcfViewportMeta,
@@ -2456,7 +2298,7 @@ export class XCadWebGL2Renderer {
     fbHeight: number,
     restoreDepthMask: boolean,
     rotationSin = 0,
-  ): { visible: boolean; stencilActive: boolean } {
+  ): { _visible: boolean; _stencilActive: boolean } {
     const gl = this._gl;
 
     if (
@@ -2464,33 +2306,14 @@ export class XCadWebGL2Renderer {
       vp.clipVertStart + vp.clipVertCount <= scene._clipVertCount &&
       scene._clipVao
     ) {
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.STENCIL_TEST);
-      gl.stencilMask(0xff);
-      gl.clearStencil(0);
-      gl.clear(gl.STENCIL_BUFFER_BIT);
-
-      gl.colorMask(false, false, false, false);
-      gl.depthMask(false);
-      gl.disable(gl.DEPTH_TEST);
-      gl.enable(gl.STENCIL_TEST);
-      gl.stencilMask(0x01);
-      gl.stencilFunc(gl.ALWAYS, 0, 0x01);
-      gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
-
-      gl.useProgram(this._ctx.clipProg.program);
-      gl.uniformMatrix3fv(this._ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.bindVertexArray(scene._clipVao);
-      gl.drawArrays(gl.TRIANGLE_FAN, vp.clipVertStart, vp.clipVertCount);
-      gl.bindVertexArray(null);
-
-      gl.colorMask(true, true, true, true);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthMask(restoreDepthMask);
-      gl.stencilMask(0x00);
-      gl.stencilFunc(gl.EQUAL, 0x01, 0x01);
-      gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
-      return { visible: true, stencilActive: true };
+      this._applyStencilClipFan(
+        scene._clipVao,
+        vp.clipVertStart,
+        vp.clipVertCount,
+        rteToClip,
+        restoreDepthMask,
+      );
+      return { _visible: true, _stencilActive: true };
     }
 
     // Rotated Paper-Space rectangular viewport (`|sin(theta)| > 1e-6`): route through 4-vertex
@@ -2514,33 +2337,8 @@ export class XCadWebGL2Renderer {
       gl.bufferData(gl.ARRAY_BUFFER, this._rectClipScratch, gl.DYNAMIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.STENCIL_TEST);
-      gl.stencilMask(0xff);
-      gl.clearStencil(0);
-      gl.clear(gl.STENCIL_BUFFER_BIT);
-
-      gl.colorMask(false, false, false, false);
-      gl.depthMask(false);
-      gl.disable(gl.DEPTH_TEST);
-      gl.enable(gl.STENCIL_TEST);
-      gl.stencilMask(0x01);
-      gl.stencilFunc(gl.ALWAYS, 0, 0x01);
-      gl.stencilOp(gl.KEEP, gl.KEEP, gl.INVERT);
-
-      gl.useProgram(this._ctx.clipProg.program);
-      gl.uniformMatrix3fv(this._ctx.clipProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.bindVertexArray(vao);
-      gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
-      gl.bindVertexArray(null);
-
-      gl.colorMask(true, true, true, true);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthMask(restoreDepthMask);
-      gl.stencilMask(0x00);
-      gl.stencilFunc(gl.EQUAL, 0x01, 0x01);
-      gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
-      return { visible: true, stencilActive: true };
+      this._applyStencilClipFan(vao, 0, 4, rteToClip, restoreDepthMask);
+      return { _visible: true, _stencilActive: true };
     }
 
     gl.disable(gl.STENCIL_TEST);
@@ -2585,11 +2383,11 @@ export class XCadWebGL2Renderer {
     const sh = maxY - minY;
     if (sw <= 0 || sh <= 0) {
       gl.disable(gl.SCISSOR_TEST);
-      return { visible: false, stencilActive: false };
+      return { _visible: false, _stencilActive: false };
     }
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(minX, minY, sw, sh);
-    return { visible: true, stencilActive: false };
+    return { _visible: true, _stencilActive: false };
   }
 
   private _drawImageRecord(
@@ -3006,6 +2804,8 @@ export class XCadWebGL2Renderer {
     }
 
     this._ensureTextScratchBytes(totalVisibleChars * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
+    const encoderVersion =
+      scene._getRetainedBasePayload()?.head.encoderVersion || scene._hostEncoderVersion || 0;
 
     // Retry once if 4->8 expansion or LRU eviction incremented atlas generation mid-build.
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -3045,7 +2845,7 @@ export class XCadWebGL2Renderer {
             }
             if (res.status !== 'ok') continue;
             const m = res.metrics;
-            const cadAdvance = computeCadCharAdvanceNorm(run.fontFamily, ch);
+            const cadAdvance = computeCadCharAdvanceNorm(run.fontFamily, ch, encoderVersion);
             if (m.widthNorm > 0 && m.heightNorm > 0) {
               writeGlyphQuadVertices(
                 dv,
@@ -3184,11 +2984,11 @@ export class XCadWebGL2Renderer {
 
     // Pre-split visible runs into scalar arrays so chunk replays index Unicode scalars accurately.
     const visibleRuns: Array<{
-      run: ParsedTextRun;
-      bucket: ReturnType<typeof selectQuantizedFontBucket>;
-      fontStyle: GlyphFontStyle;
-      isFixedHalfwidth: boolean;
-      chars: string[];
+      _run: ParsedTextRun;
+      _bucket: ReturnType<typeof selectQuantizedFontBucket>;
+      _fontStyle: GlyphFontStyle;
+      _isFixedHalfwidth: boolean;
+      _chars: string[];
     }> = [];
     for (const run of runs) {
       const screenCssHeight = Math.hypot(run.basisVx, run.basisVy) * effectiveScale;
@@ -3196,18 +2996,20 @@ export class XCadWebGL2Renderer {
         continue;
       }
       visibleRuns.push({
-        run,
-        bucket: selectQuantizedFontBucket(screenCssHeight * camera.dpr),
-        fontStyle: {
+        _run: run,
+        _bucket: selectQuantizedFontBucket(screenCssHeight * camera.dpr),
+        _fontStyle: {
           fontFamily: run.fontFamily,
           bold: (run.decorFlags & TEXT_DECOR_BOLD) !== 0,
           italic: (run.decorFlags & TEXT_DECOR_ITALIC) !== 0,
         },
-        isFixedHalfwidth: isFixedHalfwidthCjkFamily(run.fontFamily),
-        chars: Array.from(run.text),
+        _isFixedHalfwidth: isFixedHalfwidthCjkFamily(run.fontFamily),
+        _chars: Array.from(run.text),
       });
     }
     if (visibleRuns.length === 0) return;
+    const encoderVersion =
+      scene._getRetainedBasePayload()?.head.encoderVersion || scene._hostEncoderVersion || 0;
 
     let vertCount = 0;
     let runIdx = 0;
@@ -3221,16 +3023,16 @@ export class XCadWebGL2Renderer {
 
     while (runIdx < visibleRuns.length) {
       const entry = visibleRuns[runIdx]!;
-      if (charIdx >= entry.chars.length) {
+      if (charIdx >= entry._chars.length) {
         runIdx += 1;
         charIdx = 0;
         cursorU = 0;
         continue;
       }
 
-      const ch = entry.chars[charIdx]!;
+      const ch = entry._chars[charIdx]!;
       const prevGen = atlas.getGeneration();
-      let res = atlas.lookupOrRasterize(ch, entry.bucket, entry.fontStyle);
+      let res = atlas.lookupOrRasterize(ch, entry._bucket, entry._fontStyle);
 
       if (atlas.getGeneration() !== prevGen) {
         scene._textCacheKey = null;
@@ -3268,12 +3070,12 @@ export class XCadWebGL2Renderer {
         chunkStartCharIdx = charIdx;
         chunkStartCursorU = cursorU;
         chunkReplays = 0;
-        res = atlas.lookupOrRasterize(ch, entry.bucket, entry.fontStyle);
+        res = atlas.lookupOrRasterize(ch, entry._bucket, entry._fontStyle);
       }
 
       if (res.status === 'ok') {
         const m = res.metrics;
-        const cadAdvance = computeCadCharAdvanceNorm(entry.run.fontFamily, ch);
+        const cadAdvance = computeCadCharAdvanceNorm(entry._run.fontFamily, ch, encoderVersion);
         if (m.widthNorm > 0 && m.heightNorm > 0) {
           if (vertCount + TEXT_VERTS_PER_QUAD > maxVerts) {
             this._flushDynamicTextChunk(
@@ -3296,11 +3098,11 @@ export class XCadWebGL2Renderer {
             dv,
             u8,
             vertCount,
-            entry.run,
+            entry._run,
             cursorU,
             m,
             cadAdvance,
-            entry.isFixedHalfwidth,
+            entry._isFixedHalfwidth,
           );
           vertCount += TEXT_VERTS_PER_QUAD;
         }
@@ -3426,7 +3228,7 @@ export class XCadWebGL2Renderer {
 
     for (const vp of scene._viewports) {
       const clip = this._activateViewportClip(scene, vp, camera, rteToClip, w, h, true, rotationSin);
-      if (clip.visible) {
+      if (clip._visible) {
         this._drawOpaqueForViewport(
           scene,
           vp.viewportId,
@@ -3437,7 +3239,7 @@ export class XCadWebGL2Renderer {
           effectiveDpr,
           w,
           h,
-          clip.stencilActive,
+          clip._stencilActive,
           isCoverageDiff,
           wipeoutEraseAlpha,
           colorOverride,
@@ -3508,8 +3310,8 @@ export class XCadWebGL2Renderer {
                   false,
                   rotationSin,
                 );
-                clipVisible = clip.visible;
-                vpStencilActive = clip.stencilActive;
+                clipVisible = clip._visible;
+                vpStencilActive = clip._stencilActive;
               } else {
                 clipVisible = false;
                 vpStencilActive = false;
@@ -3761,24 +3563,22 @@ export class XCadWebGL2Renderer {
     const removed = config.palette?.removedRgba ?? DEFAULT_DIFF_PALETTE.removedRgba;
     const unchanged = config.palette?.unchangedRgba ?? DEFAULT_DIFF_PALETTE.unchangedRgba;
 
-    this._beginFullscreenPass(null, canvasW, canvasH, false);
-
-    const diffProg = progs.diffCompositeProg;
-    this._bindDiffInputs(diffProg, compareBufs.texCompareA, compareBufs.texCompareB, fboW, fboH, effDpr);
-    gl.uniform4f(diffProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-    gl.uniform4f(diffProg.uniforms['u_colorAdded'] ?? null, added[0], added[1], added[2], added[3]);
-    gl.uniform4f(diffProg.uniforms['u_colorRemoved'] ?? null, removed[0], removed[1], removed[2], removed[3]);
-    gl.uniform4f(diffProg.uniforms['u_colorUnchanged'] ?? null, unchanged[0], unchanged[1], unchanged[2], unchanged[3]);
-    gl.uniform1i(diffProg.uniforms['u_showAdded'] ?? null, config.visibility.added ? 1 : 0);
-    gl.uniform1i(diffProg.uniforms['u_showRemoved'] ?? null, config.visibility.removed ? 1 : 0);
-    gl.uniform1i(diffProg.uniforms['u_showUnchanged'] ?? null, config.visibility.unchanged ? 1 : 0);
-    gl.uniform1i(diffProg.uniforms['u_curtainEnabled'] ?? null, config.curtainEnabled ? 1 : 0);
-    gl.uniform1f(diffProg.uniforms['u_curtainX'] ?? null, Math.min(1, Math.max(0, config.curtainX)));
-    gl.uniform1i(diffProg.uniforms['u_hotspotEncode'] ?? null, 0);
-
-    this._drawFullscreenTri(progs.fullscreenVao);
-    this._unbindDiffTextures();
-    gl.depthMask(true);
+    this._drawDiffCompositePass(
+      null,
+      canvasW,
+      canvasH,
+      progs,
+      compareBufs.texCompareA,
+      compareBufs.texCompareB,
+      fboW,
+      fboH,
+      effDpr,
+      bg,
+      added,
+      removed,
+      unchanged,
+      config,
+    );
   }
 
   /**
@@ -4179,6 +3979,42 @@ export class XCadWebGL2Renderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
+  private _drawDiffCompositePass(
+    fbo: WebGLFramebuffer | null,
+    vpW: number,
+    vpH: number,
+    progs: { diffCompositeProg: ProgramInfo; fullscreenVao: WebGLVertexArrayObject },
+    texA: WebGLTexture,
+    texB: WebGLTexture,
+    texW: number,
+    texH: number,
+    dpr: number,
+    bg: readonly [number, number, number, number],
+    added: readonly [number, number, number, number],
+    removed: readonly [number, number, number, number],
+    unchanged: readonly [number, number, number, number],
+    cfg: DiffCompareConfig,
+  ): void {
+    const gl = this._gl;
+    this._beginFullscreenPass(fbo, vpW, vpH, false);
+    const diffProg = progs.diffCompositeProg;
+    this._bindDiffInputs(diffProg, texA, texB, texW, texH, dpr);
+    const u = diffProg.uniforms;
+    gl.uniform4f(u['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
+    gl.uniform4f(u['u_colorAdded'] ?? null, added[0], added[1], added[2], added[3]);
+    gl.uniform4f(u['u_colorRemoved'] ?? null, removed[0], removed[1], removed[2], removed[3]);
+    gl.uniform4f(u['u_colorUnchanged'] ?? null, unchanged[0], unchanged[1], unchanged[2], unchanged[3]);
+    gl.uniform1i(u['u_showAdded'] ?? null, cfg.visibility.added ? 1 : 0);
+    gl.uniform1i(u['u_showRemoved'] ?? null, cfg.visibility.removed ? 1 : 0);
+    gl.uniform1i(u['u_showUnchanged'] ?? null, cfg.visibility.unchanged ? 1 : 0);
+    gl.uniform1i(u['u_curtainEnabled'] ?? null, cfg.curtainEnabled ? 1 : 0);
+    gl.uniform1f(u['u_curtainX'] ?? null, Math.min(1, Math.max(0, cfg.curtainX)));
+    gl.uniform1i(u['u_hotspotEncode'] ?? null, 0);
+    this._drawFullscreenTri(progs.fullscreenVao);
+    this._unbindDiffTextures();
+    gl.depthMask(true);
+  }
+
   private _drawOverlayQuad(
     prog: ProgramInfo,
     vao: WebGLVertexArrayObject,
@@ -4195,29 +4031,24 @@ export class XCadWebGL2Renderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
-  private _rebindTriOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
+  private _rebindOffset(
+    vbo: WebGLBuffer,
+    stride: number,
+    baseByteOffset: number,
+    specs: readonly VaoAttribSpec[],
+  ): void {
     const gl = this._gl;
-    const stride = XCF_TRI0_RECORD_BYTES;
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, baseByteOffset);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, baseByteOffset + 8);
-    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, baseByteOffset + 16);
-    gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, baseByteOffset + 24);
-    gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, stride, baseByteOffset + 28);
-    gl.vertexAttribIPointer(5, 1, gl.UNSIGNED_INT, stride, baseByteOffset + 32);
+    bindVaoSpecs(gl, stride, baseByteOffset, specs);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
+  private _rebindTriOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
+    this._rebindOffset(vbo, XCF_TRI0_RECORD_BYTES, baseByteOffset, TRI_VAO_SPECS);
+  }
+
   private _rebindLineOffset(vbo: WebGLBuffer, baseByteOffset: number): void {
-    const gl = this._gl;
-    const stride = XCF_LIN0_RECORD_BYTES;
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, baseByteOffset);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, stride, baseByteOffset + 8);
-    gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, stride, baseByteOffset + 16);
-    gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, stride, baseByteOffset + 20);
-    gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, stride, baseByteOffset + 24);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this._rebindOffset(vbo, XCF_LIN0_RECORD_BYTES, baseByteOffset, LINE_VAO_SPECS);
   }
 
   dispose(): void {
