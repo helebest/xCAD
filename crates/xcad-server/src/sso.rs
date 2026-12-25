@@ -56,6 +56,7 @@ const MAX_SSO_TOKEN_TTL_SECS: u64 = 86_400 * 7;
 const SSO_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SSO_HTTP_HEADERS_BYTES: usize = 16 * 1024;
 const MAX_SSO_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_SSO_LOG_ERROR_CHARS: usize = 512;
 const MAX_RETURN_TO_BYTES: usize = 2048;
 const MAX_CLIENT_STATE_BYTES: usize = 128;
 
@@ -882,7 +883,10 @@ pub(crate) async fn sso_callback_handler(
     {
         Ok(map) => map,
         Err(err) => {
-            eprintln!("xcad-server SSO code exchange failed: {err}");
+            eprintln!(
+                "xcad-server SSO code exchange failed: {}",
+                sanitize_sso_log_error(&err)
+            );
             let err_loc = format!("{return_base}#sso_error=exchange_failed");
             return redirect_response_with_cookie(&err_loc, Some(&clear_cookie));
         }
@@ -1137,6 +1141,31 @@ fn build_sso_tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<Tls
     let cfg = build_outbound_tls_config_with_roots(roots)
         .map_err(|e| format!("failed configuring SSO TLS client: {e}"))?;
     Ok(TlsConnector::from(Arc::new(cfg)))
+}
+
+fn sanitize_sso_log_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_SSO_LOG_ERROR_CHARS));
+    let mut truncated = false;
+    for (count, c) in raw.chars().enumerate() {
+        if count >= MAX_SSO_LOG_ERROR_CHARS {
+            truncated = true;
+            break;
+        }
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    if truncated {
+        let keep_end = out
+            .char_indices()
+            .nth(MAX_SSO_LOG_ERROR_CHARS - 3)
+            .map_or(out.len(), |(idx, _)| idx);
+        out.truncate(keep_end);
+        out.push_str("...");
+    }
+    out
 }
 
 fn format_sso_tls_handshake_error(host: &str, err: &std::io::Error) -> String {
@@ -1639,5 +1668,118 @@ mod tests {
                 "expected Tier 1 IMDS block for {imds}, got: {err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sso_log_error_sanitizes_peer_control_chars_and_caps_length_preserving_tls_hints() {
+        // 1. Peer-supplied bare LF, CR, ESC in malformed HTTP status line and chunk size MUST be
+        //    neutralized when sanitized for stderr logging.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let long_tail = "X".repeat(2048);
+        let server_long_tail = long_tail.clone();
+        let server = tokio::spawn(async move {
+            let responses = [
+                // Malformed status line with bare LF + ANSI ESC log-forging payload
+                b"HTTP/1.1\nFAKE LOG LINE\x1b[31m\r\n\r\n".to_vec(),
+                // Valid 200 chunked header with bare LF + ESC in chunk-size line
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nBAD\nFORGED\x1b[0m\r\n"
+                    .to_vec(),
+                // Over-long malformed status line (> 2 KiB) containing bare LF
+                format!("HTTP/1.1 {server_long_tail}\nFORGED\r\n\r\n").into_bytes(),
+            ];
+            for resp in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&chunk[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let url = format!("http://{addr}/token");
+        let lf_status_err = sso_http_request("POST", &url, &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            lf_status_err.contains('\n') && lf_status_err.contains('\x1b'),
+            "raw status-line error should contain peer LF/ESC before sanitization, got: {lf_status_err:?}"
+        );
+        let clean_status = sanitize_sso_log_error(&lf_status_err);
+        assert!(
+            !clean_status
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "sanitized status-line log must contain no control chars: {clean_status:?}"
+        );
+        assert!(clean_status.contains("malformed SSO HTTP status line"));
+
+        let lf_chunk_err = sso_http_request("POST", &url, &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            lf_chunk_err.contains('\n') && lf_chunk_err.contains('\x1b'),
+            "raw chunk-size error should contain peer LF/ESC before sanitization, got: {lf_chunk_err:?}"
+        );
+        let clean_chunk = sanitize_sso_log_error(&lf_chunk_err);
+        assert!(
+            !clean_chunk
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "sanitized chunk-size log must contain no control chars: {clean_chunk:?}"
+        );
+        assert!(clean_chunk.contains("invalid chunk size"));
+
+        let overlong_err = sso_http_request("POST", &url, &[], None, None)
+            .await
+            .unwrap_err();
+        assert!(overlong_err.chars().count() > MAX_SSO_LOG_ERROR_CHARS);
+        let clean_overlong = sanitize_sso_log_error(&overlong_err);
+        assert_eq!(clean_overlong.chars().count(), MAX_SSO_LOG_ERROR_CHARS);
+        assert!(clean_overlong.ends_with("..."));
+        assert!(!clean_overlong.chars().any(char::is_control));
+
+        server.await.unwrap();
+
+        // 2. Direct CR, LF, ESC, and Unicode line/paragraph separators are neutralized.
+        let clean_unicode = sanitize_sso_log_error("a\r\nb\x1bc\u{2028}d\u{2029}e");
+        assert_eq!(clean_unicode, "a  b c d e");
+
+        // 3. Normal TLS 1.3 and private-CA hints (even with a long DNS hostname) are preserved intact.
+        let long_host = format!("{}.idp.corp.example.com", "iam-node-01".repeat(8));
+        let tls13_err = format_sso_tls_handshake_error(
+            &long_host,
+            &std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                RustlsError::PeerIncompatible(
+                    PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+                ),
+            ),
+        );
+        assert_eq!(sanitize_sso_log_error(&tls13_err), tls13_err);
+        assert!(sanitize_sso_log_error(&tls13_err)
+            .contains("must support TLS 1.3; TLS 1.2 is disabled"));
+
+        let ca_err = format_sso_tls_handshake_error(
+            &long_host,
+            &std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                RustlsError::InvalidCertificate(
+                    tokio_rustls::rustls::CertificateError::UnknownIssuer,
+                ),
+            ),
+        );
+        assert_eq!(sanitize_sso_log_error(&ca_err), ca_err);
+        assert!(sanitize_sso_log_error(&ca_err).contains("XCAD_SSO_CA_CERT_PATH"));
     }
 }
