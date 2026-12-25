@@ -38,7 +38,7 @@ serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1.43", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", features = ["util"] }
 ttf-parser = "0.25"
 unicode-normalization = "0.1"
