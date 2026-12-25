@@ -2805,7 +2805,7 @@ export class XCadWebGL2Renderer {
 
     this._ensureTextScratchBytes(totalVisibleChars * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
     const encoderVersion =
-      scene._hostEncoderVersion || scene._getRetainedBasePayload()?.head.encoderVersion || 0;
+      scene._getRetainedBasePayload()?.head.encoderVersion || scene._hostEncoderVersion || 0;
 
     // Retry once if 4->8 expansion or LRU eviction incremented atlas generation mid-build.
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -3009,7 +3009,7 @@ export class XCadWebGL2Renderer {
     }
     if (visibleRuns.length === 0) return;
     const encoderVersion =
-      scene._hostEncoderVersion || scene._getRetainedBasePayload()?.head.encoderVersion || 0;
+      scene._getRetainedBasePayload()?.head.encoderVersion || scene._hostEncoderVersion || 0;
 
     let vertCount = 0;
     let runIdx = 0;

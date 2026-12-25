@@ -1695,9 +1695,14 @@ describe('GlyphAtlas CJK font stacks, style cache keys, WebFont eviction, and U+
     expect(streamV0).toBeCloseTo(167.9, 1);
 
     // 3. Hosted stale v12 slice (HEAD.encoderVersion === 0, hostEncoderVersion === 12) uses
-    //    legacy v12 Noto advances on both cached & streaming paths until upgraded to v13.
-    const measureHostedLeftX = async (hostEncoderVersion: number, streaming: boolean) => {
-      const indexed = await buildTextXcf(0); // hosted /xcf leaves HEAD.encoderVersion == 0
+    //    legacy v12 Noto advances on both cached & streaming paths, whereas a mid-fetch upgraded
+    //    v13 buffer (HEAD.encoderVersion === 13, stale hostEncoderVersion === 12) uses v13 advances.
+    const measureHostedLeftX = async (
+      headEncoderVersion: number,
+      hostEncoderVersion: number,
+      streaming: boolean,
+    ) => {
+      const indexed = await buildTextXcf(headEncoderVersion);
       const prevDoc = (globalThis as Record<string, unknown>)['document'];
       let uploadedTextVerts: Uint8Array | null = null;
       const fakeCtx = {
@@ -1902,10 +1907,14 @@ describe('GlyphAtlas CJK font stacks, style cache keys, WebFont eviction, and U+
       }
     };
 
-    expect(await measureHostedLeftX(12, false)).toBeCloseTo(157.4, 1);
-    expect(await measureHostedLeftX(12, true)).toBeCloseTo(157.4, 1);
-    expect(await measureHostedLeftX(13, false)).toBeCloseTo(167.9, 1);
-    expect(await measureHostedLeftX(13, true)).toBeCloseTo(167.9, 1);
+    // Legacy hosted slice (HEAD=0) obeys hostEncoderVersion (12 -> Noto 157.4, 13 -> YaHei Light 167.9).
+    expect(await measureHostedLeftX(0, 12, false)).toBeCloseTo(157.4, 1);
+    expect(await measureHostedLeftX(0, 12, true)).toBeCloseTo(157.4, 1);
+    expect(await measureHostedLeftX(0, 13, false)).toBeCloseTo(167.9, 1);
+    expect(await measureHostedLeftX(0, 13, true)).toBeCloseTo(167.9, 1);
+    // Mid-fetch upgraded v13 buffer (HEAD=13) always wins over stale pre-fetch hostEncoderVersion=12!
+    expect(await measureHostedLeftX(13, 12, false)).toBeCloseTo(167.9, 1);
+    expect(await measureHostedLeftX(13, 12, true)).toBeCloseTo(167.9, 1);
 
     // 4. XCadViewer propagates hosted options.encoderVersion = 12 to SceneGpuResident and
     //    auto-polls + reloads Compact hosted scenes when encoderVersion advances 12 -> 13.
@@ -2120,6 +2129,22 @@ describe('GlyphAtlas CJK font stacks, style cache keys, WebFont eviction, and U+
     expect(xcfFetches).toBe(1);
     expect(refreshedVersions).toEqual([13]);
     expect(viewer.getRenderer().getActiveScene()._hostEncoderVersion).toBe(13);
+
+    // 5. Mid-fetch upgraded Compact buffer (HEAD.encoderVersion === 13) arriving with stale
+    //    pre-fetch options.encoderVersion === 12 skips redundant upgrade polling.
+    const upgradedCompact = await buildTextXcf(13);
+    pollCount = 0;
+    xcfFetches = 0;
+    await viewer.loadSceneBuffer('doc-v12-upgrade:lay-2', upgradedCompact.buffer.slice(0), {
+      docId: 'doc-v12-upgrade',
+      revId: 'rev-1',
+      layoutId: 'lay-1',
+      encoderVersion: 12,
+      client,
+    });
+    await new Promise((r) => setTimeout(r, 320));
+    expect(pollCount).toBe(0);
+    expect(xcfFetches).toBe(0);
 
     viewer.dispose();
     client.dispose();

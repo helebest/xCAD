@@ -2329,7 +2329,7 @@ pub fn vectorize_single_layout_bundle(
     opts: &VectorizeOptions,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let (bundle, _timings) =
-        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None, true)?;
+        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None, true, 0)?;
     Ok(bundle)
 }
 
@@ -2349,6 +2349,27 @@ pub fn vectorize_single_layout_bundle_with_search(
         None,
         None,
         include_search,
+        0,
+    )?;
+    Ok(bundle)
+}
+
+/// Vectorizes a single layout (by index in `doc.layouts`) and atomically stamps `encoder_version`
+/// into `XcfSceneHead.reserved[0..2]` on the primary and tile `XCF1` frames.
+pub fn vectorize_single_layout_bundle_with_encoder_version(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+    encoder_version: u16,
+) -> Result<VectorizedLayoutBundle, VectorizeError> {
+    let (bundle, _timings) = vectorize_single_layout_bundle_profiled_inner(
+        doc,
+        layout_idx,
+        opts,
+        None,
+        None,
+        true,
+        encoder_version,
     )?;
     Ok(bundle)
 }
@@ -2367,6 +2388,7 @@ pub fn vectorize_single_layout_bundle_with_threads(
         Some(threads),
         None,
         true,
+        0,
     )?;
     Ok(bundle)
 }
@@ -2378,7 +2400,7 @@ pub fn vectorize_single_layout_bundle_profiled(
     layout_idx: usize,
     opts: &VectorizeOptions,
 ) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
-    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None, true)
+    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None, true, 0)
 }
 
 /// Vectorizes a single layout (by index in `doc.layouts`) using an explicit worker thread count
@@ -2389,7 +2411,15 @@ pub fn vectorize_single_layout_bundle_profiled_with_threads(
     opts: &VectorizeOptions,
     threads: usize,
 ) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
-    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, Some(threads), None, true)
+    vectorize_single_layout_bundle_profiled_inner(
+        doc,
+        layout_idx,
+        opts,
+        Some(threads),
+        None,
+        true,
+        0,
+    )
 }
 
 /// Test-only hook allowing randomized micro-batch size fuzzing against the single-thread oracle.
@@ -2408,9 +2438,11 @@ pub fn vectorize_single_layout_bundle_with_batch_size_for_test(
         Some(threads),
         Some(micro_batch_size.max(1)),
         true,
+        0,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vectorize_single_layout_bundle_profiled_inner(
     doc: &CadDocument,
     layout_idx: usize,
@@ -2418,6 +2450,7 @@ fn vectorize_single_layout_bundle_profiled_inner(
     explicit_threads: Option<usize>,
     force_parallel_batch_size: Option<usize>,
     include_search: bool,
+    encoder_version: u16,
 ) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
     let total_timer = StageTimer::start();
     let prep_timer = StageTimer::start();
@@ -2479,6 +2512,7 @@ fn vectorize_single_layout_bundle_profiled_inner(
                 effective_threads,
                 force_parallel_batch_size,
                 include_search,
+                encoder_version,
                 Some(&mut timings),
             )?;
             Ok::<_, VectorizeError>((bundle, timings))
@@ -2649,6 +2683,7 @@ fn vectorize_document_bundles_with_budgets_inner(
                 effective_threads,
                 None,
                 true,
+                0,
                 None,
             )?;
             results.push(bundle);
@@ -2680,6 +2715,7 @@ fn vectorize_document_bundles_with_budgets_inner(
                 effective_threads,
                 None,
                 true,
+                0,
                 None,
             )?);
         }
@@ -2904,6 +2940,7 @@ fn execute_work_unit(
                 viewport_id: 0,
                 projection: None,
                 frozen_layers: no_frozen,
+                proxy_style_overlay: None,
             };
             for ent in &layout.entities[range.clone()] {
                 if collector
@@ -2955,6 +2992,7 @@ fn execute_work_unit(
                 viewport_id: vp.vp_id,
                 projection: Some(vp.proj),
                 frozen_layers: &vp.frozen_layers,
+                proxy_style_overlay: None,
             };
             for ent in &model_entities[entity_range.clone()] {
                 if collector
@@ -2994,6 +3032,7 @@ fn execute_work_unit(
                 viewport_id: 0,
                 projection: None,
                 frozen_layers: no_frozen,
+                proxy_style_overlay: None,
             };
             for ent in &layout.entities[range.clone()] {
                 if collector
@@ -3398,6 +3437,7 @@ fn vectorize_single_layout_bundle_inner(
     effective_threads: usize,
     force_parallel_batch_size: Option<usize>,
     include_search: bool,
+    encoder_version: u16,
     mut timings: Option<&mut VectorizeStageTimings>,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let expand_timer = StageTimer::start();
@@ -3803,7 +3843,7 @@ fn vectorize_single_layout_bundle_inner(
         }
     }
 
-    let head = XcfSceneHead {
+    let mut head = XcfSceneHead {
         wcs_extents: extents,
         origin_f64: origin,
         ltscale: doc.header.ltscale as f32,
@@ -3814,6 +3854,9 @@ fn vectorize_single_layout_bundle_inner(
         bg_hint: 0,
         reserved: [0; 6],
     };
+    if encoder_version != 0 {
+        head.set_encoder_version(encoder_version);
+    }
 
     if let Some(t) = timings.as_deref_mut() {
         t.reduce_extents_us = reduce_stage_us.saturating_add(reduce_extents_timer.elapsed_us());
@@ -4592,6 +4635,14 @@ fn layout_ucsicon_off(doc: &CadDocument, layout: &CadLayout) -> bool {
     (doc.header.ucsicon & 1) == 0
 }
 
+struct ProxyStyleOverlay<'a> {
+    styles: &'a [xcad_dwg_sandbox::CadTextStyle],
+    style_meta: &'a std::collections::BTreeMap<String, xcad_dwg_sandbox::CadTextStyleMeta>,
+    style_font_flags:
+        &'a std::collections::BTreeMap<String, xcad_dwg_sandbox::CadTextStyleFontFlags>,
+    parent: Option<&'a ProxyStyleOverlay<'a>>,
+}
+
 struct EmitContext<'a> {
     doc: &'a CadDocument,
     layer_index: &'a HashMap<String, (u16, CadLayer)>,
@@ -4605,9 +4656,67 @@ struct EmitContext<'a> {
     viewport_id: u8,
     projection: Option<ViewportProjection>,
     frozen_layers: &'a HashSet<String>,
+    proxy_style_overlay: Option<&'a ProxyStyleOverlay<'a>>,
 }
 
 impl<'a> EmitContext<'a> {
+    fn lookup_text_style(&self, style_upper: &str) -> Option<&'a xcad_dwg_sandbox::CadTextStyle> {
+        let mut cur = self.proxy_style_overlay;
+        while let Some(ov) = cur {
+            if let Some(st) = ov
+                .styles
+                .iter()
+                .rfind(|s| s.name.eq_ignore_ascii_case(style_upper))
+            {
+                return Some(st);
+            }
+            cur = ov.parent;
+        }
+        self.style_map.get(style_upper).copied()
+    }
+
+    fn lookup_style_meta(
+        &self,
+        style_upper: &str,
+    ) -> Option<&'a xcad_dwg_sandbox::CadTextStyleMeta> {
+        let mut cur = self.proxy_style_overlay;
+        while let Some(ov) = cur {
+            if let Some(meta) = ov.style_meta.get(style_upper) {
+                return Some(meta);
+            }
+            cur = ov.parent;
+        }
+        self.doc.style_meta.get(style_upper)
+    }
+
+    fn lookup_style_font_flags(
+        &self,
+        style_upper: &str,
+    ) -> xcad_dwg_sandbox::CadTextStyleFontFlags {
+        let mut cur = self.proxy_style_overlay;
+        while let Some(ov) = cur {
+            if let Some(flags) = ov.style_font_flags.get(style_upper) {
+                return *flags;
+            }
+            cur = ov.parent;
+        }
+        self.doc
+            .style_font_flags
+            .get(style_upper)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn lookup_style_fixed_height(&self, style_name: &str) -> Option<f64> {
+        let key = style_name.trim().to_ascii_uppercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.lookup_style_meta(&key)
+            .map(|m| m.fixed_height)
+            .filter(|&fh| fh.is_finite() && fh > 0.0)
+    }
+
     fn project_pt(&self, p2: [f64; 2], z: f64) -> [f64; 2] {
         if let Some(proj) = self.projection {
             proj.wcs_to_layout([p2[0], p2[1], z])
@@ -6832,7 +6941,7 @@ fn emit_entity(
             let entity_idx = out.begin_entity(ent_handle, style.layer_id, 10, ctx.viewport_id);
             let local_h = xcad_dwg_sandbox::resolve_effective_local_text_height(
                 *height,
-                ctx.doc.style_fixed_height(style_name),
+                ctx.lookup_style_fixed_height(style_name),
                 xcad_dwg_sandbox::DEFAULT_FALLBACK_TEXT_HEIGHT,
             );
             if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
@@ -6840,7 +6949,7 @@ fn emit_entity(
             }
             let order = out.alloc_order();
             let style_upper = style_name.to_ascii_uppercase();
-            let ts = ctx.style_map.get(&style_upper);
+            let ts = ctx.lookup_text_style(&style_upper);
             let font_file = ts.map(|s| s.font_file.as_str()).unwrap_or("");
             let bigfont_file = ts.map(|s| s.bigfont_file.as_str()).unwrap_or("");
             let style_font =
@@ -6850,17 +6959,10 @@ fn emit_entity(
                     font_file
                 };
             let ttf_family = ctx
-                .doc
-                .style_meta
-                .get(&style_upper)
+                .lookup_style_meta(&style_upper)
                 .map(|m| m.ttf_family.as_str())
                 .unwrap_or("");
-            let font_flags = ctx
-                .doc
-                .style_font_flags
-                .get(&style_upper)
-                .copied()
-                .unwrap_or_default();
+            let font_flags = ctx.lookup_style_font_flags(&style_upper);
             let height_mode = if ctx.doc.em_height_text_handles.contains(&ent.common.handle) {
                 FontHeightMode::EmHeight
             } else {
@@ -6936,7 +7038,7 @@ fn emit_entity(
                 out.begin_entity(ent.common.handle, style.layer_id, 11, ctx.viewport_id);
             let local_h = xcad_dwg_sandbox::resolve_effective_local_text_height(
                 *height,
-                ctx.doc.style_fixed_height(style_name),
+                ctx.lookup_style_fixed_height(style_name),
                 xcad_dwg_sandbox::DEFAULT_FALLBACK_TEXT_HEIGHT,
             );
             if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
@@ -6944,21 +7046,14 @@ fn emit_entity(
             }
             let order = out.alloc_order();
             let style_upper = style_name.to_ascii_uppercase();
-            let ts = ctx.style_map.get(&style_upper);
+            let ts = ctx.lookup_text_style(&style_upper);
             let font_file = ts.map(|s| s.font_file.as_str()).unwrap_or("");
             let bigfont_file = ts.map(|s| s.bigfont_file.as_str()).unwrap_or("");
             let ttf_family = ctx
-                .doc
-                .style_meta
-                .get(&style_upper)
+                .lookup_style_meta(&style_upper)
                 .map(|m| m.ttf_family.as_str())
                 .unwrap_or("");
-            let font_flags = ctx
-                .doc
-                .style_font_flags
-                .get(&style_upper)
-                .copied()
-                .unwrap_or_default();
+            let font_flags = ctx.lookup_style_font_flags(&style_upper);
             let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
             let style_input = TextStyleInput {
                 font_file,
@@ -7088,8 +7183,27 @@ fn emit_entity(
                 out.mark_empty_proxy_stub(stub_key);
                 return Ok(());
             }
-            for child in &decoded.entities {
-                emit_entity(ctx, child, xform, z_xform, inherited, depth + 1, out)?;
+            let has_overlay = !decoded.synthetic_styles.is_empty()
+                || !decoded.synthetic_style_meta.is_empty()
+                || !decoded.synthetic_style_font_flags.is_empty();
+            if has_overlay {
+                let overlay = ProxyStyleOverlay {
+                    styles: &decoded.synthetic_styles,
+                    style_meta: &decoded.synthetic_style_meta,
+                    style_font_flags: &decoded.synthetic_style_font_flags,
+                    parent: ctx.proxy_style_overlay,
+                };
+                let child_ctx = EmitContext {
+                    proxy_style_overlay: Some(&overlay),
+                    ..*ctx
+                };
+                for child in &decoded.entities {
+                    emit_entity(&child_ctx, child, xform, z_xform, inherited, depth + 1, out)?;
+                }
+            } else {
+                for child in &decoded.entities {
+                    emit_entity(ctx, child, xform, z_xform, inherited, depth + 1, out)?;
+                }
             }
         }
         CadEntityKind::RasterImage(img) => {
@@ -8382,8 +8496,8 @@ where
             continue;
         }
         let style_upper = spec.style_name.trim().to_ascii_uppercase();
-        let ts = ctx.style_map.get(&style_upper);
-        let style_meta = ctx.doc.style_meta.get(&style_upper);
+        let ts = ctx.lookup_text_style(&style_upper);
+        let style_meta = ctx.lookup_style_meta(&style_upper);
         let style_fixed_h = style_meta
             .map(|m| m.fixed_height)
             .filter(|h| h.is_finite() && *h > 0.0)
@@ -12694,6 +12808,7 @@ mod tests {
             viewport_id: 0,
             projection: None,
             frozen_layers: &no_frozen,
+            proxy_style_overlay: None,
         };
         let inherited = InheritedProps {
             layer: "WALLS".to_string(),

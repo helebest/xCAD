@@ -12,8 +12,10 @@ use xcad_core::{
 };
 
 use xcad_dwg_sandbox::{parse_cad_bytes, CadDocument, DwgSandboxConfig, SandboxError};
+use xcad_storage::CURRENT_XCF_ENCODER_VERSION;
 use xcad_vectorizer::{
-    vectorize_document, vectorize_single_layout_bundle, VectorizeError, VectorizeOptions,
+    vectorize_document, vectorize_single_layout_bundle_with_encoder_version, VectorizeError,
+    VectorizeOptions,
 };
 
 /// Output for a single converted CAD layout ready for XCPK storage.
@@ -143,11 +145,16 @@ pub trait DrawingConverter: Send + Sync + 'static {
         layout_idx: usize,
         opts: &VectorizeOptions,
     ) -> Result<ConvertedLayoutBundle, ConvertError> {
-        let bundle =
-            vectorize_single_layout_bundle(doc, layout_idx, opts).map_err(|err| match err {
-                VectorizeError::BudgetExceeded(m) => ConvertError::BadInput(m),
-                VectorizeError::Encode(m) => ConvertError::Internal(m),
-            })?;
+        let bundle = vectorize_single_layout_bundle_with_encoder_version(
+            doc,
+            layout_idx,
+            opts,
+            CURRENT_XCF_ENCODER_VERSION as u16,
+        )
+        .map_err(|err| match err {
+            VectorizeError::BudgetExceeded(m) => ConvertError::BadInput(m),
+            VectorizeError::Encode(m) => ConvertError::Internal(m),
+        })?;
         Ok(ConvertedLayoutBundle {
             name: bundle.name,
             is_paper: bundle.is_paper,

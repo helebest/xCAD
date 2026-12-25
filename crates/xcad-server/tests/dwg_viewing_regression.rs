@@ -6466,6 +6466,11 @@ async fn r32_proxy_truetype_metrics_encoder_v13_and_stale_v12_auto_upgrade() {
         "R32 stale v12 cache must auto-upgrade to encoder_version == 13 on /xcf request"
     );
     let up_scene = upgraded_scene.unwrap();
+    assert_eq!(
+        up_scene.head.encoder_version(),
+        13,
+        "R32 upgraded hosted /xcf HEAD.encoder_version() must be atomically stamped 13"
+    );
     assert_eq!(up_scene.texts.len(), 1);
     assert_eq!(up_scene.lines.len(), 0);
 }

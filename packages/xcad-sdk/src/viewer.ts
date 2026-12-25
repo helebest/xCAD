@@ -3043,7 +3043,7 @@ export class XCadViewer {
       _vpc0Bytes: vpc0Bytes,
       _driftReloadAttempted: false,
       _encoderUpgradeTimer: null,
-      _encoderVersion: options.encoderVersion ?? indexed.head.encoderVersion ?? null,
+      _encoderVersion: indexed.head.encoderVersion || options.encoderVersion || null,
       _etag: options.etag ?? xcfChecksumHex,
       _layoutGeneration: options.layoutGeneration ?? null,
       _xcfChecksumHex: xcfChecksumHex,
@@ -3254,10 +3254,11 @@ export class XCadViewer {
       record._rasterLoadPromise = combinedRasters;
     }
 
+    const effectiveEncoderVersion = indexed.head.encoderVersion || options.encoderVersion;
     if (
       indexed.mode === XCF_MODE_COMPACT &&
-      options.encoderVersion !== undefined &&
-      options.encoderVersion < 13 &&
+      effectiveEncoderVersion !== undefined &&
+      effectiveEncoderVersion < 13 &&
       record._docId &&
       record._layoutId &&
       activeClient
