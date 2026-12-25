@@ -1360,9 +1360,15 @@ impl<'a> DecoderState<'a> {
         } else {
             0.0
         };
+        let style_fixed_h = out
+            .synthetic_style_meta
+            .get(&params.style_name.to_ascii_uppercase())
+            .map(|m| m.fixed_height)
+            .filter(|&h| h.is_finite() && h > 0.0)
+            .or_else(|| self.doc.style_fixed_height(params.style_name));
         let base_h = crate::ir::resolve_effective_local_text_height(
             params.height,
-            self.doc.style_fixed_height(params.style_name),
+            style_fixed_h,
             crate::ir::DEFAULT_FALLBACK_TEXT_HEIGHT,
         );
         let base_wf = if params.width_factor > 0.0 {

@@ -3414,11 +3414,15 @@ fn proxy_graphics_text2_flags_only_inherits_standard_style_and_fixed_height() {
             expand_custom_proxies_fallback(&mut doc);
         }
 
-        let style_name = match &doc.layouts[0].entities[0].kind {
-            CadEntityKind::Text { style, .. } => style.as_str(),
+        let (style_name, emitted_height) = match &doc.layouts[0].entities[0].kind {
+            CadEntityKind::Text { style, height, .. } => (style.as_str(), *height),
             other => panic!("expected Text, got {other:?}"),
         };
         assert_ne!(style_name, "Standard");
+        assert!(
+            (emitted_height - 3.5).abs() < 1.0e-9,
+            "mode={use_aec_expander}: zero-height flags-only 0x26 record must inherit Standard.fixed_height (3.5), not fallback 2.5, got {emitted_height}"
+        );
 
         let st = doc
             .styles
