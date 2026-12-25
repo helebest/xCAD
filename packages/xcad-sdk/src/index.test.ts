@@ -337,8 +337,12 @@ describe('@xcad/sdk', () => {
   });
 
   it('returns real WASM handshake from xcad-core and exposes dispose()/destroy() alias', async () => {
+    const pkgDir = path.resolve(import.meta.dirname, '..');
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')) as {
+      version: string;
+    };
     const client = new XCadClient();
-    expect(SDK_VERSION).toBe('0.1.0');
+    expect(SDK_VERSION).toBe(pkgJson.version);
     expect(client.isDisposed()).toBe(false);
     await expect(client.getCoreHandshake()).resolves.toBe('XCF1:v1');
     client.destroy();

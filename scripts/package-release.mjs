@@ -3,7 +3,7 @@
  * Cross-platform self-contained release packager for xCAD.
  *
  * Usage:
- *   node scripts/package-release.mjs [--target host|windows-x64|linux-x64|linux-arm64|all] [--require-tag] [--skip-frontend] [--out-dir dist-release]
+ *   node scripts/package-release.mjs [--target host|windows-x64|linux-x64|linux-arm64|all] [--linux-builder auto|docker|host] [--require-tag] [--skip-frontend] [--out-dir dist-release]
  */
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -24,6 +24,7 @@ const TARGET_SPECS = {
     archiveExt: 'zip',
     binaryName: 'xcad-server.exe',
     dockerPlatform: null,
+    elfMachine: null,
   },
   'linux-x64': {
     os: 'linux',
@@ -31,6 +32,7 @@ const TARGET_SPECS = {
     archiveExt: 'tar.gz',
     binaryName: 'xcad-server',
     dockerPlatform: 'linux/amd64',
+    elfMachine: 62, // EM_X86_64
   },
   'linux-arm64': {
     os: 'linux',
@@ -38,8 +40,22 @@ const TARGET_SPECS = {
     archiveExt: 'tar.gz',
     binaryName: 'xcad-server',
     dockerPlatform: 'linux/arm64',
+    elfMachine: 183, // EM_AARCH64
   },
 };
+
+export const LINUX_GLIBC_CEILING = { major: 2, minor: 28 };
+
+export const ALLOWED_LINUX_BASE_LIBRARIES = new Set([
+  'libc.so.6',
+  'libm.so.6',
+  'libpthread.so.0',
+  'libdl.so.2',
+  'librt.so.1',
+  'libgcc_s.so.1',
+  'ld-linux-x86-64.so.2',
+  'ld-linux-aarch64.so.1',
+]);
 
 export function normalizeLfText(text) {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -612,6 +628,351 @@ export function updateSha256Sums(outDir, artifactPaths) {
 }
 
 // ---------------------------------------------------------------------------
+// Linux ELF64 GLIBC <= 2.28 & Base-ABI Portability Verifier
+// ---------------------------------------------------------------------------
+
+function readNullTerminatedString(buf, offset) {
+  if (offset < 0 || offset >= buf.length) return '';
+  let end = offset;
+  while (end < buf.length && buf[end] !== 0) {
+    end += 1;
+  }
+  return buf.subarray(offset, end).toString('utf8');
+}
+
+function parseGlibcSymbolTag(tag) {
+  const m = /^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$/.exec(tag);
+  if (!m) return null;
+  return {
+    raw: tag,
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: m[3] !== undefined ? Number(m[3]) : 0,
+  };
+}
+
+function compareVersionTuples(a, b) {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return (a.patch ?? 0) - (b.patch ?? 0);
+}
+
+export function verifyLinuxElfGlibcCeiling(
+  elfBuf,
+  {
+    target = null,
+    maxMajor = LINUX_GLIBC_CEILING.major,
+    maxMinor = LINUX_GLIBC_CEILING.minor,
+  } = {},
+) {
+  const errors = [];
+  if (!Buffer.isBuffer(elfBuf) || elfBuf.length < 64) {
+    return {
+      ok: false,
+      machine: null,
+      needed: [],
+      runpaths: [],
+      glibcVersions: [],
+      maxGlibc: null,
+      errors: ['Binary is smaller than an ELF64 header (64 bytes)'],
+    };
+  }
+
+  if (
+    elfBuf[0] !== 0x7f ||
+    elfBuf[1] !== 0x45 ||
+    elfBuf[2] !== 0x4c ||
+    elfBuf[3] !== 0x46 ||
+    elfBuf[4] !== 2 ||
+    elfBuf[5] !== 1
+  ) {
+    return {
+      ok: false,
+      machine: null,
+      needed: [],
+      runpaths: [],
+      glibcVersions: [],
+      maxGlibc: null,
+      errors: ['Binary is not a valid 64-bit little-endian ELF64 executable'],
+    };
+  }
+
+  const machine = elfBuf.readUInt16LE(18);
+  if (target && TARGET_SPECS[target]?.elfMachine && machine !== TARGET_SPECS[target].elfMachine) {
+    errors.push(
+      `ELF e_machine ${machine} does not match expected architecture for ${target} (expected ${TARGET_SPECS[target].elfMachine})`,
+    );
+  }
+
+  const phoff = Number(elfBuf.readBigUInt64LE(32));
+  const shoff = Number(elfBuf.readBigUInt64LE(40));
+  const phentsize = elfBuf.readUInt16LE(54);
+  const phnum = elfBuf.readUInt16LE(56);
+  const shentsize = elfBuf.readUInt16LE(58);
+  const shnum = elfBuf.readUInt16LE(60);
+
+  const sections = [];
+  if (shoff > 0 && shentsize >= 64 && shnum > 0 && shoff + shnum * shentsize <= elfBuf.length) {
+    for (let i = 0; i < shnum; i += 1) {
+      const base = shoff + i * shentsize;
+      sections.push({
+        shType: elfBuf.readUInt32LE(base + 4),
+        shOffset: Number(elfBuf.readBigUInt64LE(base + 24)),
+        shSize: Number(elfBuf.readBigUInt64LE(base + 32)),
+        shLink: elfBuf.readUInt32LE(base + 40),
+        shInfo: elfBuf.readUInt32LE(base + 44),
+      });
+    }
+  }
+
+  // Helper to translate virtual address -> file offset via PT_LOAD segments when section headers are absent
+  const loadSegments = [];
+  let ptDynamic = null;
+  if (phoff > 0 && phentsize >= 56 && phnum > 0 && phoff + phnum * phentsize <= elfBuf.length) {
+    for (let i = 0; i < phnum; i += 1) {
+      const base = phoff + i * phentsize;
+      const pType = elfBuf.readUInt32LE(base);
+      const pOffset = Number(elfBuf.readBigUInt64LE(base + 8));
+      const pVaddr = Number(elfBuf.readBigUInt64LE(base + 16));
+      const pFilesz = Number(elfBuf.readBigUInt64LE(base + 32));
+      if (pType === 1) {
+        loadSegments.push({ pOffset, pVaddr, pFilesz });
+      } else if (pType === 2) {
+        ptDynamic = { offset: pOffset, size: pFilesz };
+      }
+    }
+  }
+
+  const vaddrToOffset = (vaddr) => {
+    for (const seg of loadSegments) {
+      if (vaddr >= seg.pVaddr && vaddr < seg.pVaddr + seg.pFilesz) {
+        return seg.pOffset + (vaddr - seg.pVaddr);
+      }
+    }
+    return -1;
+  };
+
+  const dynSec = sections.find((s) => s.shType === 6); // SHT_DYNAMIC
+  const verneedSec = sections.find((s) => s.shType === 0x6ffffffe); // SHT_GNU_verneed
+
+  let dynSlice = null;
+  let dynstrSlice = null;
+  if (dynSec && dynSec.shOffset + dynSec.shSize <= elfBuf.length) {
+    dynSlice = elfBuf.subarray(dynSec.shOffset, dynSec.shOffset + dynSec.shSize);
+    const linkedStr = sections[dynSec.shLink];
+    if (linkedStr && linkedStr.shOffset + linkedStr.shSize <= elfBuf.length) {
+      dynstrSlice = elfBuf.subarray(linkedStr.shOffset, linkedStr.shOffset + linkedStr.shSize);
+    }
+  } else if (ptDynamic && ptDynamic.offset + ptDynamic.size <= elfBuf.length) {
+    dynSlice = elfBuf.subarray(ptDynamic.offset, ptDynamic.offset + ptDynamic.size);
+  }
+
+  const neededOffsets = [];
+  const runpathOffsets = [];
+  let dtStrtabVaddr = null;
+  let dtStrsz = 0;
+  let dtVerneedVaddr = null;
+  let dtVerneedNum = 0;
+
+  if (dynSlice) {
+    for (let pos = 0; pos + 16 <= dynSlice.length; pos += 16) {
+      const tag = Number(dynSlice.readBigInt64LE(pos));
+      const val = Number(dynSlice.readBigUInt64LE(pos + 8));
+      if (tag === 0) break; // DT_NULL
+      if (tag === 1) neededOffsets.push(val); // DT_NEEDED
+      else if (tag === 15 || tag === 29) runpathOffsets.push(val); // DT_RPATH / DT_RUNPATH
+      else if (tag === 5) dtStrtabVaddr = val; // DT_STRTAB
+      else if (tag === 10) dtStrsz = val; // DT_STRSZ
+      else if (tag === 0x6ffffffe) dtVerneedVaddr = val; // DT_VERNEED
+      else if (tag === 0x6fffffff) dtVerneedNum = val; // DT_VERNEEDNUM
+    }
+  }
+
+  if (!dynstrSlice && dtStrtabVaddr !== null && dtStrsz > 0) {
+    const strOff = vaddrToOffset(dtStrtabVaddr);
+    if (strOff >= 0 && strOff + dtStrsz <= elfBuf.length) {
+      dynstrSlice = elfBuf.subarray(strOff, strOff + dtStrsz);
+    }
+  }
+
+  const needed = [];
+  const runpaths = [];
+  if (dynstrSlice) {
+    for (const off of neededOffsets) {
+      const name = readNullTerminatedString(dynstrSlice, off);
+      if (name) needed.push(name);
+    }
+    for (const off of runpathOffsets) {
+      const rp = readNullTerminatedString(dynstrSlice, off);
+      if (rp) runpaths.push(rp);
+    }
+  }
+
+  for (const lib of needed) {
+    if (!ALLOWED_LINUX_BASE_LIBRARIES.has(lib)) {
+      errors.push(
+        `Disallowed external shared library dependency DT_NEEDED "${lib}" (allowed base ABI: ${[...ALLOWED_LINUX_BASE_LIBRARIES].join(', ')})`,
+      );
+    }
+  }
+
+  for (const rp of runpaths) {
+    errors.push(`Disallowed ELF RPATH/RUNPATH "${rp}" leaked from build environment`);
+  }
+
+  let verneedSlice = null;
+  let verneedStrSlice = dynstrSlice;
+  let maxVerneedEntries = 256;
+  if (verneedSec && verneedSec.shSize > 0 && verneedSec.shOffset + verneedSec.shSize <= elfBuf.length) {
+    verneedSlice = elfBuf.subarray(verneedSec.shOffset, verneedSec.shOffset + verneedSec.shSize);
+    const linkedStr = sections[verneedSec.shLink];
+    if (linkedStr && linkedStr.shOffset + linkedStr.shSize <= elfBuf.length) {
+      verneedStrSlice = elfBuf.subarray(linkedStr.shOffset, linkedStr.shOffset + linkedStr.shSize);
+    }
+    if (verneedSec.shInfo > 0) maxVerneedEntries = verneedSec.shInfo;
+  } else if (dtVerneedVaddr !== null && dtVerneedNum > 0) {
+    const vnOff = vaddrToOffset(dtVerneedVaddr);
+    if (vnOff >= 0 && vnOff < elfBuf.length) {
+      verneedSlice = elfBuf.subarray(vnOff);
+      maxVerneedEntries = dtVerneedNum;
+    }
+  }
+
+  const glibcSet = new Map();
+  if (verneedSlice && verneedStrSlice) {
+    let vnPos = 0;
+    let entriesVisited = 0;
+    while (vnPos >= 0 && vnPos + 16 <= verneedSlice.length && entriesVisited < maxVerneedEntries) {
+      entriesVisited += 1;
+      const vnCnt = verneedSlice.readUInt16LE(vnPos + 2);
+      const vnAux = verneedSlice.readUInt32LE(vnPos + 8);
+      const vnNext = verneedSlice.readUInt32LE(vnPos + 12);
+
+      let auxPos = vnPos + vnAux;
+      for (let j = 0; j < vnCnt && auxPos >= 0 && auxPos + 16 <= verneedSlice.length; j += 1) {
+        const vnaNameOff = verneedSlice.readUInt32LE(auxPos + 8);
+        const vnaNext = verneedSlice.readUInt32LE(auxPos + 12);
+        const verName = readNullTerminatedString(verneedStrSlice, vnaNameOff);
+        const parsed = parseGlibcSymbolTag(verName);
+        if (parsed) {
+          glibcSet.set(parsed.raw, parsed);
+        }
+        if (vnaNext === 0) break;
+        auxPos += vnaNext;
+      }
+
+      if (vnNext === 0) break;
+      vnPos += vnNext;
+    }
+  }
+
+  const glibcParsed = [...glibcSet.values()].sort(compareVersionTuples);
+  const glibcVersions = glibcParsed.map((g) => g.raw);
+  const maxEntry = glibcParsed.length > 0 ? glibcParsed[glibcParsed.length - 1] : null;
+  const maxGlibc = maxEntry
+    ? maxEntry.patch > 0
+      ? `${maxEntry.major}.${maxEntry.minor}.${maxEntry.patch}`
+      : `${maxEntry.major}.${maxEntry.minor}`
+    : null;
+
+  const ceilingTuple = { major: maxMajor, minor: maxMinor, patch: 999 };
+  const offending = glibcParsed.filter((g) => compareVersionTuples(g, ceilingTuple) > 0);
+  if (offending.length > 0) {
+    errors.push(
+      `Linux binary requires ${offending.map((g) => g.raw).join(', ')}, exceeding baseline ceiling GLIBC_${maxMajor}.${maxMinor}`,
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    machine,
+    needed,
+    runpaths,
+    glibcVersions,
+    maxGlibc,
+    errors,
+  };
+}
+
+export function parseGlibcVersionOutput(outputText) {
+  if (typeof outputText !== 'string') return null;
+  const firstLine = outputText.split(/\r?\n/)[0] ?? '';
+  const m = /(\d+)\.(\d+)\s*$/.exec(firstLine.trim()) ?? /glibc\s+(\d+)\.(\d+)/i.exec(outputText);
+  if (!m) return null;
+  return { major: Number(m[1]), minor: Number(m[2]) };
+}
+
+export function detectHostGlibcVersion(platform = process.platform) {
+  if (platform !== 'linux') return null;
+  for (const [cmd, args] of [
+    ['getconf', ['GNU_LIBC_VERSION']],
+    ['ldd', ['--version']],
+  ]) {
+    try {
+      const out = execFileSync(cmd, args, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const parsed = parseGlibcVersionOutput(out);
+      if (parsed) return parsed;
+    } catch {
+      // Try next probe
+    }
+  }
+  return null;
+}
+
+export function resolveLinuxBuildStrategy({
+  target,
+  hostTarget,
+  hostGlibc,
+  hasDocker,
+  linuxBuilder = 'auto',
+}) {
+  if (linuxBuilder === 'docker') {
+    if (!hasDocker) {
+      throw new Error(`--linux-builder=docker requested for "${target}", but docker CLI is not available.`);
+    }
+    return 'docker';
+  }
+  if (linuxBuilder === 'host') {
+    if (target !== hostTarget) {
+      throw new Error(
+        `--linux-builder=host cannot cross-build "${target}" on host target "${hostTarget ?? 'unsupported'}".`,
+      );
+    }
+    return 'host';
+  }
+  if (linuxBuilder !== 'auto') {
+    throw new Error(`Invalid --linux-builder mode: "${linuxBuilder}" (expected auto, docker, or host)`);
+  }
+
+  if (target !== hostTarget) {
+    if (!hasDocker) {
+      throw new Error(`docker CLI is required to cross-build "${target}" on non-matching host.`);
+    }
+    return 'docker';
+  }
+
+  const hostExceedsBaseline =
+    !hostGlibc ||
+    hostGlibc.major > LINUX_GLIBC_CEILING.major ||
+    (hostGlibc.major === LINUX_GLIBC_CEILING.major && hostGlibc.minor > LINUX_GLIBC_CEILING.minor);
+
+  if (hostExceedsBaseline) {
+    if (!hasDocker) {
+      const detected = hostGlibc ? `${hostGlibc.major}.${hostGlibc.minor}` : 'unknown';
+      throw new Error(
+        `Host glibc (${detected}) exceeds baseline GLIBC_${LINUX_GLIBC_CEILING.major}.${LINUX_GLIBC_CEILING.minor} and docker CLI is unavailable to run the almalinux:8 glibc 2.28 builder.`,
+      );
+    }
+    return 'docker';
+  }
+
+  return 'host';
+}
+
+// ---------------------------------------------------------------------------
 // Host / Cross-OS Build Execution
 // ---------------------------------------------------------------------------
 
@@ -736,14 +1097,14 @@ function buildLinuxBinaryViaDocker(repoRoot, target, gitSha, tempExportRoot) {
   }
   const destDir = path.join(tempExportRoot, target);
   fs.mkdirSync(destDir, { recursive: true });
-  console.log(`[package-release] Exporting ${target} (${spec.dockerPlatform}) via docker buildx...`);
+  console.log(`[package-release] Exporting ${target} (${spec.dockerPlatform}) via docker buildx (glibc 2.28 server-builder)...`);
   execFileSync(
     'docker',
     [
       'buildx',
       'build',
       '--target',
-      'binary-export',
+      'server-binary-export',
       '--platform',
       spec.dockerPlatform,
       '--build-arg',
@@ -756,11 +1117,10 @@ function buildLinuxBinaryViaDocker(repoRoot, target, gitSha, tempExportRoot) {
   );
   const binPath = path.join(destDir, 'xcad-server');
   if (!fs.existsSync(binPath)) {
-    throw new Error(`docker binary-export did not produce ${binPath}`);
+    throw new Error(`docker server-binary-export did not produce ${binPath}`);
   }
   return {
     binaryPath: binPath,
-    exportedWebDist: path.join(destDir, 'web-dist'),
   };
 }
 
@@ -778,6 +1138,7 @@ function parseCliArgs(argv) {
   let requireTag = false;
   let skipFrontend = false;
   let outDir = 'dist-release';
+  let linuxBuilder = 'auto';
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -786,6 +1147,11 @@ function parseCliArgs(argv) {
       i += 1;
     } else if (arg.startsWith('--target=')) {
       targetArg = arg.slice('--target='.length);
+    } else if (arg === '--linux-builder' && argv[i + 1]) {
+      linuxBuilder = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--linux-builder=')) {
+      linuxBuilder = arg.slice('--linux-builder='.length);
     } else if (arg === '--require-tag') {
       requireTag = true;
     } else if (arg === '--skip-frontend') {
@@ -797,7 +1163,7 @@ function parseCliArgs(argv) {
       outDir = arg.slice('--out-dir='.length);
     } else if (arg === '--help' || arg === '-h') {
       console.log(
-        'Usage: node scripts/package-release.mjs [--target host|windows-x64|linux-x64|linux-arm64|all] [--require-tag] [--skip-frontend] [--out-dir dist-release]',
+        'Usage: node scripts/package-release.mjs [--target host|windows-x64|linux-x64|linux-arm64|all] [--linux-builder auto|docker|host] [--require-tag] [--skip-frontend] [--out-dir dist-release]',
       );
       process.exit(0);
     } else {
@@ -805,7 +1171,7 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { targetArg, requireTag, skipFrontend, outDir };
+  return { targetArg, requireTag, skipFrontend, outDir, linuxBuilder };
 }
 
 async function main() {
@@ -866,14 +1232,37 @@ async function main() {
       hostTarget = null;
     }
 
+    const hasDocker = commandExists('docker');
+    const hostGlibc = detectHostGlibcVersion();
+
     for (const target of targets) {
       const spec = TARGET_SPECS[target];
       let binaryPath;
-      if (target === hostTarget) {
+      if (spec.os === 'linux') {
+        const strategy = resolveLinuxBuildStrategy({
+          target,
+          hostTarget,
+          hostGlibc,
+          hasDocker,
+          linuxBuilder: opts.linuxBuilder,
+        });
+        if (strategy === 'host') {
+          binaryPath = buildHostServerBinary(repoRoot, gitCtx.gitSha);
+        } else {
+          const exported = buildLinuxBinaryViaDocker(repoRoot, target, gitCtx.gitSha, tempWorkDir);
+          binaryPath = exported.binaryPath;
+        }
+        const abiCheck = verifyLinuxElfGlibcCeiling(fs.readFileSync(binaryPath), { target });
+        if (!abiCheck.ok) {
+          throw new Error(
+            `Linux binary portability gate FAILED for ${target}:\n  - ${abiCheck.errors.join('\n  - ')}`,
+          );
+        }
+        console.log(
+          `[package-release] Verified ${target} ELF64 ABI: max GLIBC=${abiCheck.maxGlibc ?? 'none'} (<= ${LINUX_GLIBC_CEILING.major}.${LINUX_GLIBC_CEILING.minor}), DT_NEEDED=[${abiCheck.needed.join(', ')}]`,
+        );
+      } else if (target === hostTarget) {
         binaryPath = buildHostServerBinary(repoRoot, gitCtx.gitSha);
-      } else if (spec.os === 'linux') {
-        const exported = buildLinuxBinaryViaDocker(repoRoot, target, gitCtx.gitSha, tempWorkDir);
-        binaryPath = exported.binaryPath;
       } else {
         throw new Error(
           `Cannot build target "${target}" on host ${process.platform}/${process.arch}. Build windows-x64 on a Windows x64 host.`,

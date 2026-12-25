@@ -2201,7 +2201,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xcad-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "miniz_oxide 0.9.1",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "xcad-dwg-sandbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "encoding_rs",
  "hex",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "xcad-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bytemuck",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "xcad-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "hex",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "xcad-vectorizer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "criterion",
  "dhat",
