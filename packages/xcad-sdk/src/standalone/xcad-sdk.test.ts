@@ -824,14 +824,19 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(XCAD_SDK_SCOPED_CSS).not.toContain('background:#2563eb');
     expect(XCAD_SDK_SCOPED_CSS).not.toContain('xcad-sdk-popover-footer');
     expect(XCAD_SDK_SCOPED_CSS).not.toContain('xcad-sdk-done-btn');
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage .xcad-sdk-swatch-dot { width:14px; height:14px; border-radius:6px; display:block }',
+    );
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage .xcad-sdk-swatch-btn[data-xcad-ann-color="contrast"] .xcad-sdk-swatch-dot { border:1px solid var(--bd) }',
+    );
   });
 
-  it('enforces toolbarHideItems empty-array whole-group hiding and exact 6+2 DOM truth table (EI-03)', () => {
-    expect(isToolbarGroupHidden('save', { save: [] }, false, false)).toBe(true);
-    expect(isToolbarGroupHidden('tools', {}, true, false)).toBe(true);
-    expect(isToolbarGroupHidden('viewport', { viewport: ['fullscreen'] }, false, false)).toBe(false);
-    expect(isToolbarItemHidden('viewport', 'fullscreen', { viewport: ['fullscreen'] }, false, false)).toBe(true);
-    expect(isToolbarItemHidden('viewport', 'fit', { viewport: ['fullscreen'] }, false, false)).toBe(false);
+  it('enforces pure 7-item left rail (zero tools/save nodes) and toolbarHideItems whole-group hiding (EI-03)', () => {
+    expect(isToolbarGroupHidden('measures', { measures: [] }, false)).toBe(true);
+    expect(isToolbarGroupHidden('viewport', { viewport: ['fullscreen'] }, false)).toBe(false);
+    expect(isToolbarItemHidden('viewport', 'fullscreen', { viewport: ['fullscreen'] }, false)).toBe(true);
+    expect(isToolbarItemHidden('viewport', 'fit', { viewport: ['fullscreen'] }, false)).toBe(false);
 
     const tracker = createMockGlTracker();
     const doc = new MiniDoc(() => tracker.gl);
@@ -840,8 +845,6 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
 
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
-      toolbarHideItems: { save: [] },
-      isHideMarks: true,
       disableWorker: true,
     });
 
@@ -1000,8 +1003,6 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
       const sdk = new XCadSDK({
         container: container as unknown as HTMLElement,
         apiHost: '',
-        toolbarHideItems: { save: [] },
-        isHideMarks: true,
         disableWorker: true,
       });
       await sdk.render((round % 2 === 0 ? modelBuf : paperBuf).slice(0), {
@@ -1079,28 +1080,17 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(measureEvents).toHaveLength(1);
     expect(sdk.zoom).toBeCloseTo(zoomDuringArea, 4);
 
-    // 3. Tools bookmarks jump fires zoom callback & hot render() clears stale search/bookmarks
-    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'tools')[0]!.click();
-    const searchInput = stage.queryAll((el) => el.getAttribute('data-xcad-search-input') === '1')[0]!;
-    searchInput.value = 'OLD-QUERY';
-    searchInput.dispatch('input');
-    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'bookmarkAdd')[0]!.click();
-    const bmRow = stage.queryAll((el) => el.textContent.startsWith('#1'))[0]!;
-    const zoomEvents: number[] = [];
-    sdk.on('zoom', (ev) => zoomEvents.push(ev.zoom));
-    sdk.zoom = 120;
-    zoomEvents.length = 0;
-    bmRow.click();
-    expect(zoomEvents.length).toBeGreaterThanOrEqual(1);
-    expect(sdk.zoom).toBeCloseTo(zoomDuringArea, 2);
+    // 3. Programmatic searchText() works without tools rail group & hot render() resets active measure/annotation state
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'tools')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'save')).toHaveLength(0);
+    const searchHits = await sdk.searchText('NONEXISTENT');
+    expect(Array.isArray(searchHits)).toBe(true);
 
-    // Hot-swap render() clears previous search query & bookmarks
+    // Hot-swap render() clears active measurement/annotation tools cleanly
     await sdk.render(paperBuf.slice(0));
-    const searchInputAfter = stage.queryAll(
-      (el) => el.getAttribute('data-xcad-search-input') === '1',
-    )[0]!;
-    expect(searchInputAfter.value).toBe('');
-    expect(stage.queryAll((el) => el.textContent.startsWith('#1'))).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.classList.contains('is-active')).toBe(
+      true,
+    );
 
     sdk.destroy();
   });
@@ -1157,7 +1147,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-arc-bar') === '1')).toHaveLength(0);
     expect(stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'clearMeasures')).toHaveLength(0);
     const hintTextEl = stage.queryAll((el) => el.getAttribute('data-xcad-measure-hint-text') === '1')[0]!;
-    expect(hintTextEl.textContent).toBe('选圆弧或依次点三点');
+    expect(hintTextEl.textContent).toBe('单击圆弧图元，或依次拾取起点、端点、弧上一点');
     canvasEl.dispatch('click', { clientX: 100, clientY: 200 });
     expect(hintTextEl.textContent).toBe('指定圆弧端点');
     canvasEl.dispatch('click', { clientX: 200, clientY: 200 });
@@ -1169,7 +1159,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(overlayEl.drawnTexts).toContain('R 500.00 · 弦长 1000.00 · 180.00°');
     canvasEl.dispatch('click', { clientX: 150, clientY: 150 });
     expect(arcSpy).toHaveBeenCalledTimes(2);
-    expect(hintTextEl.textContent).toBe('选圆弧或依次点三点');
+    expect(hintTextEl.textContent).toBe('单击圆弧图元，或依次拾取起点、端点、弧上一点');
     expect(overlayEl.drawnTexts).toContain('弧长 1570.80');
     expect(overlayEl.drawnTexts).toContain('R 500.00 · 弦长 1000.00 · 180.00°');
     expect(measureEvents).toHaveLength(1);
@@ -1487,14 +1477,25 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(hostF3Prevented).toBe(false);
     expect(viewer.getSnapSettings().enabled).toBe(true);
 
-    // Traditional Chinese locale completeness + throwing listener resilience
+    // Traditional Chinese locale completeness + aligned Chinese hints + throwing listener resilience
+    const zh = getSdkStrings('zh');
+    expect(zh.measureHints.length).toBe('点击图纸两点，测量直线段净距');
+    expect(zh.measureHints.area).toBe('依次拾取多边形顶点，双击或右键闭合计算面积');
+    expect(zh.measureHints.coordinate).toBe('捕捉任意端点或交点，读取世界坐标系 (X, Y)');
+    expect(zh.measureHints.arc).toBe('单击圆弧图元，或依次拾取起点、端点、弧上一点');
+    expect(zh.measureHints.angle).toBe('依次拾取角顶点与两条边方向点，测量夹角');
+    expect(zh.annHints.freehand).toBe('按住拖动自由绘制手绘线');
+
     const tw = getSdkStrings('zh-tw');
-    expect(tw.bookmarks).toBe('書籤');
     expect(tw.loading).toBe('正在載入圖紙…');
     expect(tw.annKinds.highlighter).toBe('螢光筆');
     expect(tw.mTitleLen).toBe('長度');
     expect(tw.mTitleCoord).toBe('座標');
     expect(tw.mTitleSupp).toBe('補角');
+    expect(tw.measureHints.length).toBe('點擊圖紙兩點，測量直線段淨距');
+    expect(tw.measureHints.area).toBe('依次拾取多邊形頂點，雙擊或右鍵閉合計算面積');
+    expect(tw.measureHints.angle).toBe('依次拾取角頂點與兩條邊方向點，測量夾角');
+    expect(tw.annHints.freehand).toBe('按住拖動自由繪製手繪線');
 
     let throwOnce = true;
     const lenCompleted: number[] = [];
@@ -1583,7 +1584,6 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(measureCloseBtn.getAttribute('aria-label')).toBe('关闭');
     const measureClosePath = measureCloseBtn.queryAll((el) => el.tagName === 'PATH')[0]!;
     expect(measureClosePath.getAttribute('d')).toBe(REMIX_ICON_PATHS.close);
-    expect(measureClosePath.getAttribute('d')).not.toBe(REMIX_ICON_PATHS.collapseLeft);
 
     // Select 测量面积 -> assert polygon-only (no 拾取 / 闭合区 mode switch row) and polygon measurement works
     const measureEvents: Array<{ kind: string; value: number; detail: Record<string, number> }> = [];
@@ -1593,15 +1593,14 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(
       areaPopover.queryAll(
         (el) =>
-          el.textContent.includes('拾取') ||
-          el.textContent.includes('闭合区') ||
-          el.textContent.includes('多边形'),
+          el.getAttribute('data-xcad-measure-area-mode') !== null ||
+          el.textContent.includes('闭合区'),
       ),
     ).toHaveLength(0);
     expect(
       areaPopover.queryAll((el) => el.getAttribute('data-xcad-measure-hint-text') === '1')[0]!
         .textContent,
-    ).toBe('依次点选顶点，双击闭合');
+    ).toBe('依次拾取多边形顶点，双击或右键闭合计算面积');
 
     canvasEl.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
     canvasEl.dispatch('click', { clientX: 200, clientY: 100, detail: 1 });
@@ -1649,15 +1648,47 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(annCloseBtn.getAttribute('aria-label')).toBe('关闭');
     const annClosePath = annCloseBtn.queryAll((el) => el.tagName === 'PATH')[0]!;
     expect(annClosePath.getAttribute('d')).toBe(REMIX_ICON_PATHS.close);
-    expect(annClosePath.getAttribute('d')).not.toBe(REMIX_ICON_PATHS.collapseLeft);
 
+    // Opening 批注 panel defaults to active 'freehand' tool and renders 'edit2' header icon
+    const annHeaderIcon = annPopover.queryAll(
+      (el) => el.getAttribute('class') === 'xcad-sdk-popover-title-icon',
+    )[0]!;
+    expect(annHeaderIcon.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+      (REMIX_ICON_PATHS as Record<string, string>).edit2,
+    );
+    expect(sdk.annotations.getActiveTool()).toBe('freehand');
+    expect(
+      annPopover.queryAll((el) => el.getAttribute('data-xcad-ann-tool') === 'freehand')[0]!.classList.contains('is-active'),
+    ).toBe(true);
+
+    // Selecting 'line', closing to Pan, and re-opening 批注 remembers '_lastAnnotationTool' ('line')
     annPopover.queryAll((el) => el.getAttribute('data-xcad-ann-tool') === 'line')[0]!.click();
+    expect(sdk.annotations.getActiveTool()).toBe('line');
     stage.queryAll((el) => el.getAttribute('data-xcad-popover-close') === '1')[0]!.click();
     expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(0);
     expect(sdk.annotations.getActiveTool()).toBeNull();
     expect(panBtn.classList.contains('is-active')).toBe(true);
     expect(annBtn.classList.contains('is-active')).toBe(false);
     expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
+
+    annBtn.click();
+    expect(sdk.annotations.getActiveTool()).toBe('line');
+    stage.queryAll((el) => el.getAttribute('data-xcad-popover-close') === '1')[0]!.click();
+    expect(sdk.annotations.getActiveTool()).toBeNull();
+
+    // When 'freehand' is hidden via toolbarHideItems.annotations, opening 批注 falls back to first visible tool ('arrow')
+    const cFallback = doc.createElement('div');
+    doc.body.appendChild(cFallback);
+    const sdkFallback = new XCadSDK({
+      container: cFallback as unknown as HTMLElement,
+      disableWorker: true,
+      toolbarHideItems: { annotations: ['freehand'] },
+    });
+    await sdkFallback.render(modelBuf.slice(0));
+    const stFallback = sdkFallback.getStageElement() as unknown as MiniEl;
+    stFallback.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'annotations')[0]!.click();
+    expect(sdkFallback.annotations.getActiveTool()).toBe('arrow');
+    sdkFallback.destroy();
 
     sdk.destroy();
   });
@@ -2036,7 +2067,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
 
     // Verify icon path and localized strings exist across zh-cn, en, zh-tw
     expect((REMIX_ICON_PATHS as Record<string, string>).fullscreenExit).toBe(
-      'M18 7h4v2h-6V3h2v4zM8 9H2V7h4V3h2v6zm10 8v4h-2v-6h6v2h-4zM8 15v6H6v-4H2v-2h6z',
+      'M18 7H22V9H16V3H18V7ZM8 9H2V7H6V3H8V9ZM18 17V21H16V15H22V17H18ZM8 15V21H6V17H2V15H8Z',
     );
     expect((getSdkStrings('zh-cn') as unknown as Record<string, string>).exitFullscreen).toBe('退出全屏');
     expect((getSdkStrings('en') as unknown as Record<string, string>).exitFullscreen).toBe('Exit fullscreen');
@@ -2378,5 +2409,87 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(preventedWhenHidden).toBe(true);
     expect(st3.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
     sdkNone.destroy();
+  });
+
+  it('composites standalone annotations and measurements in sdk.screenshot() across current/extents/window scopes via capCam', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const glTracker = createMockGlTracker();
+    const doc = new MiniDoc(() => glTracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    // Add one standalone annotation + one committed length measurement
+    sdk.annotations.show([
+      {
+        localId: 'cap-ann-1',
+        kind: 'line',
+        layoutGlobalName: '*Model_Space',
+        content: { kind: 'line', params: [10, 10, 60, 40], color: 'red', lineWidthPx: 2 },
+      },
+    ]);
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 120, clientY: 160, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 280, clientY: 160, detail: 1 });
+
+    // Spy on viewer.captureViewport and invoke the supplied default drawMarkups/drawMeasurements with a mock capCam
+    const viewer = sdk.getViewer();
+    const capSpy = vi.spyOn(viewer, 'captureViewport').mockImplementation(async (opts = {}) => {
+      const scratch = doc.createElement('canvas');
+      const ctx2d = scratch.getContext('2d') as unknown as CanvasRenderingContext2D;
+      const fakeCam = {
+        scale: 4,
+        worldToScreen: (wx: number, wy: number): [number, number] => [wx * 4 + 20, 400 - wy * 4],
+      } as never;
+      if (opts.includeMarkups !== false) opts.drawMarkups?.(ctx2d, 800, 600, fakeCam);
+      if (opts.includeMeasurements !== false) opts.drawMeasurements?.(ctx2d, 800, 600, fakeCam);
+      return {
+        blob: new Blob(),
+        width: 800,
+        height: 600,
+        watermarkApplied: false,
+        _scratch: scratch,
+      } as never;
+    });
+
+    for (const scope of ['current', 'extents', 'window'] as const) {
+      const res = (await sdk.screenshot({
+        scope,
+        ...(scope === 'window' ? { windowBboxWcs: [0, 0, 100, 100] } : {}),
+      })) as unknown as { _scratch: MiniEl };
+      expect(capSpy).toHaveBeenCalled();
+      const callOpts = capSpy.mock.calls[capSpy.mock.calls.length - 1]![0]!;
+      expect(typeof callOpts.drawMarkups).toBe('function');
+      expect(typeof callOpts.drawMeasurements).toBe('function');
+      // Both annotation stroke and measurement callout text rendered onto capture canvas
+      expect(res._scratch.drawOps.some((o) => o.op === 'stroke' && o.strokeStyle === '#f87171')).toBe(
+        true,
+      );
+      expect(res._scratch.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
+    }
+
+    // Monochrome plotStyle resolves light-mode high-contrast palette
+    const monoRes = (await sdk.screenshot({ plotStyle: 'monochrome' })) as unknown as {
+      _scratch: MiniEl;
+    };
+    expect(monoRes._scratch.drawOps.some((o) => o.op === 'stroke' && o.strokeStyle === '#dc2626')).toBe(
+      true,
+    );
+
+    // Caller-provided custom callbacks are preserved without being overwritten
+    const customMarkups = vi.fn();
+    const customMeasures = vi.fn();
+    await sdk.screenshot({ drawMarkups: customMarkups, drawMeasurements: customMeasures });
+    expect(customMarkups).toHaveBeenCalledTimes(1);
+    expect(customMeasures).toHaveBeenCalledTimes(1);
+
+    sdk.destroy();
   });
 });

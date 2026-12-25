@@ -1,4 +1,3 @@
-import type { TextSearchMatch } from 'xcad-wasm-worker';
 import type {
   MarkupKind,
   MarkupReviewRegionShape,
@@ -34,9 +33,6 @@ export interface HudCallbacks {
   _onSelectMeasureTool(tool: XCadMeasureToolKind | null): void;
   _onSetProportion(value: number): number;
   _onToggleAnnotationsVisible(): boolean;
-  _onScreenshot(): void;
-  _onSearchText(query: string): Promise<TextSearchMatch[]>;
-  _onAddBookmark(): { name: string; centerX: number; centerY: number; scale: number };
   _onToggleLayer(layerId: number, visible: boolean): void;
   _onToggleAllLayers(visible: boolean): void;
   _onSelectLayout(layout: XCadLayoutInfo): void;
@@ -47,7 +43,6 @@ export interface HudCallbacks {
 export interface HudConfig {
   _strings: XCadSdkStrings;
   _toolbarHideItems: XCadToolbarHideItems;
-  _isHideMarks: boolean;
   _isHideToolbar: boolean;
   _getProportion: () => number;
   _viewer: XCadViewer;
@@ -107,7 +102,7 @@ export function buildPopoverHeader(
   doc: Document,
   title: string,
   titleIcon: RemixIconName | null,
-  closeIcon: 'close' | 'collapseLeft',
+  closeIcon: 'close',
   closeLabel: string,
   onClose: () => void,
   closeAttr = 'data-xcad-popover-close',
@@ -140,10 +135,9 @@ function themeModeIcon(mode: XCadBackgroundMode): RemixIconName {
 export function isToolbarGroupHidden(
   group: XCadToolbarGroupKey,
   hideItems: XCadToolbarHideItems,
-  isHideMarks: boolean,
   isHideToolbar: boolean,
 ): boolean {
-  if (isHideToolbar || (group === 'tools' && isHideMarks)) return true;
+  if (isHideToolbar) return true;
   const entry = hideItems[group];
   return Array.isArray(entry) && entry.length === 0;
 }
@@ -152,15 +146,14 @@ export function isToolbarItemHidden(
   group: XCadToolbarGroupKey,
   item: string,
   hideItems: XCadToolbarHideItems,
-  isHideMarks: boolean,
   isHideToolbar: boolean,
 ): boolean {
-  if (isToolbarGroupHidden(group, hideItems, isHideMarks, isHideToolbar)) return true;
+  if (isToolbarGroupHidden(group, hideItems, isHideToolbar)) return true;
   const entry = hideItems[group];
   return Array.isArray(entry) && entry.includes(item);
 }
 
-type PopoverKind = 'measures' | 'annotations' | 'save' | 'tools' | 'layer' | 'layout' | null;
+type PopoverKind = 'measures' | 'annotations' | 'layer' | 'layout' | null;
 
 const CORE_MARKUP_TOOLS: ReadonlyArray<[MarkupKind, RemixIconName, string?]> = [
   ['freehand', 'freehand'],
@@ -193,16 +186,13 @@ const REVIEW_BORDER_STYLES: readonly MarkupTextBorderStyle[] = [
 const POPOVER_MODIFIER_CLASS: Record<Exclude<PopoverKind, null>, string> = {
   measures: 'xcad-sdk-popover-left xcad-sdk-popover-measure',
   annotations: 'xcad-sdk-popover-left',
-  save: 'xcad-sdk-popover-left xcad-sdk-popover-measure',
-  tools: 'xcad-sdk-popover-left xcad-sdk-popover-tools',
   layout: 'xcad-sdk-popover-right xcad-sdk-popover-layout',
   layer: 'xcad-sdk-popover-right xcad-sdk-popover-layer',
 };
 
 /**
  * Stitch Screen #16 Integration Mode HUD:
- * - Left vertical icon+label rail (`fullscreen/fit/zoomWindow | pan/measures/annotations | bgColor`,
- *   plus optional `save`/`tools` when not hidden by host config)
+ * - Left vertical 7-item icon+label rail (`fullscreen/fit/zoomWindow | pan/measures/annotations | bgColor`)
  * - Top-right unified floating 2-button capsule (`布局 | 图层`) with mutually exclusive dropdowns
  * - Collinear left-rail companion sub-panels (`测量` 2x3 grid + inline 1:N scale, `批注` + 3rd-column `图章` picker)
  */
@@ -222,6 +212,7 @@ export class XCadSdkHud {
   private _activeMeasureTool: XCadMeasureToolKind | null = null;
   private _scaleDrawerOpen = false;
   private _activeAnnotationTool: MarkupKind | null = null;
+  private _lastAnnotationTool: MarkupKind = 'freehand';
   private _activeAnnotationColor: string = SDK_ANNOTATION_COLORS[0] ?? 'red';
   private _activeLineWidth = 2;
   private _reviewShape: MarkupReviewRegionShape = 'rect-cloud';
@@ -234,10 +225,6 @@ export class XCadSdkHud {
   private _layers: XCadLayerInfo[] = [];
   private _layouts: XCadLayoutInfo[] = [];
   private _layerFilterQuery = '';
-  private _bookmarks: Array<{ name: string; centerX: number; centerY: number; scale: number }> = [];
-  private _searchQuery = '';
-  private _searchMatches: TextSearchMatch[] = [];
-  private _sceneGen = 0;
   private readonly _buttonRefs = new Map<string, HTMLButtonElement>();
   private readonly _onKeyDown: (ev: KeyboardEvent) => void;
   private readonly _onCtxDocEvent: (ev: Event) => void;
@@ -288,7 +275,6 @@ export class XCadSdkHud {
     return isToolbarGroupHidden(
       group,
       this._config._toolbarHideItems,
-      this._config._isHideMarks,
       this._config._isHideToolbar,
     );
   }
@@ -298,7 +284,6 @@ export class XCadSdkHud {
       group,
       item,
       this._config._toolbarHideItems,
-      this._config._isHideMarks,
       this._config._isHideToolbar,
     );
   }
@@ -494,25 +479,6 @@ export class XCadSdkHud {
       this._appendRailGroup(rail, [bgBtn]);
     }
 
-    // Optional groups (hidden when toolbarHideItems.save=[] / isHideMarks=true)
-    const optionalGroups: ReadonlyArray<[XCadToolbarGroupKey, RemixIconName, string]> = [
-      ['save', 'save', s.save],
-      ['tools', 'search', s.tools],
-    ];
-    for (const [group, iconName, label] of optionalGroups) {
-      if (!this._isGroupHidden(group)) {
-        this._appendRailGroup(
-          rail,
-          [
-            this._makeRailButton(group, group, iconName, label, label, () =>
-              this._togglePopover(group as Exclude<PopoverKind, null>),
-            ),
-          ],
-          group,
-        );
-      }
-    }
-
     if (rail.childElementCount > 0) {
       this._stageEl.appendChild(rail);
       this._railEl = rail;
@@ -668,6 +634,15 @@ export class XCadSdkHud {
       this._activeMeasureTool = 'length';
       this._scaleDrawerOpen = false;
       this._config._callbacks._onSelectMeasureTool('length');
+    } else if (target === 'annotations' && this._activeAnnotationTool === null) {
+      const candidate = !this._isItemHidden('annotations', this._lastAnnotationTool)
+        ? this._lastAnnotationTool
+        : (CORE_MARKUP_TOOLS.find(([id]) => !this._isItemHidden('annotations', id))?.[0] ?? null);
+      if (candidate !== null) {
+        this._stampPickerOpen = candidate === 'stamp';
+        this._setActiveAnnotationTool(candidate);
+        return;
+      }
     }
     this._renderPopover(target);
   }
@@ -737,7 +712,7 @@ export class XCadSdkHud {
       ann.setSelectedStamp(data);
       this._renderStampPopover();
     });
-    const header = this._buildPopoverHeader(s.annStampTitle, 'stamp', 'close', () =>
+    const header = this._buildPopoverHeader(s.annStampTitle, 'stamp', () =>
       this._closeStampPopover(),
     );
     const popover = this._el(
@@ -766,23 +741,16 @@ export class XCadSdkHud {
 
   _resetSceneState(): void {
     this._closeContextMenu();
-    this._sceneGen += 1;
-    this._searchQuery = '';
     this._layerFilterQuery = '';
-    this._searchMatches = [];
-    this._bookmarks = [];
     this._activeMeasureTool = null;
     this._activeAnnotationTool = null;
+    this._lastAnnotationTool = 'freehand';
     this._selectedStampId = null;
     this._scaleDrawerOpen = false;
     this._windowZoomActive = false;
     this._measureArcStep = 0;
-    if (
-      this._activePopover === 'tools' ||
-      this._activePopover === 'measures' ||
-      this._activePopover === 'annotations'
-    ) {
-      this._renderPopover(this._activePopover);
+    if (this._activePopover === 'measures' || this._activePopover === 'annotations') {
+      this._closePopover();
     } else {
       this._syncActiveStates();
     }
@@ -813,6 +781,9 @@ export class XCadSdkHud {
   _syncAnnotationTool(kind: MarkupKind | null): void {
     if (this._activeAnnotationTool === kind) return;
     this._activeAnnotationTool = kind;
+    if (kind !== null && CORE_MARKUP_TOOLS.some(([id]) => id === kind)) {
+      this._lastAnnotationTool = kind;
+    }
     if (kind !== 'stamp') this._selectedStampId = null;
     if (kind !== null) {
       this._closeContextMenu();
@@ -831,6 +802,9 @@ export class XCadSdkHud {
 
   _setActiveAnnotationTool(kind: MarkupKind | null): void {
     this._activeAnnotationTool = kind;
+    if (kind !== null && CORE_MARKUP_TOOLS.some(([id]) => id === kind)) {
+      this._lastAnnotationTool = kind;
+    }
     if (kind !== 'stamp') this._selectedStampId = null;
     if (kind !== null) {
       this._windowZoomActive = false;
@@ -909,8 +883,6 @@ export class XCadSdkHud {
     setActive('measures:measures', measureOn);
     setActive('annotations:annotations', annotOn);
     setActive('viewport:bgColor', false);
-    setActive('save:save', this._activePopover === 'save');
-    setActive('tools:tools', this._activePopover === 'tools');
     for (const kind of ['layer', 'layout'] as const) {
       const cap = this._buttonRefs.get(`${kind}:cap`);
       if (cap) {
@@ -937,7 +909,6 @@ export class XCadSdkHud {
   private _buildPopoverHeader(
     title: string,
     titleIcon: RemixIconName | null,
-    closeIcon: 'close' | 'collapseLeft',
     onClose: () => void,
     extraAction?: HTMLElement,
   ): HTMLDivElement {
@@ -945,8 +916,8 @@ export class XCadSdkHud {
       this._doc,
       title,
       titleIcon,
-      closeIcon,
-      closeIcon === 'collapseLeft' ? this._config._strings.collapse : this._config._strings.close,
+      'close',
+      this._config._strings.close,
       onClose,
       'data-xcad-popover-close',
       extraAction,
@@ -972,7 +943,7 @@ export class XCadSdkHud {
 
     if (kind === 'measures') {
       popover.appendChild(
-        this._buildPopoverHeader(s.measures, 'measures', 'close', () => this._enterPanMode()),
+        this._buildPopoverHeader(s.measures, 'measures', () => this._enterPanMode()),
       );
       const body = this._el('div', 'xcad-sdk-popover-body');
       const grid = this._el('div', 'xcad-sdk-grid-2', radioGroup(s.measures));
@@ -1067,7 +1038,7 @@ export class XCadSdkHud {
       popover.appendChild(body);
     } else if (kind === 'annotations') {
       popover.appendChild(
-        this._buildPopoverHeader(s.annotations, 'freehand', 'close', () => this._enterPanMode()),
+        this._buildPopoverHeader(s.annotations, 'edit2', () => this._enterPanMode()),
       );
       const body = this._el('div', 'xcad-sdk-popover-body');
       const grid = this._el('div', 'xcad-sdk-grid-3', radioGroup(s.annotations));
@@ -1213,103 +1184,9 @@ export class XCadSdkHud {
         ]),
       );
       popover.appendChild(body);
-    } else if (kind === 'save') {
-      popover.appendChild(this._buildPopoverHeader(s.save, 'save', 'collapseLeft', close));
-      const grid = this._el('div', 'xcad-sdk-grid-2');
-      const saveActions: ReadonlyArray<[string, RemixIconName, string, () => void]> = [
-        ['screenshot', 'camera', s.screenshot, () => cb._onScreenshot()],
-        ['print', 'save', s.print, () => typeof window !== 'undefined' && window.print?.()],
-      ];
-      for (const [cmd, iconName, label, action] of saveActions) {
-        if (!this._isItemHidden('save', cmd)) {
-          grid.appendChild(
-            this._btn('xcad-sdk-tool-tile', { 'data-xcad-cmd': cmd }, [this._icon(iconName), label], () => {
-              cb._onCommandTrigger('save', cmd);
-              action();
-            }),
-          );
-        }
-      }
-      popover.appendChild(this._el('div', 'xcad-sdk-popover-body', [grid]));
-    } else if (kind === 'tools') {
-      popover.appendChild(this._buildPopoverHeader(s.tools, 'search', 'collapseLeft', close));
-      const body = this._el('div', 'xcad-sdk-popover-body');
-      if (!this._isItemHidden('tools', 'search')) {
-        const searchInput = this._input(
-          'xcad-sdk-input',
-          { 'data-xcad-search-input': '1' },
-          this._searchQuery,
-          s.searchPlaceholder,
-        );
-        const resultsEl = this._el('div', undefined, { 'data-xcad-search-results': '1' });
-        const drawMatches = (matches: TextSearchMatch[]) => {
-          resultsEl.textContent = '';
-          while (resultsEl.children.length > 0) resultsEl.children[resultsEl.children.length - 1]?.remove();
-          if (this._searchQuery.trim() && !matches.length) {
-            resultsEl.appendChild(this._el('div', 'xcad-sdk-row', [s.searchEmpty]));
-            return;
-          }
-          for (const hit of matches.slice(0, 30)) {
-            const row = this._el(
-              'div',
-              'xcad-sdk-row',
-              { 'data-xcad-search-hit': String(hit.runIndex) },
-              [hit.text],
-            );
-            row.addEventListener('click', () => {
-              if (!this._disposed) {
-                void this._config._viewer.flyToRteBbox(hit.runBboxRte, { durationMs: 160, padding: 2 });
-              }
-            });
-            resultsEl.appendChild(row);
-          }
-        };
-        searchInput.addEventListener('input', () => {
-          const query = (this._searchQuery = searchInput.value);
-          const gen = this._sceneGen;
-          if (!query.trim()) {
-            this._searchMatches = [];
-            drawMatches([]);
-            return;
-          }
-          void cb._onSearchText(query).then((matches) => {
-            if (!this._disposed && this._sceneGen === gen && this._searchQuery === query) {
-              this._searchMatches = matches;
-              drawMatches(matches);
-            }
-          });
-        });
-        drawMatches(this._searchMatches);
-        body.appendChild(searchInput);
-        body.appendChild(resultsEl);
-      }
-      if (!this._isItemHidden('tools', 'bookmarks')) {
-        const section = this._el('div', 'xcad-sdk-section-sep', [
-          this._btn(
-            'xcad-sdk-btn',
-            { 'data-xcad-cmd': 'bookmarkAdd' },
-            [this._icon('bookmark'), s.bookmarkAdd],
-            () => {
-              this._bookmarks.push(cb._onAddBookmark());
-              this._renderPopover('tools');
-            },
-          ),
-        ]);
-        for (const bm of this._bookmarks) {
-          const row = this._el('div', 'xcad-sdk-row', [bm.name]);
-          row.addEventListener('click', () => {
-            if (!this._disposed) {
-              this._config._viewer.setCameraView(bm.centerX, bm.centerY, bm.scale);
-            }
-          });
-          section.appendChild(row);
-        }
-        body.appendChild(section);
-      }
-      popover.appendChild(body);
     } else if (kind === 'layer') {
       popover.appendChild(
-        this._buildPopoverHeader(`${s.layerListTitle} (${this._layers.length})`, null, 'close', close),
+        this._buildPopoverHeader(`${s.layerListTitle} (${this._layers.length})`, null, close),
       );
       const allCheckbox = this._el('input', 'xcad-sdk-sr-only', {
         'aria-label': s.layerAll,
@@ -1382,12 +1259,7 @@ export class XCadSdkHud {
       popover.appendChild(listEl);
     } else if (kind === 'layout') {
       popover.appendChild(
-        this._buildPopoverHeader(
-          `${s.layoutListTitle} (${this._layouts.length})`,
-          null,
-          'close',
-          close,
-        ),
+        this._buildPopoverHeader(`${s.layoutListTitle} (${this._layouts.length})`, null, close),
       );
       const listEl = this._el('div', 'xcad-sdk-list', {
         role: 'listbox',

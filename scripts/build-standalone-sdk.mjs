@@ -254,11 +254,58 @@ function createStripWasmImportMetaPlugin() {
         async (args) => {
           let raw = await fs.promises.readFile(args.path, 'utf8');
           if (args.path.endsWith(path.join('xcad-wasm-worker', 'src', 'index.ts'))) {
-            // Strip Node.js-only `fs`/`import.meta` fallback paths that are dead in browser UMD bundles.
+            // Strip Node.js-only `fs`/`import.meta` fallback paths and inflate build-time deflate-raw WASM.
+            const decodeCall = 'const bytes = decodeBase64ToBytes(INLINE_WASM_BASE64);';
+            if (!raw.includes(decodeCall)) {
+              throw new Error(
+                '[build-standalone-sdk] FAIL: expected inline WASM decode call not found in xcad-wasm-worker/src/index.ts',
+              );
+            }
+            const inflateHelper = `async function inflateInlineWasm(compressed: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  if (typeof DecompressionStream !== 'undefined') {
+    try {
+      const ds = new DecompressionStream('deflate');
+      const writer = ds.writable.getWriter();
+      const writeDone = writer.write(compressed).then(() => writer.close());
+      const reader = ds.readable.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      await writeDone;
+      const out = new Uint8Array(new ArrayBuffer(total));
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      return out;
+    } catch {
+      // Fall through to Node zlib fallback when DecompressionStream('deflate') is unavailable.
+    }
+  }
+  if (typeof process !== 'undefined' && process.versions?.node) {
+    const zSpec = 'node:' + 'zlib';
+    const z = (await import(/* @vite-ignore */ zSpec)) as { inflateSync: (b: Uint8Array) => Uint8Array };
+    const rawBuf = z.inflateSync(compressed);
+    const out = new Uint8Array(new ArrayBuffer(rawBuf.byteLength));
+    out.set(rawBuf);
+    return out;
+  }
+  throw new Error('DecompressionStream(deflate) is unavailable');
+}\n`;
             raw = raw
               .replace(
                 /async function resolveNodeWasmBytes[\s\S]*?\n\}\r?\n/,
-                'async function resolveNodeWasmBytes(): Promise<Uint8Array<ArrayBuffer>> { throw new Error("node"); }\n',
+                `${inflateHelper}async function resolveNodeWasmBytes(): Promise<Uint8Array<ArrayBuffer>> { throw new Error("node"); }\n`,
+              )
+              .replace(
+                decodeCall,
+                'const bytes = await inflateInlineWasm(decodeBase64ToBytes(INLINE_WASM_BASE64));',
               )
               .replace(
                 /new URL\(['"]\.\.\/pkg\/xcad_core_bg\.wasm['"],\s*import\.meta\.url\)/g,
@@ -493,7 +540,7 @@ export async function buildStandaloneSdk() {
 
   const esbuild = resolveEsbuild();
   const wasmBytes = await fs.promises.readFile(WASM_PATH);
-  const wasmBase64 = wasmBytes.toString('base64');
+  const wasmBase64 = zlib.deflateSync(wasmBytes, { level: 9 }).toString('base64');
   const stripPlugin = createStripWasmImportMetaPlugin();
 
   // 1. Pre-bundle Dedicated Worker (WASM is transferred as compiled WebAssembly.Module from main thread).

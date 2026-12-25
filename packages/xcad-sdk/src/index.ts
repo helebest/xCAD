@@ -125,6 +125,12 @@ export {
 export { XCadAnnotationPopovers, DEFAULT_SDK_STAMP_CATALOG } from './standalone/annotation-popovers.js';
 export { XCAD_SDK_SCOPED_CSS, ensureSdkStylesInjected } from './standalone/styles.js';
 export { XCadSdkHud, isToolbarGroupHidden, isToolbarItemHidden } from './standalone/hud.js';
+export {
+  REMIX_ICON_PATHS,
+  SDK_ICON_REMIX_COMPONENTS,
+  createRemixIconSvg,
+  type RemixIconName,
+} from './standalone/icons.js';
 export { XCadSdkTips } from './standalone/tips.js';
 export { getSdkStrings, type XCadSdkStrings } from './standalone/i18n.js';
 export type {

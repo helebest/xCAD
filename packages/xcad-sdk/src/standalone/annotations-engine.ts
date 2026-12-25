@@ -12,6 +12,7 @@ import {
   type MarkupTextBorderStyle,
   type StampPresetId,
 } from '../markup/types.js';
+import type { CadCamera } from '../camera.js';
 import type { XCadViewer } from '../viewer.js';
 import {
   DEFAULT_SDK_STAMP_CATALOG,
@@ -53,6 +54,13 @@ const isFreehandKind = (k: MarkupKind | null): boolean => k === 'freehand' || k 
 const isLeaderKind = (k: MarkupKind | null): boolean => k === 'leader-arrow' || k === 'leader-ortho';
 const isPolyKind = (k: MarkupKind | null): boolean =>
   k === 'polyline' || k === 'polygon' || k === 'rev-cloud-poly';
+const isTwoPointDragKind = (k: MarkupKind | null): boolean =>
+  k === 'arrow' || k === 'line' || k === 'rect' || k === 'ellipse';
+
+interface OverlayProjector {
+  wcsToScreen(x: number, y: number): { x: number; y: number };
+  getCamera(): { scale: number };
+}
 
 const FALLBACK_PNG =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -230,7 +238,7 @@ function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number
 }
 
 function screenBox(
-  viewer: XCadViewer,
+  viewer: OverlayProjector,
   ax: number,
   ay: number,
   bx: number,
@@ -302,7 +310,7 @@ const withSavedCtx = (ctx: CanvasRenderingContext2D, drawFn: () => void): void =
 };
 
 function strokeSegments(
-  viewer: XCadViewer,
+  viewer: OverlayProjector,
   ctx: CanvasRenderingContext2D,
   segs: Float64Array,
   color: string,
@@ -461,7 +469,7 @@ interface TessellatedMarkup {
 }
 
 function drawMarkupEntity(
-  viewer: XCadViewer,
+  viewer: OverlayProjector,
   ctx: CanvasRenderingContext2D,
   kind: MarkupKind,
   params: readonly number[],
@@ -1322,11 +1330,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._suppressNextClick = false;
     const isReviewOrCloudDrag =
       this._activeTool === 'rev-cloud-poly' ||
-      (this._activeTool === 'rev-cloud-leader' && !this._pendingCloudLoop);
+      (this._activeTool === 'rev-cloud-leader' && !this._pendingCloudLoop) ||
+      isTwoPointDragKind(this._activeTool);
     const isFreehandCloud =
       this._activeTool === 'rev-cloud-poly' ||
-      this._reviewShape === 'freehand-cloud' ||
-      !this._useReviewV2();
+      (this._activeTool === 'rev-cloud-leader' &&
+        (this._reviewShape === 'freehand-cloud' || !this._useReviewV2()));
     const [world, screen] = this._eventToWorldAndScreen(
       ev,
       isReviewOrCloudDrag && !this._draftPoints.length && !isFreehandCloud,
@@ -1516,6 +1525,19 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._redraw();
         return;
       }
+      if (!drag._free && isTwoPointDragKind(this._activeTool)) {
+        const startPt = drag._pts[0]!;
+        this._draftCursor = null;
+        if (dist2d(startPt, world) > 1e-6) {
+          this._createEnvelopeAndEmit(
+            this._activeTool!,
+            this._buildParams(this._activeTool!, [startPt, world]),
+          );
+        } else {
+          this._redraw();
+        }
+        return;
+      }
       const last = drag._pts[drag._pts.length - 1];
       if (!last || dist2d(world, last) > 1e-6) drag._pts.push(world);
       if (drag._pts.length >= 3) {
@@ -1658,6 +1680,18 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
     if (isPolyKind(kind)) {
       if (ev.detail < 2) {
+        if (kind === 'rev-cloud-poly' && this._draftPoints.length >= 3) {
+          const first = this._draftPoints[0]!;
+          const firstScreen = this._deps._viewer.wcsToScreen(first[0], first[1]);
+          if (dist2d(screen, [firstScreen.x, firstScreen.y]) <= 10) {
+            const pts = [...this._draftPoints];
+            this._draftPoints = [];
+            this._draftCursor = null;
+            this._emitHint(null);
+            this._createEnvelopeAndEmit(kind, this._buildParams(kind, pts));
+            return;
+          }
+        }
         this._draftPoints.push(world);
         this._draftCursor = world;
         this._redraw();
@@ -1709,6 +1743,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const pts = [...this._draftPoints];
     this._draftPoints = [];
     this._draftCursor = null;
+    this._emitHint(null);
     this._createEnvelopeAndEmit(kind!, this._buildParams(kind!, pts));
   }
 
@@ -2210,7 +2245,14 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (this._inlineDraft && this._inlineDraft._kind !== 'text') {
       drawDraft(this._inlineDraft._kind, this._inlineDraft._params, false, true);
     } else if (this._cloudDrag?._moved && !this._cloudDrag._free && this._draftCursor) {
-      drawDraft('rev-cloud-leader', this._reviewParams([this._cloudDrag._pts[0]!, this._draftCursor]));
+      if (this._activeTool === 'rev-cloud-leader') {
+        drawDraft('rev-cloud-leader', this._reviewParams([this._cloudDrag._pts[0]!, this._draftCursor]));
+      } else if (isTwoPointDragKind(this._activeTool)) {
+        drawDraft(
+          this._activeTool!,
+          this._buildParams(this._activeTool!, [this._cloudDrag._pts[0]!, this._draftCursor]),
+        );
+      }
     } else if (this._cloudDrag?._moved && this._cloudDrag._pts.length >= 2) {
       const pts = this._draftCursor
         ? [...this._cloudDrag._pts, this._draftCursor]
@@ -2274,6 +2316,42 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
           }
         }
       });
+    }
+  }
+
+  renderForCapture(
+    ctx: CanvasRenderingContext2D,
+    camera: CadCamera,
+    themeOverride?: XCadBackgroundMode,
+  ): void {
+    if (this._disposed || !this._visible) return;
+    const theme = themeOverride ?? this._theme();
+    const projector: OverlayProjector = {
+      wcsToScreen: (wx, wy) => {
+        const [x, y] = camera.worldToScreen(wx, wy);
+        return { x, y };
+      },
+      getCamera: () => camera,
+    };
+    for (const env of this._store) {
+      if (!this._isInActiveScene(env)) continue;
+      const kind = resolveEnvelopeKind(env);
+      const params = env.content.params;
+      drawMarkupEntity(
+        projector,
+        ctx,
+        kind,
+        params,
+        this._tessellate(kind, params),
+        resolveColorHex(env.content.color, theme),
+        theme,
+        env.content.lineWidthPx ?? 2,
+        env.content,
+        resolveEnvelopePhotos(env).length,
+        false,
+        false,
+        false,
+      );
     }
   }
 

@@ -459,15 +459,13 @@ test.describe('Iteration 2 External Integration (XCadSDK.js UMD, 6+2 HUD, 12x 50
           const sdk = new XCadSDKCtor({
             wrapId: 'stage',
             apiHost: '',
-            toolbarHideItems: { save: [] },
-            isHideMarks: true,
           });
 
           // Render paper-space layout first to verify EI-11 active paper layoutInfo
           await sdk.render(b64ToBuf(paperB64));
           const paperLayoutInfo = sdk.layoutInfo;
 
-          // EI-03: verify 6+2 DOM truth table and host CSS isolation
+          // EI-03: verify pure 7-item left rail + 2-item top-right capsule DOM truth table and host CSS isolation
           const stage = document.querySelector('.xcad-sdk-stage')!;
           const saveCount = stage.querySelectorAll('[data-xcad-group="save"]').length;
           const toolsCount = stage.querySelectorAll('[data-xcad-group="tools"]').length;
@@ -658,8 +656,6 @@ test.describe('Iteration 2 External Integration (XCadSDK.js UMD, 6+2 HUD, 12x 50
               const sdk = new XCadSDKCtor({
                 wrapId: 'stage',
                 apiHost: '',
-                toolbarHideItems: { save: [] },
-                isHideMarks: true,
               });
               let destroyed = false;
               const canvas = document.querySelector(
@@ -863,10 +859,14 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         // Verify measures sub-panel header × closes to Pan and area has no 拾取/闭合区 mode switch row
         (stage.querySelector('button[data-xcad-cmd="measures"]') as HTMLButtonElement).click();
         (stage.querySelector('button[data-xcad-measure-tool="area"]') as HTMLButtonElement).click();
-        const measurePopoverText =
-          stage.querySelector('[data-xcad-popover="measures"]')?.textContent ?? '';
+        const measurePopover = stage.querySelector('[data-xcad-popover="measures"]');
+        const measureHintText =
+          measurePopover?.querySelector('[data-xcad-measure-hint="1"]')?.textContent ?? '';
+        const measureControlsText = (measurePopover?.textContent ?? '').replace(measureHintText, '');
         const hasAreaPickModeToggle =
-          measurePopoverText.includes('拾取') || measurePopoverText.includes('闭合区');
+          Boolean(measurePopover?.querySelector('[data-xcad-measure-area-mode]')) ||
+          measureControlsText.includes('拾取') ||
+          measureControlsText.includes('闭合区');
         const measureCloseBtn = stage.querySelector(
           '[data-xcad-popover="measures"] [data-xcad-popover-close="1"]',
         ) as HTMLButtonElement | null;
@@ -1913,13 +1913,18 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       const fsPath = fsBtn.locator('svg path');
 
       // 1. Default non-fullscreen state
+      const FULLSCREEN_PATH =
+        'M8 3V5H4V9H2V3H8ZM2 21V15H4V19H8V21H2ZM22 21H16V19H20V15H22V21ZM22 9H20V5H16V3H22V9Z';
+      const FULLSCREEN_EXIT_PATH =
+        'M18 7H22V9H16V3H18V7ZM8 9H2V7H6V3H8V9ZM18 17V21H16V15H22V17H18ZM8 15V21H6V17H2V15H8Z';
+
       await expect(fsBtn).toBeVisible();
       await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '0');
       await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
       await expect(fsBtn).toHaveAttribute('title', '全屏');
       await expect(fsBtn).not.toHaveClass(/\bis-active\b/);
       await expect(panBtn).toHaveClass(/\bis-active\b/);
-      await expect(fsPath).toHaveAttribute('d', /^M8 3v2H4v4H2V3h6z/);
+      await expect(fsPath).toHaveAttribute('d', FULLSCREEN_PATH);
 
       // 2. Click 全屏 -> enters browser fullscreen, swaps icon to inward fullscreenExit, zero is-active, blurs button
       await fsBtn.click();
@@ -1929,7 +1934,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       await expect(fsBtn).toHaveAttribute('title', '退出全屏');
       await expect(fsBtn).not.toHaveClass(/\bis-active\b/);
       await expect(panBtn).toHaveClass(/\bis-active\b/);
-      await expect(fsPath).toHaveAttribute('d', /^M18 7h4v2h-6V3h2v4z/);
+      await expect(fsPath).toHaveAttribute('d', FULLSCREEN_EXIT_PATH);
       await expect(fsBtn).not.toBeFocused();
 
       // 3. Re-focus button then exit via Esc / exitFullscreen -> restores outward icon & blurs focus
@@ -1942,7 +1947,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '0');
       await expect(fsBtn).toHaveAttribute('aria-label', '全屏');
       await expect(fsBtn).toHaveAttribute('title', '全屏');
-      await expect(fsPath).toHaveAttribute('d', /^M8 3v2H4v4H2V3h6z/);
+      await expect(fsPath).toHaveAttribute('d', FULLSCREEN_PATH);
       await expect(fsBtn).not.toBeFocused();
       await expect(panBtn).toHaveClass(/\bis-active\b/);
 
@@ -1953,7 +1958,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       await fsBtn.click();
       await expect.poll(() => page.evaluate(() => Boolean(document.fullscreenElement))).toBe(false);
       await expect(fsBtn).toHaveAttribute('data-xcad-fullscreen', '0');
-      await expect(fsPath).toHaveAttribute('d', /^M8 3v2H4v4H2V3h6z/);
+      await expect(fsPath).toHaveAttribute('d', FULLSCREEN_PATH);
       await expect(fsBtn).not.toBeFocused();
 
       expect(pageErrors).toEqual([]);
