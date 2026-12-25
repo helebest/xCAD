@@ -380,28 +380,68 @@ export class SharedGpuContext {
     }
   }
 
+  private _assertActive(): void {
+    if (this._disposed) {
+      throw new Error('SharedGpuContext has been disposed');
+    }
+  }
+
+  private _attachRenderbuffer(
+    rb: WebGLRenderbuffer | null,
+    format: number,
+    w: number,
+    h: number,
+    attachment: number,
+    samples = 0,
+  ): void {
+    const gl = this.gl;
+    gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+    if (samples > 0) {
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, w, h);
+    } else {
+      gl.renderbufferStorage(gl.RENDERBUFFER, format, w, h);
+    }
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, rb);
+  }
+
+  private _readAndFlipPixels(fbo: WebGLFramebuffer, w: number, h: number): Uint8ClampedArray<ArrayBuffer> {
+    const gl = this.gl;
+    const rawPixels = new Uint8Array(w * h * 4);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, fbo);
+    if (typeof gl.readPixels === 'function') {
+      gl.readPixels(0, 0, w, h, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, rawPixels);
+    }
+    const flipped = new Uint8ClampedArray(w * h * 4);
+    const rowBytes = w * 4;
+    for (let y = 0; y < h; y += 1) {
+      flipped.set(rawPixels.subarray((h - 1 - y) * rowBytes, (h - y) * rowBytes), y * rowBytes);
+    }
+    return flipped;
+  }
+
   private _resetLazyHandles(): void {
-    this._fboThumb = null;
-    this._thumbColorRb = null;
-    this._thumbDepthStencilRb = null;
-    this._diffCompositeProg = null;
-    this._overlayCompositeProg = null;
-    this._hotspotReduceProg = null;
-    this._fullscreenVao = null;
-    this._rectClipVao = null;
-    this._rectClipVbo = null;
-    this._texCompareA = null;
-    this._texCompareB = null;
-    this._fboCompareResolveA = null;
-    this._fboCompareResolveB = null;
-    this._fboHotspot512 = null;
-    this._texHotspotA = null;
-    this._texHotspotB = null;
-    this._texHotspotDiff512 = null;
-    this._hotspotDepthStencilRb = null;
-    this._fboHotspot64 = null;
-    this._texHotspot64 = null;
-    this._pboHotspot64 = null;
+    this._fboThumb =
+      this._thumbColorRb =
+      this._thumbDepthStencilRb =
+      this._diffCompositeProg =
+      this._overlayCompositeProg =
+      this._hotspotReduceProg =
+      this._fullscreenVao =
+      this._rectClipVao =
+      this._rectClipVbo =
+      this._texCompareA =
+      this._texCompareB =
+      this._fboCompareResolveA =
+      this._fboCompareResolveB =
+      this._fboHotspot512 =
+      this._texHotspotA =
+      this._texHotspotB =
+      this._texHotspotDiff512 =
+      this._hotspotDepthStencilRb =
+      this._fboHotspot64 =
+      this._texHotspot64 =
+      this._pboHotspot64 =
+        null;
   }
 
   /** Handles browser `webglcontextrestored`: rebuilds programs, FBOs, and `GlyphAtlas`, then notifies scenes. */
@@ -478,43 +518,11 @@ export class SharedGpuContext {
     const gl = this.gl;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboMsaa);
-
-    gl.bindRenderbuffer(gl.RENDERBUFFER, this.colorMsaaRb);
-    if (this._maxSamples > 0) {
-      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, this._maxSamples, gl.RGBA8, w, h);
-    } else {
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
-    }
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, this.colorMsaaRb);
-
-    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depthStencilMsaaRb);
-    if (this._maxSamples > 0) {
-      gl.renderbufferStorageMultisample(
-        gl.RENDERBUFFER,
-        this._maxSamples,
-        gl.DEPTH24_STENCIL8,
-        w,
-        h,
-      );
-    } else {
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, w, h);
-    }
-    gl.framebufferRenderbuffer(
-      gl.FRAMEBUFFER,
-      gl.DEPTH_STENCIL_ATTACHMENT,
-      gl.RENDERBUFFER,
-      this.depthStencilMsaaRb,
-    );
+    this._attachRenderbuffer(this.colorMsaaRb, gl.RGBA8, w, h, gl.COLOR_ATTACHMENT0, this._maxSamples);
+    this._attachRenderbuffer(this.depthStencilMsaaRb, gl.DEPTH24_STENCIL8, w, h, gl.DEPTH_STENCIL_ATTACHMENT, this._maxSamples);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboResolve);
-    gl.bindRenderbuffer(gl.RENDERBUFFER, this.resolveColorRb);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
-    gl.framebufferRenderbuffer(
-      gl.FRAMEBUFFER,
-      gl.COLOR_ATTACHMENT0,
-      gl.RENDERBUFFER,
-      this.resolveColorRb,
-    );
+    this._attachRenderbuffer(this.resolveColorRb, gl.RGBA8, w, h, gl.COLOR_ATTACHMENT0);
 
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -535,13 +543,9 @@ export class SharedGpuContext {
 
   /** Lazily compiles compare/overlay/hotspot fullscreen programs and empty fullscreen VAO. */
   ensureComparePrograms(): CompareProgramBundle {
-    if (this._disposed) {
-      throw new Error('SharedGpuContext has been disposed');
-    }
-    const gl = this.gl;
+    this._assertActive();
     if (!this._diffCompositeProg) {
-      this._diffCompositeProg = createProgram(
-        gl,
+      this._diffCompositeProg = this._makeProg(
         FULLSCREEN_QUAD_VERT_SRC,
         DIFF_COMPOSITE_FRAG_SRC,
         [
@@ -562,27 +566,22 @@ export class SharedGpuContext {
         ],
         false,
       );
-      this._livePrograms.add(this._diffCompositeProg.program);
     }
     if (!this._overlayCompositeProg) {
-      this._overlayCompositeProg = createProgram(
-        gl,
+      this._overlayCompositeProg = this._makeProg(
         FULLSCREEN_QUAD_VERT_SRC,
         OVERLAY_COMPOSITE_FRAG_SRC,
         ['u_sheetTex', 'u_opacityScale'],
         false,
       );
-      this._livePrograms.add(this._overlayCompositeProg.program);
     }
     if (!this._hotspotReduceProg) {
-      this._hotspotReduceProg = createProgram(
-        gl,
+      this._hotspotReduceProg = this._makeProg(
         FULLSCREEN_QUAD_VERT_SRC,
         HOTSPOT_REDUCE_FRAG_SRC,
         ['u_sourceTex'],
         false,
       );
-      this._livePrograms.add(this._hotspotReduceProg.program);
     }
     if (!this._fullscreenVao) {
       this._fullscreenVao = this._allocVao();
@@ -597,9 +596,7 @@ export class SharedGpuContext {
 
   /** Lazily allocates a 4-vertex dynamic VAO/VBO for rotated Paper-Space rectangular viewport stencil clipping. */
   ensureRectClipResources(): { vao: WebGLVertexArrayObject; vbo: WebGLBuffer } {
-    if (this._disposed) {
-      throw new Error('SharedGpuContext has been disposed');
-    }
+    this._assertActive();
     const gl = this.gl;
     if (!this._rectClipVao || !this._rectClipVbo) {
       this._rectClipVbo = this._allocBuffer();
@@ -648,9 +645,7 @@ export class SharedGpuContext {
    * Multi-Overlay Mode (`texSheetScratch` / `texOverlayAccum`).
    */
   ensureCompareTextures(width: number, height: number): CompareTextureBundle {
-    if (this._disposed) {
-      throw new Error('SharedGpuContext has been disposed');
-    }
+    this._assertActive();
     const w = Math.max(1, Math.floor(width));
     const h = Math.max(1, Math.floor(height));
     const gl = this.gl;
@@ -714,9 +709,7 @@ export class SharedGpuContext {
    * hotspot buffers plus a `16 KiB` `PIXEL_PACK_BUFFER` for non-blocking async readback.
    */
   ensureHotspotFramebuffers(): HotspotFramebufferBundle {
-    if (this._disposed) {
-      throw new Error('SharedGpuContext has been disposed');
-    }
+    this._assertActive();
     const gl = this.gl;
     const renderSize = 512;
     const gridSize = 64;
@@ -751,13 +744,12 @@ export class SharedGpuContext {
         this._texHotspotA,
         0,
       );
-      gl.bindRenderbuffer(gl.RENDERBUFFER, this._hotspotDepthStencilRb);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, renderSize, renderSize);
-      gl.framebufferRenderbuffer(
-        gl.FRAMEBUFFER,
-        gl.DEPTH_STENCIL_ATTACHMENT,
-        gl.RENDERBUFFER,
+      this._attachRenderbuffer(
         this._hotspotDepthStencilRb,
+        gl.DEPTH24_STENCIL8,
+        renderSize,
+        renderSize,
+        gl.DEPTH_STENCIL_ATTACHMENT,
       );
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
 
@@ -847,24 +839,8 @@ export class SharedGpuContext {
       this._thumbHeight = h;
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, this._fboThumb);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, this._thumbColorRb);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
-      gl.framebufferRenderbuffer(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.RENDERBUFFER,
-        this._thumbColorRb,
-      );
-
-      gl.bindRenderbuffer(gl.RENDERBUFFER, this._thumbDepthStencilRb);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, w, h);
-      gl.framebufferRenderbuffer(
-        gl.FRAMEBUFFER,
-        gl.DEPTH_STENCIL_ATTACHMENT,
-        gl.RENDERBUFFER,
-        this._thumbDepthStencilRb,
-      );
-
+      this._attachRenderbuffer(this._thumbColorRb, gl.RGBA8, w, h, gl.COLOR_ATTACHMENT0);
+      this._attachRenderbuffer(this._thumbDepthStencilRb, gl.DEPTH24_STENCIL8, w, h, gl.DEPTH_STENCIL_ATTACHMENT);
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       this._emitSharedBytes('thumb-fbo', w * h * 8);
@@ -891,22 +867,8 @@ export class SharedGpuContext {
     const gl = this.gl;
 
     drawToFbo(fbo, w, h);
-
-    const rawPixels = new Uint8Array(w * h * 4);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, fbo);
-    if (typeof gl.readPixels === 'function') {
-      gl.readPixels(0, 0, w, h, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, rawPixels);
-    }
+    const flipped = this._readAndFlipPixels(fbo, w, h);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-
-    // Flip Y from WebGL bottom-left origin to Canvas/ImageBitmap top-left origin.
-    const flipped = new Uint8ClampedArray(w * h * 4);
-    const rowBytes = w * 4;
-    for (let y = 0; y < h; y += 1) {
-      const srcRow = (h - 1 - y) * rowBytes;
-      const dstRow = y * rowBytes;
-      flipped.set(rawPixels.subarray(srcRow, srcRow + rowBytes), dstRow);
-    }
 
     const imageData =
       typeof ImageData !== 'undefined'
@@ -991,45 +953,15 @@ export class SharedGpuContext {
       capDepthStencilRb = this._allocRenderbuffer();
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboCapMsaa);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, capColorRb);
-      if (effSamples > 0) {
-        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, effSamples, gl.RGBA8, w, h);
-      } else {
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
-      }
-      gl.framebufferRenderbuffer(
-        gl.FRAMEBUFFER,
-        gl.COLOR_ATTACHMENT0,
-        gl.RENDERBUFFER,
-        capColorRb,
-      );
-
-      gl.bindRenderbuffer(gl.RENDERBUFFER, capDepthStencilRb);
-      if (effSamples > 0) {
-        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, effSamples, gl.DEPTH24_STENCIL8, w, h);
-      } else {
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, w, h);
-      }
-      gl.framebufferRenderbuffer(
-        gl.FRAMEBUFFER,
-        gl.DEPTH_STENCIL_ATTACHMENT,
-        gl.RENDERBUFFER,
-        capDepthStencilRb,
-      );
+      this._attachRenderbuffer(capColorRb, gl.RGBA8, w, h, gl.COLOR_ATTACHMENT0, effSamples);
+      this._attachRenderbuffer(capDepthStencilRb, gl.DEPTH24_STENCIL8, w, h, gl.DEPTH_STENCIL_ATTACHMENT, effSamples);
       assertFramebufferComplete('msaa');
 
       if (effSamples > 0) {
         fboCapResolve = this._allocFbo();
         capResolveColorRb = this._allocRenderbuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, fboCapResolve);
-        gl.bindRenderbuffer(gl.RENDERBUFFER, capResolveColorRb);
-        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
-        gl.framebufferRenderbuffer(
-          gl.FRAMEBUFFER,
-          gl.COLOR_ATTACHMENT0,
-          gl.RENDERBUFFER,
-          capResolveColorRb,
-        );
+        this._attachRenderbuffer(capResolveColorRb, gl.RGBA8, w, h, gl.COLOR_ATTACHMENT0);
         assertFramebufferComplete('resolve');
       }
 
@@ -1046,20 +978,7 @@ export class SharedGpuContext {
         gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       }
 
-      const rawPixels = new Uint8Array(w * h * 4);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, readSourceFbo);
-      if (typeof gl.readPixels === 'function') {
-        gl.readPixels(0, 0, w, h, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, rawPixels);
-      }
-
-      // Flip Y from WebGL bottom-left origin to Canvas 2D top-left origin.
-      const flipped = new Uint8ClampedArray(w * h * 4);
-      const rowBytes = w * 4;
-      for (let y = 0; y < h; y += 1) {
-        const srcRow = (h - 1 - y) * rowBytes;
-        const dstRow = y * rowBytes;
-        flipped.set(rawPixels.subarray(srcRow, srcRow + rowBytes), dstRow);
-      }
+      const flipped = this._readAndFlipPixels(readSourceFbo, w, h);
 
       return { width: w, height: h, samples: effSamples, pixels: flipped };
     } finally {
@@ -1118,23 +1037,16 @@ export class SharedGpuContext {
 
     this.glyphAtlas.dispose();
 
-    for (const tex of this._liveTextures) gl.deleteTexture(tex);
-    this._liveTextures.clear();
-
-    for (const buf of this._liveBuffers) gl.deleteBuffer(buf);
-    this._liveBuffers.clear();
-
-    for (const vao of this._liveVaos) gl.deleteVertexArray(vao);
-    this._liveVaos.clear();
-
-    for (const rb of this._liveRenderbuffers) gl.deleteRenderbuffer(rb);
-    this._liveRenderbuffers.clear();
-
-    for (const fbo of this._liveFbos) gl.deleteFramebuffer(fbo);
-    this._liveFbos.clear();
-
-    for (const prog of this._livePrograms) gl.deleteProgram(prog);
-    this._livePrograms.clear();
+    const drain = <T>(set: Set<T>, del: (v: T) => void) => {
+      for (const item of set) del(item);
+      set.clear();
+    };
+    drain(this._liveTextures, (x) => gl.deleteTexture(x));
+    drain(this._liveBuffers, (x) => gl.deleteBuffer(x));
+    drain(this._liveVaos, (x) => gl.deleteVertexArray(x));
+    drain(this._liveRenderbuffers, (x) => gl.deleteRenderbuffer(x));
+    drain(this._liveFbos, (x) => gl.deleteFramebuffer(x));
+    drain(this._livePrograms, (x) => gl.deleteProgram(x));
 
     this._resetLazyHandles();
     this._contextLostListeners.clear();

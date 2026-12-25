@@ -1208,6 +1208,13 @@ pub fn is_truetype_font_style(font_file: &str, ttf_family: &str) -> bool {
             | "nsimsun"
             | "msyh"
             | "msyhbd"
+            | "msyhl"
+            | "microsoft yahei"
+            | "microsoft yahei light"
+            | "microsoft yahei bold"
+            | "microsoft yahei ui"
+            | "microsoft yahei ui light"
+            | "microsoft yahei ui bold"
             | "kaiti"
             | "simkai"
             | "kaiti_gb2312"
@@ -1223,10 +1230,39 @@ pub fn is_truetype_font_style(font_file: &str, ttf_family: &str) -> bool {
             | "dengb"
             | "dengl"
             | "dengxian"
+            | "dengxian light"
+            | "dengxian bold"
+            | "pingfang sc"
+            | "pingfang tc"
+            | "pingfang hk"
+            | "heiti sc"
+            | "songti sc"
+            | "kaiti sc"
+            | "hiragino sans gb"
             | "arial"
             | "arialbd"
             | "ariali"
             | "arialbi"
+            | "arialn"
+            | "arialnb"
+            | "arialni"
+            | "arialnbi"
+            | "arial narrow"
+            | "arial black"
+            | "ariblk"
+            | "calibri"
+            | "calibrib"
+            | "calibrii"
+            | "calibril"
+            | "calibriz"
+            | "segoe ui"
+            | "segoe ui light"
+            | "segoeui"
+            | "segoeuib"
+            | "segoeuil"
+            | "century gothic"
+            | "gothic"
+            | "gothicb"
             | "times"
             | "timesbd"
             | "timesi"
@@ -1245,19 +1281,126 @@ pub fn is_truetype_font_style(font_file: &str, ttf_family: &str) -> bool {
             | "courbi"
             | "courier"
             | "noto sans sc"
+            | "noto sans cjk sc"
+            | "noto serif cjk sc"
             | "notosanssc-xcad"
             | "source han sans sc"
-            | "microsoft yahei"
+            | "source han serif sc"
             | "黑体"
             | "宋体"
             | "新宋体"
             | "微软雅黑"
+            | "微软雅黑 light"
             | "楷体"
             | "楷体_gb2312"
             | "仿宋"
             | "仿宋_gb2312"
             | "等线"
+            | "等线 light"
     )
+}
+
+/// Printable ASCII (`0x20..=0x7E`) per-mille horizontal advances for `Microsoft YaHei`.
+pub const ASCII_YAHEI_PER_MILLE: [u16; 95] = [
+    296, 313, 436, 638, 586, 890, 870, 256, 334, 334, 455, 742, 241, 433, 241, 427, 586, 586, 586,
+    586, 586, 586, 586, 586, 586, 586, 241, 241, 742, 742, 742, 483, 1031, 704, 627, 669, 762, 550,
+    531, 744, 773, 294, 396, 635, 513, 977, 813, 815, 612, 815, 653, 577, 573, 747, 676, 1018, 645,
+    604, 620, 334, 416, 334, 742, 448, 295, 553, 639, 501, 640, 567, 347, 640, 616, 266, 267, 544,
+    266, 937, 616, 636, 639, 640, 382, 463, 373, 616, 525, 790, 507, 529, 492, 334, 269, 334, 742,
+];
+
+/// Printable ASCII (`0x20..=0x7E`) per-mille horizontal advances for `Microsoft YaHei Light`.
+pub const ASCII_YAHEI_LIGHT_PER_MILLE: [u16; 95] = [
+    296, 307, 362, 652, 556, 847, 752, 231, 305, 305, 438, 702, 240, 430, 240, 396, 556, 385, 556,
+    556, 573, 556, 556, 539, 556, 556, 240, 240, 702, 702, 702, 464, 1020, 679, 587, 671, 728, 540,
+    502, 721, 731, 246, 350, 569, 495, 899, 766, 822, 587, 814, 600, 537, 552, 700, 652, 967, 608,
+    583, 615, 305, 396, 305, 702, 448, 268, 534, 605, 479, 605, 545, 298, 605, 578, 222, 222, 479,
+    222, 888, 578, 606, 605, 605, 356, 419, 321, 578, 489, 731, 455, 489, 501, 305, 244, 305, 702,
+];
+
+/// Printable ASCII (`0x20..=0x7E`) per-mille horizontal advances for `DengXian`.
+pub const ASCII_DENGXIAN_PER_MILLE: [u16; 95] = [
+    274, 284, 363, 597, 527, 500, 749, 222, 292, 292, 411, 667, 219, 500, 219, 378, 527, 527, 527,
+    527, 527, 527, 527, 527, 527, 527, 219, 219, 667, 667, 667, 439, 949, 636, 559, 620, 688, 503,
+    477, 677, 693, 247, 340, 553, 464, 865, 729, 757, 552, 757, 577, 514, 518, 667, 612, 915, 576,
+    546, 570, 292, 373, 292, 667, 415, 258, 501, 574, 453, 574, 514, 294, 574, 550, 224, 224, 470,
+    224, 841, 550, 573, 574, 574, 339, 406, 318, 551, 466, 700, 440, 468, 458, 292, 232, 292, 667,
+];
+
+/// Printable ASCII (`0x20..=0x7E`) per-mille horizontal advances for `DengXian Light`.
+pub const ASCII_DENGXIAN_LIGHT_PER_MILLE: [u16; 95] = [
+    274, 284, 335, 604, 515, 500, 697, 214, 282, 282, 406, 650, 222, 500, 222, 366, 515, 515, 515,
+    515, 515, 515, 515, 515, 515, 515, 222, 222, 650, 650, 650, 430, 944, 629, 544, 621, 674, 500,
+    465, 668, 677, 226, 324, 527, 458, 833, 709, 761, 544, 754, 555, 497, 511, 648, 604, 895, 563,
+    540, 570, 282, 366, 282, 650, 415, 248, 494, 560, 444, 560, 505, 276, 560, 535, 205, 205, 444,
+    205, 822, 535, 561, 560, 560, 330, 388, 297, 535, 453, 677, 421, 453, 464, 282, 226, 282, 650,
+];
+
+/// Printable ASCII (`0x20..=0x7E`) per-mille horizontal advances for `Arial Narrow`.
+pub const ASCII_ARIAL_NARROW_PER_MILLE: [u16; 95] = [
+    228, 228, 291, 456, 456, 729, 547, 157, 273, 273, 319, 479, 228, 273, 228, 228, 456, 456, 456,
+    456, 456, 456, 456, 456, 456, 456, 228, 228, 479, 479, 479, 456, 832, 547, 547, 592, 592, 547,
+    501, 638, 592, 228, 410, 547, 456, 683, 592, 638, 547, 638, 592, 547, 501, 592, 547, 774, 547,
+    547, 501, 228, 228, 228, 385, 456, 273, 456, 456, 410, 456, 456, 228, 456, 456, 182, 182, 410,
+    182, 683, 456, 456, 456, 456, 273, 410, 228, 456, 410, 592, 410, 410, 410, 274, 213, 274, 479,
+];
+
+/// Returns the Tier-2 built-in per-family normalized horizontal advance (`advance / upem`)
+/// for printable ASCII (`0x20..=0x7E`) given a canonical TrueType family name, or `None`
+/// when no family-specific table applies.
+#[must_use]
+pub fn lookup_builtin_family_ascii_advance_norm(canonical_family: &str, ch: char) -> Option<f64> {
+    let cp = ch as u32;
+    if !(0x20..=0x7E).contains(&cp) {
+        return None;
+    }
+    let table = match canonical_family {
+        "Microsoft YaHei" => &ASCII_YAHEI_PER_MILLE,
+        "Microsoft YaHei Light" => &ASCII_YAHEI_LIGHT_PER_MILLE,
+        "DengXian" => &ASCII_DENGXIAN_PER_MILLE,
+        "DengXian Light" => &ASCII_DENGXIAN_LIGHT_PER_MILLE,
+        "Arial Narrow" => &ASCII_ARIAL_NARROW_PER_MILLE,
+        _ => return None,
+    };
+    Some(f64::from(table[(cp - 0x20) as usize]) / 1000.0)
+}
+
+/// Normalizes a raw TrueType family name or font filename (e.g. `"msyh.ttc"`, `"msyhl"`,
+/// `"dengl"`, `"arialn"`) and returns its Tier-2 built-in printable ASCII (`0x20..=0x7E`)
+/// horizontal advance (`advance / upem`), or `None` if no family-specific table applies.
+#[must_use]
+pub fn lookup_builtin_raw_family_ascii_advance_norm(raw_family: &str, ch: char) -> Option<f64> {
+    if let Some(v) = lookup_builtin_family_ascii_advance_norm(raw_family, ch) {
+        return Some(v);
+    }
+    let trimmed = raw_family.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = base
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(base)
+        .trim()
+        .to_ascii_lowercase();
+    let canonical = match stem.as_str() {
+        "msyhl" | "microsoft yahei light" | "microsoft yahei ui light" | "微软雅黑 light" => {
+            "Microsoft YaHei Light"
+        }
+        "msyh"
+        | "msyhbd"
+        | "microsoft yahei"
+        | "microsoft yahei bold"
+        | "microsoft yahei ui"
+        | "microsoft yahei ui bold"
+        | "微软雅黑" => "Microsoft YaHei",
+        "dengl" | "dengxian light" | "等线 light" => "DengXian Light",
+        "deng" | "dengb" | "dengxian" | "dengxian bold" | "等线" => "DengXian",
+        "arialn" | "arialnb" | "arialni" | "arialnbi" | "arial narrow" => "Arial Narrow",
+        _ => return None,
+    };
+    lookup_builtin_family_ascii_advance_norm(canonical, ch)
 }
 
 /// Returns true if a Unicode scalar value is a CJK ideograph or fullwidth character

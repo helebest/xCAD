@@ -6236,10 +6236,11 @@ async fn v3_openapi_layouts_bbox_conversions_v12_and_stale_v11_auto_upgrade() {
     let job = succeeded_job.expect("V3 conversion job must succeed");
     let artifacts = job["artifacts"].as_array().unwrap();
     assert_eq!(artifacts.len(), 1);
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 12) };
     assert_eq!(
         artifacts[0]["encoderVersion"].as_i64(),
-        Some(12),
-        "standalone conversion artifact must report encoderVersion == 12"
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "standalone conversion artifact must report encoderVersion == CURRENT_XCF_ENCODER_VERSION"
     );
     let xcf_url = artifacts[0]["xcfUrl"].as_str().unwrap();
     let dl_resp = app
@@ -6254,8 +6255,8 @@ async fn v3_openapi_layouts_bbox_conversions_v12_and_stale_v11_auto_upgrade() {
     let (_hdr, conv_scene, _, _) = XcfScene::decode_with_extras(&xcf_bytes).unwrap();
     assert_eq!(
         conv_scene.head.encoder_version(),
-        12,
-        "standalone .xcf HEAD encoder_version must be 12"
+        CURRENT_XCF_ENCODER_VERSION as u16,
+        "standalone .xcf HEAD encoder_version must match CURRENT_XCF_ENCODER_VERSION"
     );
     let conv_h = (conv_scene.head.wcs_extents[3] - conv_scene.head.wcs_extents[1]).abs();
     assert!(
@@ -6263,7 +6264,7 @@ async fn v3_openapi_layouts_bbox_conversions_v12_and_stale_v11_auto_upgrade() {
         "conversion .xcf wcs_extents height must be in [300, 500], got {conv_h:.2}"
     );
 
-    // 3. Stale v11 -> v12 request-driven auto-upgrade verification.
+    // 3. Stale v11 -> CURRENT_XCF_ENCODER_VERSION request-driven auto-upgrade verification.
     seed_stale_v2_layout(
         dir.path(),
         "doc-v3-stale-v11",
@@ -6295,7 +6296,7 @@ async fn v3_openapi_layouts_bbox_conversions_v12_and_stale_v11_auto_upgrade() {
         let d_json: Value =
             serde_json::from_slice(&to_bytes(d_resp.into_body(), 131_072).await.unwrap()).unwrap();
         let ver = d_json["layouts"][0]["encoderVersion"].as_i64();
-        if ver == Some(12) && !candidate.lines.is_empty() {
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.lines.is_empty() {
             upgraded_scene = Some(candidate);
             upgraded_ver = ver;
             break;
@@ -6304,14 +6305,167 @@ async fn v3_openapi_layouts_bbox_conversions_v12_and_stale_v11_auto_upgrade() {
     }
     assert_eq!(
         upgraded_ver,
-        Some(12),
-        "stale v11 cache must auto-upgrade to encoder_version == 12 on request"
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "stale v11 cache must auto-upgrade to CURRENT_XCF_ENCODER_VERSION on request"
     );
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 12);
     let up_scene = upgraded_scene.unwrap();
     let up_h = (up_scene.head.wcs_extents[3] - up_scene.head.wcs_extents[1]).abs();
     assert!(
         (300.0..=500.0).contains(&up_h),
-        "upgraded v12 scene height must be in [300, 500], got {up_h:.2}"
+        "upgraded scene height must be in [300, 500], got {up_h:.2}"
     );
+}
+
+#[tokio::test]
+async fn r32_proxy_truetype_metrics_encoder_v13_and_stale_v12_auto_upgrade() {
+    assert_eq!(
+        CURRENT_XCF_ENCODER_VERSION, 13,
+        "R32 requires CURRENT_XCF_ENCODER_VERSION == 13"
+    );
+    assert_eq!(
+        xcad_vectorizer::STANDALONE_DEFAULT_ENCODER_VERSION,
+        13,
+        "R32 requires STANDALONE_DEFAULT_ENCODER_VERSION == 13"
+    );
+
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nSTYLE\r\n70\r\n1\r\n\
+0\r\nSTYLE\r\n2\r\nMSYHL_STYLE\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n0.6\r\n50\r\n0.0\r\n71\r\n0\r\n42\r\n100.0\r\n3\r\nmsyhl\r\n4\r\n\r\n\
+0\r\nENDTAB\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nTEXT\r\n8\r\n0\r\n7\r\nMSYHL_STYLE\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n40\r\n100.0\r\n41\r\n0.6\r\n1\r\n6F(\u{9152}\u{5E97}A)\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    // 1. Standalone conversion .xcf must stamp HEAD.encoder_version() == 13 and route TXT0 with
+    //    "Microsoft YaHei Light".
+    let boundary = "xcad-r32-conv-boundary";
+    let body = build_multipart_body(boundary, "file", "r32_msyhl.dxf", dxf.as_bytes());
+    let conv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/conversions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conv_resp.status(), StatusCode::ACCEPTED);
+    let conv_json: Value =
+        serde_json::from_slice(&to_bytes(conv_resp.into_body(), 131_072).await.unwrap()).unwrap();
+    let job_id = conv_json["jobId"].as_str().expect("jobId must be present");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut succeeded_job = None;
+    while Instant::now() < deadline {
+        let poll_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/openapi/v1/conversions/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let poll_json: Value =
+            serde_json::from_slice(&to_bytes(poll_resp.into_body(), 131_072).await.unwrap())
+                .unwrap();
+        if poll_json["status"].as_str() == Some("succeeded") {
+            succeeded_job = Some(poll_json);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let job = succeeded_job.expect("R32 conversion job must succeed");
+    let artifacts = job["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0]["encoderVersion"].as_i64(), Some(13));
+    let xcf_url = artifacts[0]["xcfUrl"].as_str().unwrap();
+    let dl_resp = app
+        .clone()
+        .oneshot(Request::builder().uri(xcf_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let xcf_bytes = to_bytes(dl_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let (_hdr, conv_scene, _, _) = XcfScene::decode_with_extras(&xcf_bytes).unwrap();
+    assert_eq!(
+        conv_scene.head.encoder_version(),
+        13,
+        "R32 standalone .xcf HEAD.encoder_version() must be 13"
+    );
+    assert_eq!(conv_scene.lines.len(), 0);
+    assert_eq!(conv_scene.texts.len(), 1);
+    let font_name = std::str::from_utf8(
+        &conv_scene.strings[conv_scene.texts[0].font_off as usize
+            ..(conv_scene.texts[0].font_off + conv_scene.texts[0].font_len) as usize],
+    )
+    .unwrap();
+    assert_eq!(font_name, "Microsoft YaHei Light");
+
+    // 2. Stale encoder_version = 12 cache must auto-upgrade to 13 on /xcf request.
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r32-stale-v12",
+        "rev-r32-stale-v12",
+        "lay-r32-stale-v12",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r32-stale-v12", 12)
+            .unwrap();
+    }
+
+    let up_deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_ver = None;
+    while Instant::now() < up_deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r32-stale-v12", "lay-r32-stale-v12").await;
+        let d_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r32-stale-v12")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let d_json: Value =
+            serde_json::from_slice(&to_bytes(d_resp.into_body(), 131_072).await.unwrap()).unwrap();
+        let ver = d_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(13) && !candidate.texts.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_ver = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        upgraded_ver,
+        Some(13),
+        "R32 stale v12 cache must auto-upgrade to encoder_version == 13 on /xcf request"
+    );
+    let up_scene = upgraded_scene.unwrap();
+    assert_eq!(up_scene.texts.len(), 1);
+    assert_eq!(up_scene.lines.len(), 0);
 }

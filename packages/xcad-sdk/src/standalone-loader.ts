@@ -373,13 +373,54 @@ function verifySubframeWireChecksum(buffer: ArrayBuffer, expectedEtagXxh3Hex: st
   }
 }
 
-function buildTileLookupMap(tiles: readonly XcfSubframeEntry[]): Map<string, XcfSubframeEntry> {
-  const descriptors = buildTileDescriptorsFromArchive(tiles);
-  const map = new Map<string, XcfSubframeEntry>();
-  for (let i = 0; i < tiles.length; i += 1) {
-    map.set(descriptors[i]!.tileUrl, tiles[i]!);
+function buildProgressiveArchiveResult(
+  directory: XcfProgressiveArchiveDirectory,
+  lod0Buffer: ArrayBuffer,
+  readEntry: (
+    entry: XcfSubframeEntry,
+    label: string,
+    signal?: AbortSignal,
+  ) => Promise<ArrayBuffer>,
+  eagerIndexSearch: boolean,
+  cancel: () => void,
+): ResolvedStandaloneXcf {
+  const tileDescriptors = buildTileDescriptorsFromArchive(directory.tiles);
+  const tileMap = new Map<string, XcfSubframeEntry>();
+  for (let i = 0; i < directory.tiles.length; i += 1) {
+    tileMap.set(tileDescriptors[i]!.tileUrl, directory.tiles[i]!);
   }
-  return map;
+  const fetchVerified = async (
+    entry: XcfSubframeEntry,
+    label: string,
+    signal?: AbortSignal,
+  ): Promise<ArrayBuffer> => {
+    const buf = await readEntry(entry, label, signal);
+    verifySubframeWireChecksum(buf, entry.etagXxh3Hex, label);
+    return buf;
+  };
+  const tileClient: TileFetchClientLike = {
+    fetchTileXcf(tileUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+      const entry = tileMap.get(tileUrl);
+      if (!entry) {
+        return Promise.reject(new Error(`Unknown archive tile URL: ${tileUrl}`));
+      }
+      return fetchVerified(entry, `Archive tile ${entry.tileId}`, signal);
+    },
+  };
+  const searchEntry = directory.searchIndex;
+  const fetchSearchIndex = searchEntry
+    ? (signal?: AbortSignal) => fetchVerified(searchEntry, 'Archive SearchIndex', signal)
+    : null;
+  return {
+    kind: 'progressiveArchive',
+    directory,
+    lod0Buffer,
+    tileDescriptors,
+    tileClient,
+    fetchSearchIndex,
+    eagerIndexSearch,
+    cancel,
+  };
 }
 
 function resolveFromMemoryBytes(bytes: Uint8Array): ResolvedStandaloneXcf {
@@ -399,53 +440,21 @@ function resolveFromMemoryBytes(bytes: Uint8Array): ResolvedStandaloneXcf {
   }
   const lod0Buffer = bytes.slice(lod0.fileOffset, lod0.fileOffset + lod0.byteLen).buffer;
   verifySubframeWireChecksum(lod0Buffer, lod0.etagXxh3Hex, 'Archive Lod0');
-  const tileDescriptors = buildTileDescriptorsFromArchive(directory.tiles);
-  const tileMap = buildTileLookupMap(directory.tiles);
-
-  const tileClient: TileFetchClientLike = {
-    async fetchTileXcf(tileUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
-      if (signal?.aborted) throw createAbortError();
-      const entry = tileMap.get(tileUrl);
-      if (!entry) {
-        throw new Error(`Unknown archive tile URL: ${tileUrl}`);
-      }
-      if (entry.fileOffset + entry.byteLen > bytes.byteLength) {
-        throw new Error(
-          `Archive tile ${entry.tileId} out of bounds (${entry.fileOffset + entry.byteLen} > ${bytes.byteLength})`,
-        );
-      }
-      const buf = bytes.slice(entry.fileOffset, entry.fileOffset + entry.byteLen).buffer;
-      verifySubframeWireChecksum(buf, entry.etagXxh3Hex, `Archive tile ${entry.tileId}`);
-      return buf;
-    },
-  };
-
-  const searchEntry = directory.searchIndex;
-  const fetchSearchIndex = searchEntry
-    ? async (signal?: AbortSignal): Promise<ArrayBuffer> => {
-        if (signal?.aborted) throw createAbortError();
-        if (searchEntry.fileOffset + searchEntry.byteLen > bytes.byteLength) {
-          throw new Error(
-            `Archive SearchIndex out of bounds (${searchEntry.fileOffset + searchEntry.byteLen} > ${bytes.byteLength})`,
-          );
-        }
-        const buf = bytes.slice(searchEntry.fileOffset, searchEntry.fileOffset + searchEntry.byteLen)
-          .buffer;
-        verifySubframeWireChecksum(buf, searchEntry.etagXxh3Hex, 'Archive SearchIndex');
-        return buf;
-      }
-    : null;
-
-  return {
-    kind: 'progressiveArchive',
+  return buildProgressiveArchiveResult(
     directory,
     lod0Buffer,
-    tileDescriptors,
-    tileClient,
-    fetchSearchIndex,
-    eagerIndexSearch: true,
-    cancel: () => {},
-  };
+    async (entry, label, signal) => {
+      if (signal?.aborted) throw createAbortError();
+      if (entry.fileOffset + entry.byteLen > bytes.byteLength) {
+        throw new Error(
+          `${label} out of bounds (${entry.fileOffset + entry.byteLen} > ${bytes.byteLength})`,
+        );
+      }
+      return bytes.slice(entry.fileOffset, entry.fileOffset + entry.byteLen).buffer;
+    },
+    true,
+    () => {},
+  );
 }
 
 async function fetchExactRange(
@@ -581,17 +590,13 @@ export async function resolveStandaloneXcfSource(
         signal?.addEventListener('abort', onParentAbort, { once: true });
       }
 
-      const tileDescriptors = buildTileDescriptorsFromArchive(directory.tiles);
-      const tileMap = buildTileLookupMap(directory.tiles);
-      const tileClient: TileFetchClientLike = {
-        async fetchTileXcf(tileUrl: string, tileSignal?: AbortSignal): Promise<ArrayBuffer> {
-          const entry = tileMap.get(tileUrl);
-          if (!entry) {
-            throw new Error(`Unknown archive tile URL: ${tileUrl}`);
-          }
-          const linked = combineAbortSignals(archiveAbort.signal, tileSignal);
+      return buildProgressiveArchiveResult(
+        directory,
+        lod0Buffer,
+        async (entry, _label, childSignal) => {
+          const linked = combineAbortSignals(archiveAbort.signal, childSignal);
           try {
-            const buf = await fetchExactRange(
+            return await fetchExactRange(
               fetchFn,
               source,
               baseHeaders,
@@ -599,48 +604,16 @@ export async function resolveStandaloneXcfSource(
               entry.byteLen,
               linked.signal,
             );
-            verifySubframeWireChecksum(buf, entry.etagXxh3Hex, `Archive tile ${entry.tileId}`);
-            return buf;
           } finally {
             linked.cleanup();
           }
         },
-      };
-
-      const searchEntry = directory.searchIndex;
-      const fetchSearchIndex = searchEntry
-        ? async (searchSignal?: AbortSignal): Promise<ArrayBuffer> => {
-            const linked = combineAbortSignals(archiveAbort.signal, searchSignal);
-            try {
-              const buf = await fetchExactRange(
-                fetchFn,
-                source,
-                baseHeaders,
-                searchEntry.fileOffset,
-                searchEntry.byteLen,
-                linked.signal,
-              );
-              verifySubframeWireChecksum(buf, searchEntry.etagXxh3Hex, 'Archive SearchIndex');
-              return buf;
-            } finally {
-              linked.cleanup();
-            }
-          }
-        : null;
-
-      return {
-        kind: 'progressiveArchive',
-        directory,
-        lod0Buffer,
-        tileDescriptors,
-        tileClient,
-        fetchSearchIndex,
-        eagerIndexSearch: false,
-        cancel: () => {
+        false,
+        () => {
           signal?.removeEventListener('abort', onParentAbort);
           archiveAbort.abort();
         },
-      };
+      );
     }
 
     // Non-archive (Compact / Lod0) returned 206 Partial Content:
@@ -711,41 +684,14 @@ export async function resolveStandaloneXcfSource(
           streamBuf.clearProgressListener();
           emitDownload(lod0End, lod0End, 82);
           verifySubframeWireChecksum(lod0Buffer, lod0.etagXxh3Hex, 'Archive Lod0');
-          const tileDescriptors = buildTileDescriptorsFromArchive(directory.tiles);
-          const tileMap = buildTileLookupMap(directory.tiles);
-          const tileClient: TileFetchClientLike = {
-            async fetchTileXcf(tileUrl: string, tileSignal?: AbortSignal): Promise<ArrayBuffer> {
-              const entry = tileMap.get(tileUrl);
-              if (!entry) {
-                throw new Error(`Unknown archive tile URL: ${tileUrl}`);
-              }
-              const buf = await streamBuf.readRange(entry.fileOffset, entry.byteLen, tileSignal);
-              verifySubframeWireChecksum(buf, entry.etagXxh3Hex, `Archive tile ${entry.tileId}`);
-              return buf;
-            },
-          };
-          const searchEntry = directory.searchIndex;
-          const fetchSearchIndex = searchEntry
-            ? async (searchSignal?: AbortSignal): Promise<ArrayBuffer> => {
-                const buf = await streamBuf.readRange(
-                  searchEntry.fileOffset,
-                  searchEntry.byteLen,
-                  searchSignal,
-                );
-                verifySubframeWireChecksum(buf, searchEntry.etagXxh3Hex, 'Archive SearchIndex');
-                return buf;
-              }
-            : null;
-          return {
-            kind: 'progressiveArchive',
+          return buildProgressiveArchiveResult(
             directory,
             lod0Buffer,
-            tileDescriptors,
-            tileClient,
-            fetchSearchIndex,
-            eagerIndexSearch: false,
-            cancel: () => streamBuf.cancel(),
-          };
+            (entry, _label, childSignal) =>
+              streamBuf.readRange(entry.fileOffset, entry.byteLen, childSignal),
+            false,
+            () => streamBuf.cancel(),
+          );
         }
 
         // Compact / single-frame over 200 stream: drain full frame.

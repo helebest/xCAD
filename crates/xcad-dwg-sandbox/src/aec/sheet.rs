@@ -981,7 +981,12 @@ pub fn lookup_cjk_advance_norm(ch: char) -> Option<f64> {
     None
 }
 
-fn sheet_ttf_char_advance(is_fixed_hw_cjk: bool, is_courier: bool, ch: char) -> f64 {
+fn sheet_ttf_char_advance(
+    raw_family: &str,
+    is_fixed_hw_cjk: bool,
+    is_courier: bool,
+    ch: char,
+) -> f64 {
     let cp = ch as u32;
     if (0xFF61..=0xFFDC).contains(&cp) || (0xFFE8..=0xFFEE).contains(&cp) {
         return lookup_cjk_advance_norm(ch).unwrap_or(if is_cjk_char(ch) { 1.0 } else { 0.62 });
@@ -990,6 +995,11 @@ fn sheet_ttf_char_advance(is_fixed_hw_cjk: bool, is_courier: bool, ch: char) -> 
         return 1.0;
     }
     if (0x20..=0x7E).contains(&cp) {
+        if let Some(norm) =
+            crate::text_codes::lookup_builtin_raw_family_ascii_advance_norm(raw_family, ch)
+        {
+            return norm;
+        }
         if is_fixed_hw_cjk {
             return 0.5;
         }
@@ -1278,9 +1288,9 @@ fn estimate_cell_line_metrics(
                     shx_adv.unwrap_or(0.6) * latin_x_scale
                 }
             } else if is_tt {
-                sheet_ttf_char_advance(is_fixed_hw_tt, is_courier_tt, ch)
+                sheet_ttf_char_advance(raw_tt_fam, is_fixed_hw_tt, is_courier_tt, ch)
             } else {
-                let base_adv = sheet_ttf_char_advance(is_shx_fixed_hw_cjk, false, ch);
+                let base_adv = sheet_ttf_char_advance("", is_shx_fixed_hw_cjk, false, ch);
                 let punct_scale = if use_bigfont_punct && sheet_is_bigfont_compact_punct(ch) {
                     SHEET_BIGFONT_PUNCT_NORM
                 } else {
@@ -3068,4 +3078,62 @@ fn emit_block_entities_recursive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_ttf_cell_metrics_use_per_family_ascii_tables_matching_vectorizer() {
+        let doc = CadDocument::new("dwg");
+
+        // Microsoft YaHei: 'A' = 0.704, 'M' = 0.977 -> 1.681 (NOT Noto Sans SC 0.574 + 0.770 = 1.344).
+        let yahei = estimate_cell_line_metrics(&doc, "", "", "Microsoft YaHei", "AM");
+        assert!(
+            (yahei.total_norm_adv - 1.681).abs() < 1.0e-6,
+            "Microsoft YaHei 'AM' must measure 1.681 em (matching vectorizer), got {:.6}",
+            yahei.total_norm_adv
+        );
+
+        // Extensionless / filename aliases must resolve identically ("msyh.ttc" -> Microsoft YaHei).
+        let yahei_alias = estimate_cell_line_metrics(&doc, "msyh.ttc", "", "", "AM");
+        assert!(
+            (yahei_alias.total_norm_adv - 1.681).abs() < 1.0e-6,
+            "msyh.ttc 'AM' must measure 1.681 em, got {:.6}",
+            yahei_alias.total_norm_adv
+        );
+
+        // Microsoft YaHei Light: "6F(" = 0.556 + 0.502 + 0.305 = 1.363.
+        let yahei_light = estimate_cell_line_metrics(&doc, "msyhl", "", "", "6F(");
+        assert!(
+            (yahei_light.total_norm_adv - 1.363).abs() < 1.0e-6,
+            "Microsoft YaHei Light '6F(' must measure 1.363 em, got {:.6}",
+            yahei_light.total_norm_adv
+        );
+
+        // DengXian: "AM" = 0.636 + 0.865 = 1.501.
+        let deng = estimate_cell_line_metrics(&doc, "", "", "DengXian", "AM");
+        assert!(
+            (deng.total_norm_adv - 1.501).abs() < 1.0e-6,
+            "DengXian 'AM' must measure 1.501 em, got {:.6}",
+            deng.total_norm_adv
+        );
+
+        // DengXian Light: "AM" = 0.629 + 0.833 = 1.462.
+        let deng_light = estimate_cell_line_metrics(&doc, "dengl", "", "", "AM");
+        assert!(
+            (deng_light.total_norm_adv - 1.462).abs() < 1.0e-6,
+            "DengXian Light 'AM' must measure 1.462 em, got {:.6}",
+            deng_light.total_norm_adv
+        );
+
+        // Arial Narrow: "AM" = 0.547 + 0.683 = 1.230.
+        let arial_n = estimate_cell_line_metrics(&doc, "arialn", "", "", "AM");
+        assert!(
+            (arial_n.total_norm_adv - 1.230).abs() < 1.0e-6,
+            "Arial Narrow 'AM' must measure 1.230 em, got {:.6}",
+            arial_n.total_norm_adv
+        );
+    }
 }

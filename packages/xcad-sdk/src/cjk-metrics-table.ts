@@ -8,14 +8,58 @@
  */
 import { normalizeCanonicalFontFamily } from './glyph-atlas.js';
 
+function decodeBase36Pairs(packed: string): readonly number[] {
+  const out = new Array<number>(packed.length >> 1);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = parseInt(packed.slice(i * 2, i * 2 + 2), 36);
+  }
+  return out;
+}
+
 /** Exact per-mille horizontal advances for printable ASCII (`0x20..=0x7E`) in Noto Sans SC 400. */
-export const ASCII_ADVANCE_PER_MILLE: readonly number[] = [
-  220, 275, 374, 521, 521, 880, 621, 231, 299, 299, 427, 521, 231, 324, 231, 396, 521, 521, 521,
-  521, 521, 521, 521, 521, 521, 521, 231, 231, 521, 521, 521, 435, 885, 574, 632, 619, 661, 562,
-  518, 661, 698, 257, 503, 607, 508, 770, 696, 714, 598, 714, 589, 569, 573, 694, 532, 842, 519,
-  482, 592, 299, 396, 299, 521, 550, 586, 536, 593, 492, 595, 527, 279, 530, 575, 245, 245, 499,
-  254, 889, 580, 586, 595, 595, 339, 441, 334, 577, 466, 742, 434, 468, 438, 299, 243, 299, 521,
-];
+export const ASCII_ADVANCE_PER_MILLE: readonly number[] = decodeBase36Pairs(
+  '647naeehehogh96f8b8bbveh6f906fb0eheheheheheheheheheh6f6fehehehc3olfyhkh7idfmeeidje75dzgve4lejcjugmjugdftfxjaesneefdegg8bb08behfagaewghdogjen7reqfz6t6tdv72opg4gagjgj9fc99ag1cykmc2d0c68b6r8beh',
+);
+
+/**
+ * Per-family 95-entry printable ASCII (`0x20..=0x7E`) per-mille advance tables packed as 2-char
+ * Base-36 pairs (190 chars each), mirrored 1:1 with `crates/xcad-vectorizer/src/cjk_metrics_table.rs`.
+ */
+const FAMILY_ASCII_TABLES: ReadonlyMap<string, readonly number[]> = new Map<
+  string,
+  readonly number[]
+>([
+  [
+    'Microsoft YaHei',
+    decodeBase36Pairs(
+      '888pc4hqgaoqo6749a9acnkm6pc16pbvgagagagagagagagagaga6p6pkmkmkmdfsnjkhfill6faerkolh86b0hne9r5mlmnh0mni5g1fxkrissahxgsh89abk9akmcg87fdhrdxhsfr9nhsh47e7ff47eq1h4hohrhsamcvadh4ellye3epdo9a7h9akm',
+    ),
+  ],
+  [
+    'Microsoft YaHei Light',
+    decodeBase36Pairs(
+      '888ja2i4fgnjkw6f8h8hc6ji6oby6ob0fgapfgfgfxfgfgezfgfg6o6ojijijicwscivgbink8f0dyk1kb6u9qftdrozlamugbmmgoexfcjgi4qvgwg7h38hb08hjicg7geugtdbgtf58agtg26666db66oog2gugtgt9wbn8xg2dlkbcndldx8h6s8hji',
+    ),
+  ],
+  [
+    'DengXian',
+    decodeBase36Pairs(
+      '7m7wa3glendwkt668484bfij63dw63aienenenenenenenenenen6363ijijijc7qdhofjh8j4dzd9itj96v9gfdcwo1k9l1fcl1g1eaeeijh0pfg0f6fu84ad84ijbj76dxfyclfyea86fyfa6868d268ndfafxfyfy9fba8ufbcyjgc8d0cq846g84ij',
+    ),
+  ],
+  [
+    'DengXian Light',
+    decodeBase36Pairs(
+      '7m7w9bgsebdwjd5y7u7ubai266dw66a6ebebebebebebebebebeb6666i2i2i2byq8hhf4h9iqdwcxikit6a90encqn5jpl5f4kyffdte7i0gsovfnf0fu7ua67ui2bj6wdqfkccfke17ofkev5p5pcc5pmuevflfkfk96as89evclitbpclcw7u6a7ui2',
+    ),
+  ],
+  [
+    'Arial Narrow',
+    decodeBase36Pairs(
+      '6c6c83cocok9f74d7l7l8vdb6c7l6c6ccocococococococococo6c6cdbdbdbcon4f7f7ggggf7dxhqgg6cbef7coizgghqf7hqggf7dxggf7lif7f7dx6c6c6capco7lcocobecoco6ccoco5252be52izcocococo7lbe6ccobeggbebebe7m5x7mdb',
+    ),
+  ],
+]);
 
 /** Sorted `[startCp, endCp, advancePerMille]` runs mirroring `NON_FULLWIDTH_RUNS` (delta base-36 packed). */
 export const NON_FULLWIDTH_RUNS: ReadonlyArray<readonly [number, number, number]> = (() => {
@@ -96,8 +140,16 @@ export function lookupCjkAdvanceNorm(ch: string): number | null {
 /**
  * Computes the deterministic horizontal advance (`advance / em`) for `ch` under `fontFamily`,
  * mirroring `xcad_vectorizer::text_layout::TextFontResources::ttf_char_advance_for_family` 1:1.
+ *
+ * Hosted `/xcf` scenes leave `HEAD.encoderVersion === 0` (auto-upgraded by `xcad-server` to v13+);
+ * pre-v13 standalone `.xcf` archives (`1..=12`) retain legacy Noto Sans SC ASCII advances so baked
+ * anchors and `SRH0`/`CHR0` highlights stay aligned.
  */
-export function computeCadCharAdvanceNorm(fontFamily: string | undefined, ch: string): number {
+export function computeCadCharAdvanceNorm(
+  fontFamily: string | undefined,
+  ch: string,
+  encoderVersion = 13,
+): number {
   const cp = ch.codePointAt(0);
   if (cp === undefined) return 0;
   // Honour Halfwidth Katakana / Halfwidth Forms (`U+FF61..=U+FFDC`, `U+FFE8..=U+FFEE`)
@@ -116,6 +168,12 @@ export function computeCadCharAdvanceNorm(fontFamily: string | undefined, ch: st
     }
     if (canon === 'Courier New') {
       return 0.6;
+    }
+    if (encoderVersion === 0 || encoderVersion >= 13) {
+      const familyTable = FAMILY_ASCII_TABLES.get(canon);
+      if (familyTable) {
+        return familyTable[cp - 0x20]! / 1000;
+      }
     }
   } else if (cp > 0x7e && FIXED_HALFWIDTH_CJK_FAMILIES.has(canon)) {
     return 1.0;
