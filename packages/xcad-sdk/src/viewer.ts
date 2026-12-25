@@ -2939,7 +2939,7 @@ export class XCadViewer {
       prevRecord._streamCleanup = null;
     }
 
-    this._renderer.uploadScene(indexed, sceneKey, shouldActivate);
+    this._renderer.uploadScene(indexed, sceneKey, shouldActivate, options.encoderVersion ?? 0);
     if (options.rasterBindings) {
       this._renderer.updateRasterBindings(options.rasterBindings, sceneKey);
     }
@@ -3257,7 +3257,7 @@ export class XCadViewer {
     if (
       indexed.mode === XCF_MODE_COMPACT &&
       options.encoderVersion !== undefined &&
-      options.encoderVersion < 2 &&
+      options.encoderVersion < 13 &&
       record._docId &&
       record._layoutId &&
       activeClient
@@ -3363,7 +3363,8 @@ export class XCadViewer {
           if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
           const layout = detail.layouts.find((l) => l.layoutId === record._layoutId);
           if (!layout) return;
-          if ((layout.encoderVersion ?? 1) >= 2) {
+          const prevEnc = record._encoderVersion ?? 0;
+          if ((layout.encoderVersion ?? prevEnc) > prevEnc) {
             const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
             if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
             await this.loadSceneBuffer(record._sceneKey, freshBuf, {

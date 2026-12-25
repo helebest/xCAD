@@ -3463,3 +3463,137 @@ fn proxy_graphics_text2_flags_only_inherits_standard_style_and_fixed_height() {
         );
     }
 }
+
+#[test]
+fn proxy_graphics_text2_mixed_explicit_and_flags_only_preserve_distinct_styles_both_orders() {
+    use xcad_dwg_sandbox::{
+        expand_document_custom_entities, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon,
+        CadLayout, CadTextStyle, CadTextStyleMeta,
+    };
+
+    let explicit_rec = || SyntheticText2Record {
+        msg: "EXPLICIT-BOLD",
+        pos: [0.0, 0.0, 0.0],
+        height: 0.0,
+        x_scale: 1.0,
+        typeface: "Microsoft YaHei",
+        font_file: "msyh.ttc",
+        bigfont_file: "",
+        bold: true,
+        italic: false,
+    };
+    let flags_only_rec = || SyntheticText2Record {
+        msg: "STD-BOLD",
+        pos: [100.0, 0.0, 0.0],
+        height: 0.0,
+        x_scale: 1.0,
+        typeface: "",
+        font_file: "",
+        bigfont_file: "",
+        bold: true,
+        italic: false,
+    };
+
+    for explicit_first in [true, false] {
+        let recs = if explicit_first {
+            vec![explicit_rec(), flags_only_rec()]
+        } else {
+            vec![flags_only_rec(), explicit_rec()]
+        };
+        let stream = build_text2_unicode_proxy_stream(&recs);
+
+        let mut doc = CadDocument::new("DWG");
+        doc.styles
+            .retain(|s| !s.name.eq_ignore_ascii_case("Standard"));
+        doc.styles.push(CadTextStyle {
+            name: "Standard".to_string(),
+            font_file: "msyh.ttc".to_string(),
+            bigfont_file: String::new(),
+            width_factor: 0.85,
+            oblique_rad: 0.0,
+        });
+        doc.style_meta.insert(
+            "STANDARD".to_string(),
+            CadTextStyleMeta {
+                fixed_height: 3.5,
+                ttf_family: "Microsoft YaHei".to_string(),
+            },
+        );
+        doc.layouts.push(CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                    dxf_class_name: "XCAD_SYNTHETIC_PROXY".to_string(),
+                    proxy_graphics: stream,
+                    ..CadCustomEntity::default()
+                }),
+            }],
+        });
+
+        expand_document_custom_entities(&mut doc);
+
+        let ents = &doc.layouts[0].entities;
+        assert_eq!(ents.len(), 2);
+
+        let mut exp_style = None;
+        let mut exp_h = None;
+        let mut std_style = None;
+        let mut std_h = None;
+        for ent in ents {
+            match &ent.kind {
+                CadEntityKind::Text {
+                    raw_text,
+                    style,
+                    height,
+                    ..
+                } if raw_text == "EXPLICIT-BOLD" => {
+                    exp_style = Some(style.as_str());
+                    exp_h = Some(*height);
+                }
+                CadEntityKind::Text {
+                    raw_text,
+                    style,
+                    height,
+                    ..
+                } if raw_text == "STD-BOLD" => {
+                    std_style = Some(style.as_str());
+                    std_h = Some(*height);
+                }
+                other => panic!("unexpected entity: {other:?}"),
+            }
+        }
+        let exp_style = exp_style.expect("explicit text must exist");
+        let std_style = std_style.expect("flags-only text must exist");
+        let exp_h = exp_h.unwrap();
+        let std_h = std_h.unwrap();
+
+        assert_ne!(
+            exp_style, std_style,
+            "explicit_first={explicit_first}: explicit and flags-only Standard-inherited styles must never collide"
+        );
+        assert!(
+            (exp_h - 2.5).abs() < 1.0e-9,
+            "explicit_first={explicit_first}: explicit zero-height record must resolve to fallback 2.5, got {exp_h}"
+        );
+        assert!(
+            (std_h - 3.5).abs() < 1.0e-9,
+            "explicit_first={explicit_first}: flags-only zero-height record must inherit Standard.fixed_height 3.5, got {std_h}"
+        );
+        let st_exp = doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(exp_style))
+            .expect("explicit synthetic style registered");
+        let st_std = doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(std_style))
+            .expect("Standard-inherited synthetic style registered");
+        assert!((st_exp.width_factor - 1.0).abs() < 1.0e-9);
+        assert!((st_std.width_factor - 0.85).abs() < 1.0e-9);
+    }
+}

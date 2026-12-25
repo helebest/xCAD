@@ -363,6 +363,7 @@ export class SceneGpuResident implements GpuResidentHandle {
 
   _sceneGen = 0;
   _layerMaskGen = 0;
+  _hostEncoderVersion = 0;
   pass2Batches: Pass2Batch[] = [];
   _pass2Dirty = false;
   pass2MergeCount = 0;
@@ -1019,12 +1020,16 @@ export class SceneGpuResident implements GpuResidentHandle {
     indexed: XcfIndexedPayload,
     hairlineCutoff = HAIRLINE_LWT_MAX_01MM,
     preserveRasterBindings = false,
+    hostEncoderVersion?: number,
   ): void {
     if (this._disposed) {
       throw new Error('SceneGpuResident has been disposed');
     }
     if (!this._resident) {
       this._allocateCoreHandles();
+    }
+    if (hostEncoderVersion !== undefined) {
+      this._hostEncoderVersion = hostEncoderVersion > 0 ? hostEncoderVersion : 0;
     }
 
     const gl = this._ctx.gl;
@@ -1750,7 +1755,12 @@ export class XCadWebGL2Renderer {
   }
 
   /** Uploads a validated/indexed `XCF Raw(0)` payload into the active (or specified) scene. */
-  uploadScene(indexed: XcfIndexedPayload, sceneKey?: string, activate = true): void {
+  uploadScene(
+    indexed: XcfIndexedPayload,
+    sceneKey?: string,
+    activate = true,
+    hostEncoderVersion = 0,
+  ): void {
     if (this._disposed) {
       throw new Error('XCadWebGL2Renderer has been disposed');
     }
@@ -1759,7 +1769,12 @@ export class XCadWebGL2Renderer {
         ? this.setActiveScene(sceneKey)
         : this.getOrCreateScene(sceneKey)
       : this._activeScene;
-    target.uploadBaseScene(indexed, computeHairlineCutoff01mm(this._lineweightScale));
+    target.uploadBaseScene(
+      indexed,
+      computeHairlineCutoff01mm(this._lineweightScale),
+      false,
+      hostEncoderVersion,
+    );
   }
 
   /** Mounts a validated `ProgressiveTile(2)` into an independent `TileGpuSlot` on the active (or specified) scene. */
@@ -2789,7 +2804,8 @@ export class XCadWebGL2Renderer {
     }
 
     this._ensureTextScratchBytes(totalVisibleChars * TEXT_VERTS_PER_QUAD * TEXT_VERTEX_STRIDE);
-    const encoderVersion = scene._getRetainedBasePayload()?.head.encoderVersion ?? 0;
+    const encoderVersion =
+      scene._hostEncoderVersion || scene._getRetainedBasePayload()?.head.encoderVersion || 0;
 
     // Retry once if 4->8 expansion or LRU eviction incremented atlas generation mid-build.
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -2992,7 +3008,8 @@ export class XCadWebGL2Renderer {
       });
     }
     if (visibleRuns.length === 0) return;
-    const encoderVersion = scene._getRetainedBasePayload()?.head.encoderVersion ?? 0;
+    const encoderVersion =
+      scene._hostEncoderVersion || scene._getRetainedBasePayload()?.head.encoderVersion || 0;
 
     let vertCount = 0;
     let runIdx = 0;

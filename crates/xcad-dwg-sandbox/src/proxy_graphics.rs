@@ -1521,10 +1521,13 @@ impl<'a> DecoderState<'a> {
                 .unwrap_or(1.0);
             let eff_oblique = std_style.map(|s| s.oblique_rad).unwrap_or(0.0);
 
-            let name = deterministic_proxy_style_name_with_face(
+            let name = deterministic_proxy_standard_style_name(
                 eff_font,
                 eff_bigfont,
                 eff_ttf,
+                eff_fixed_h,
+                eff_wf,
+                eff_oblique,
                 bold,
                 italic,
             );
@@ -2467,6 +2470,47 @@ fn deterministic_proxy_style_name_with_face(
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("__xcad_proxy_style_{hash:016x}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deterministic_proxy_standard_style_name(
+    font_file: &str,
+    bigfont_file: &str,
+    typeface: &str,
+    fixed_height: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    bold: bool,
+    italic: bool,
+) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix_u8 = |h: &mut u64, b: u8| {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_u64 = |h: &mut u64, v: u64| {
+        for b in v.to_le_bytes() {
+            mix_u8(h, b);
+        }
+    };
+    for b in font_file.trim().as_bytes() {
+        mix_u8(&mut hash, b.to_ascii_lowercase());
+    }
+    mix_u8(&mut hash, 0xFF);
+    for b in bigfont_file.trim().as_bytes() {
+        mix_u8(&mut hash, b.to_ascii_lowercase());
+    }
+    mix_u8(&mut hash, 0xFE);
+    for b in typeface.trim().as_bytes() {
+        mix_u8(&mut hash, b.to_ascii_lowercase());
+    }
+    mix_u8(&mut hash, 0xFD);
+    mix_u64(&mut hash, fixed_height.to_bits());
+    mix_u64(&mut hash, width_factor.to_bits());
+    mix_u64(&mut hash, oblique_rad.to_bits());
+    let flags = u8::from(bold) | (u8::from(italic) << 1);
+    mix_u8(&mut hash, flags);
+    format!("__xcad_proxy_std_style_{hash:016x}")
 }
 
 fn tessellate_ocs_polyline_bulges(verts: &[CadPolylineVertex], closed: bool) -> Vec<[f64; 2]> {

@@ -17,12 +17,15 @@ import {
   CadCamera,
   GlyphAtlas,
   TEXT_VERTEX_STRIDE,
+  XCadClient,
+  XCadViewer,
   XCadWebGL2Renderer,
   computeCadCharAdvanceNorm,
   isCadCjkChar,
   makeGlyphFontKey,
   normalizeCanonicalFontFamily,
   resolveGlyphFontStack,
+  type DrawingDetailDto,
   type GlyphFontStyle,
 } from './index.js';
 
@@ -1690,5 +1693,435 @@ describe('GlyphAtlas CJK font stacks, style cache keys, WebFont eviction, and U+
     expect(streamV12).toBeCloseTo(157.4, 1);
     expect(streamV13).toBeCloseTo(167.9, 1);
     expect(streamV0).toBeCloseTo(167.9, 1);
+
+    // 3. Hosted stale v12 slice (HEAD.encoderVersion === 0, hostEncoderVersion === 12) uses
+    //    legacy v12 Noto advances on both cached & streaming paths until upgraded to v13.
+    const measureHostedLeftX = async (hostEncoderVersion: number, streaming: boolean) => {
+      const indexed = await buildTextXcf(0); // hosted /xcf leaves HEAD.encoderVersion == 0
+      const prevDoc = (globalThis as Record<string, unknown>)['document'];
+      let uploadedTextVerts: Uint8Array | null = null;
+      const fakeCtx = {
+        font: '',
+        textBaseline: '',
+        textAlign: '',
+        fillStyle: '',
+        clearRect: () => {},
+        measureText: () => ({ width: 32 }),
+        fillText: () => {},
+        getImageData: (_x: number, _y: number, w: number, h: number) => {
+          const out = new Uint8ClampedArray(w * h * 4);
+          const drawX = Math.round(64 * 0.15) + 2;
+          for (let y = 10; y < 50; y += 1) {
+            for (let x = drawX; x < drawX + 16; x += 1) {
+              out[(y * w + x) * 4 + 3] = 255;
+            }
+          }
+          return { data: out, width: w, height: h };
+        },
+      };
+      (globalThis as Record<string, unknown>)['document'] = {
+        createElement: () => ({ width: 256, height: 256, getContext: () => fakeCtx }),
+      };
+
+      const gl = {
+        VERTEX_SHADER: 0x8b31,
+        FRAGMENT_SHADER: 0x8b30,
+        COMPILE_STATUS: 0x8b81,
+        LINK_STATUS: 0x8b82,
+        INVALID_INDEX: 0xffffffff,
+        MAX_SAMPLES: 0x8d57,
+        MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+        ARRAY_BUFFER: 0x8892,
+        UNIFORM_BUFFER: 0x8a11,
+        STATIC_DRAW: 0x88e4,
+        DYNAMIC_DRAW: 0x88e8,
+        FLOAT: 0x1406,
+        UNSIGNED_BYTE: 0x1401,
+        UNSIGNED_INT: 0x1405,
+        FRAMEBUFFER: 0x8d40,
+        READ_FRAMEBUFFER: 0x8ca8,
+        DRAW_FRAMEBUFFER: 0x8ca9,
+        RENDERBUFFER: 0x8d41,
+        RGBA8: 0x8058,
+        RGBA: 0x1908,
+        DEPTH24_STENCIL8: 0x88f0,
+        COLOR_ATTACHMENT0: 0x8ce0,
+        DEPTH_STENCIL_ATTACHMENT: 0x821a,
+        TEXTURE_2D: 0x0de1,
+        TEXTURE_2D_ARRAY: 0x8c1a,
+        TEXTURE0: 0x84c0,
+        UNPACK_ALIGNMENT: 0x0cf5,
+        TEXTURE_MIN_FILTER: 0x2801,
+        TEXTURE_MAG_FILTER: 0x2800,
+        TEXTURE_WRAP_S: 0x2802,
+        TEXTURE_WRAP_T: 0x2803,
+        LINEAR: 0x2601,
+        NEAREST: 0x2600,
+        CLAMP_TO_EDGE: 0x812f,
+        R8: 0x8229,
+        RED: 0x1903,
+        SCISSOR_TEST: 0x0c11,
+        STENCIL_TEST: 0x0b90,
+        DEPTH_TEST: 0x0b71,
+        BLEND: 0x0be2,
+        LEQUAL: 0x0203,
+        ALWAYS: 0x0207,
+        EQUAL: 0x0202,
+        KEEP: 0x1e00,
+        INVERT: 0x150a,
+        SRC_ALPHA: 0x0302,
+        ONE_MINUS_SRC_ALPHA: 0x0303,
+        ONE: 1,
+        POINTS: 0x0000,
+        LINES: 0x0001,
+        TRIANGLES: 0x0004,
+        TRIANGLE_FAN: 0x0006,
+        COLOR_BUFFER_BIT: 0x4000,
+        DEPTH_BUFFER_BIT: 0x0100,
+        STENCIL_BUFFER_BIT: 0x0400,
+        getParameter: (p: number) => (p === 0x8d57 ? 4 : p === 0x88ff ? 64 : 0),
+        createShader: () => ({}),
+        shaderSource: () => {},
+        compileShader: () => {},
+        getShaderParameter: () => true,
+        getShaderInfoLog: () => '',
+        deleteShader: () => {},
+        createProgram: () => ({}),
+        attachShader: () => {},
+        linkProgram: () => {},
+        getProgramParameter: () => true,
+        getProgramInfoLog: () => '',
+        deleteProgram: () => {},
+        getUniformBlockIndex: () => 0,
+        uniformBlockBinding: () => {},
+        getUniformLocation: (_p: unknown, name: string) => ({ name }),
+        createBuffer: () => ({}),
+        deleteBuffer: () => {},
+        bindBuffer: () => {},
+        bindBufferBase: () => {},
+        bufferData: () => {},
+        bufferSubData: (target: number, _offset: number, data: ArrayBufferView) => {
+          if (target === 0x8892 && data.byteLength === 12 * TEXT_VERTEX_STRIDE) {
+            uploadedTextVerts = new Uint8Array(
+              data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+            );
+          }
+        },
+        createVertexArray: () => ({}),
+        deleteVertexArray: () => {},
+        bindVertexArray: () => {},
+        enableVertexAttribArray: () => {},
+        vertexAttribPointer: () => {},
+        vertexAttribIPointer: () => {},
+        vertexAttribDivisor: () => {},
+        createFramebuffer: () => ({}),
+        deleteFramebuffer: () => {},
+        bindFramebuffer: () => {},
+        framebufferRenderbuffer: () => {},
+        createRenderbuffer: () => ({}),
+        deleteRenderbuffer: () => {},
+        bindRenderbuffer: () => {},
+        renderbufferStorageMultisample: () => {},
+        renderbufferStorage: () => {},
+        createTexture: () => ({}),
+        deleteTexture: () => {},
+        activeTexture: () => {},
+        bindTexture: () => {},
+        pixelStorei: () => {},
+        texParameteri: () => {},
+        texImage2D: () => {},
+        texSubImage2D: () => {},
+        texImage3D: () => {},
+        texSubImage3D: () => {},
+        viewport: () => {},
+        enable: () => {},
+        disable: () => {},
+        colorMask: () => {},
+        depthMask: () => {},
+        depthFunc: () => {},
+        stencilMask: () => {},
+        stencilFunc: () => {},
+        stencilOp: () => {},
+        clearColor: () => {},
+        clearDepth: () => {},
+        clearStencil: () => {},
+        clear: () => {},
+        scissor: () => {},
+        blendFuncSeparate: () => {},
+        useProgram: () => {},
+        uniformMatrix3fv: () => {},
+        uniform1i: () => {},
+        uniform1ui: () => {},
+        uniform1f: () => {},
+        uniform2f: () => {},
+        uniform4f: () => {},
+        drawArrays: () => {},
+        drawArraysInstanced: () => {},
+        blitFramebuffer: () => {},
+      } as unknown as WebGL2RenderingContext;
+
+      try {
+        const renderer = new XCadWebGL2Renderer(gl);
+        (
+          renderer as unknown as {
+            uploadScene: (p: typeof indexed, k?: string, a?: boolean, hostEnc?: number) => void;
+          }
+        ).uploadScene(indexed, undefined, true, hostEncoderVersion);
+        const cam = new CadCamera();
+        cam.setViewport(800, 600, 1);
+        cam.fitExtents([0, 0, 1000, 1000], 0.05);
+        if (streaming) {
+          const scene = renderer.getActiveScene();
+          const runs = scene.baseSlot!.textRuns;
+          (
+            renderer as unknown as {
+              drawTextBatchStreaming: (
+                s: typeof scene,
+                r: typeof runs,
+                mat: Float32Array,
+                bg: readonly [number, number, number, number],
+                lightBg: number,
+                enforceContrast: number,
+                camera: CadCamera,
+              ) => void;
+            }
+          ).drawTextBatchStreaming(scene, runs, new Float32Array(9), [0, 0, 0, 1], 0, 0, cam);
+        } else {
+          renderer.render(cam, 800, 600);
+        }
+        renderer.dispose();
+        if (!uploadedTextVerts) throw new Error('Expected 12 text vertices for "A("');
+        const dv = new DataView(uploadedTextVerts.buffer);
+        return dv.getFloat32(6 * TEXT_VERTEX_STRIDE, true);
+      } finally {
+        if (prevDoc === undefined) {
+          delete (globalThis as Record<string, unknown>)['document'];
+        } else {
+          (globalThis as Record<string, unknown>)['document'] = prevDoc;
+        }
+      }
+    };
+
+    expect(await measureHostedLeftX(12, false)).toBeCloseTo(157.4, 1);
+    expect(await measureHostedLeftX(12, true)).toBeCloseTo(157.4, 1);
+    expect(await measureHostedLeftX(13, false)).toBeCloseTo(167.9, 1);
+    expect(await measureHostedLeftX(13, true)).toBeCloseTo(167.9, 1);
+
+    // 4. XCadViewer propagates hosted options.encoderVersion = 12 to SceneGpuResident and
+    //    auto-polls + reloads Compact hosted scenes when encoderVersion advances 12 -> 13.
+    const hostedCompact = await buildTextXcf(0);
+    let pollCount = 0;
+    let xcfFetches = 0;
+    const refreshedVersions: number[] = [];
+    const makeDetail = (encVer: number): DrawingDetailDto => ({
+      docId: 'doc-v12-upgrade',
+      title: 'upgrade.dxf',
+      revId: 'rev-1',
+      revNo: 1,
+      sourceSha256: 'sha-upgrade',
+      sourceFormat: 'dxf',
+      status: 'ready',
+      createdAtMs: 1,
+      layouts: [
+        {
+          layoutId: 'lay-1',
+          layoutIndex: 0,
+          name: 'Model',
+          isPaper: false,
+          primCount: 1,
+          xcfRawLen: hostedCompact.buffer.byteLength,
+          xcfStoredLen: hostedCompact.buffer.byteLength,
+          etag: 'etag-v13',
+          layoutGeneration: 1,
+          encoderVersion: encVer,
+          xcfUrl: '/api/v1/drawings/doc-v12-upgrade/layouts/lay-1/xcf',
+        },
+      ],
+    });
+    const client = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes('/api/v1/drawings/doc-v12-upgrade')) {
+          if (url.endsWith('/xcf')) {
+            xcfFetches += 1;
+            return new Response(hostedCompact.buffer.slice(0), { status: 200 });
+          }
+          pollCount += 1;
+          return new Response(JSON.stringify(makeDetail(13)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+    const mockCanvas = {
+      width: 800,
+      height: 600,
+      clientWidth: 800,
+      clientHeight: 600,
+      style: {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setPointerCapture: () => {},
+      releasePointerCapture: () => {},
+      getContext: () => ({
+        VERTEX_SHADER: 0x8b31,
+        FRAGMENT_SHADER: 0x8b30,
+        COMPILE_STATUS: 0x8b81,
+        LINK_STATUS: 0x8b82,
+        INVALID_INDEX: 0xffffffff,
+        MAX_SAMPLES: 0x8d57,
+        MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+        ARRAY_BUFFER: 0x8892,
+        UNIFORM_BUFFER: 0x8a11,
+        STATIC_DRAW: 0x88e4,
+        DYNAMIC_DRAW: 0x88e8,
+        FLOAT: 0x1406,
+        UNSIGNED_BYTE: 0x1401,
+        UNSIGNED_INT: 0x1405,
+        FRAMEBUFFER: 0x8d40,
+        READ_FRAMEBUFFER: 0x8ca8,
+        DRAW_FRAMEBUFFER: 0x8ca9,
+        RENDERBUFFER: 0x8d41,
+        RGBA8: 0x8058,
+        RGBA: 0x1908,
+        DEPTH24_STENCIL8: 0x88f0,
+        COLOR_ATTACHMENT0: 0x8ce0,
+        DEPTH_STENCIL_ATTACHMENT: 0x821a,
+        TEXTURE_2D: 0x0de1,
+        TEXTURE_2D_ARRAY: 0x8c1a,
+        TEXTURE0: 0x84c0,
+        UNPACK_ALIGNMENT: 0x0cf5,
+        TEXTURE_MIN_FILTER: 0x2801,
+        TEXTURE_MAG_FILTER: 0x2800,
+        TEXTURE_WRAP_S: 0x2802,
+        TEXTURE_WRAP_T: 0x2803,
+        LINEAR: 0x2601,
+        NEAREST: 0x2600,
+        CLAMP_TO_EDGE: 0x812f,
+        R8: 0x8229,
+        RED: 0x1903,
+        SCISSOR_TEST: 0x0c11,
+        STENCIL_TEST: 0x0b90,
+        DEPTH_TEST: 0x0b71,
+        BLEND: 0x0be2,
+        LEQUAL: 0x0203,
+        ALWAYS: 0x0207,
+        EQUAL: 0x0202,
+        KEEP: 0x1e00,
+        INVERT: 0x150a,
+        SRC_ALPHA: 0x0302,
+        ONE_MINUS_SRC_ALPHA: 0x0303,
+        ONE: 1,
+        POINTS: 0x0000,
+        LINES: 0x0001,
+        TRIANGLES: 0x0004,
+        TRIANGLE_FAN: 0x0006,
+        COLOR_BUFFER_BIT: 0x4000,
+        DEPTH_BUFFER_BIT: 0x0100,
+        STENCIL_BUFFER_BIT: 0x0400,
+        getParameter: (p: number) => (p === 0x8d57 ? 4 : p === 0x88ff ? 64 : 0),
+        createShader: () => ({}),
+        shaderSource: () => {},
+        compileShader: () => {},
+        getShaderParameter: () => true,
+        getShaderInfoLog: () => '',
+        deleteShader: () => {},
+        createProgram: () => ({}),
+        attachShader: () => {},
+        linkProgram: () => {},
+        getProgramParameter: () => true,
+        getProgramInfoLog: () => '',
+        deleteProgram: () => {},
+        getUniformBlockIndex: () => 0,
+        uniformBlockBinding: () => {},
+        getUniformLocation: (_p: unknown, name: string) => ({ name }),
+        createBuffer: () => ({}),
+        deleteBuffer: () => {},
+        bindBuffer: () => {},
+        bindBufferBase: () => {},
+        bufferData: () => {},
+        bufferSubData: () => {},
+        createVertexArray: () => ({}),
+        deleteVertexArray: () => {},
+        bindVertexArray: () => {},
+        enableVertexAttribArray: () => {},
+        vertexAttribPointer: () => {},
+        vertexAttribIPointer: () => {},
+        vertexAttribDivisor: () => {},
+        createFramebuffer: () => ({}),
+        deleteFramebuffer: () => {},
+        bindFramebuffer: () => {},
+        framebufferRenderbuffer: () => {},
+        createRenderbuffer: () => ({}),
+        deleteRenderbuffer: () => {},
+        bindRenderbuffer: () => {},
+        renderbufferStorageMultisample: () => {},
+        renderbufferStorage: () => {},
+        createTexture: () => ({}),
+        deleteTexture: () => {},
+        activeTexture: () => {},
+        bindTexture: () => {},
+        pixelStorei: () => {},
+        texParameteri: () => {},
+        texImage2D: () => {},
+        texSubImage2D: () => {},
+        texImage3D: () => {},
+        texSubImage3D: () => {},
+        viewport: () => {},
+        enable: () => {},
+        disable: () => {},
+        colorMask: () => {},
+        depthMask: () => {},
+        depthFunc: () => {},
+        stencilMask: () => {},
+        stencilFunc: () => {},
+        stencilOp: () => {},
+        clearColor: () => {},
+        clearDepth: () => {},
+        clearStencil: () => {},
+        clear: () => {},
+        scissor: () => {},
+        blendFuncSeparate: () => {},
+        useProgram: () => {},
+        uniformMatrix3fv: () => {},
+        uniform1i: () => {},
+        uniform1ui: () => {},
+        uniform1f: () => {},
+        uniform2f: () => {},
+        uniform4f: () => {},
+        drawArrays: () => {},
+        drawArraysInstanced: () => {},
+        blitFramebuffer: () => {},
+      }),
+    } as unknown as HTMLCanvasElement;
+
+    const viewer = new XCadViewer(mockCanvas, {
+      client,
+      disableWorker: true,
+      onLayoutMetadataRefreshed: (_detail, layout) => {
+        if (layout.encoderVersion !== undefined) refreshedVersions.push(layout.encoderVersion);
+      },
+    });
+    await viewer.loadSceneBuffer('doc-v12-upgrade:lay-1', hostedCompact.buffer.slice(0), {
+      docId: 'doc-v12-upgrade',
+      revId: 'rev-1',
+      layoutId: 'lay-1',
+      encoderVersion: 12,
+      client,
+    });
+    expect(viewer.getRenderer().getActiveScene()._hostEncoderVersion).toBe(12);
+
+    await new Promise((r) => setTimeout(r, 360));
+    expect(pollCount).toBe(1);
+    expect(xcfFetches).toBe(1);
+    expect(refreshedVersions).toEqual([13]);
+    expect(viewer.getRenderer().getActiveScene()._hostEncoderVersion).toBe(13);
+
+    viewer.dispose();
+    client.dispose();
   });
 });
