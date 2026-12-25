@@ -735,22 +735,24 @@ export class XCadSDK {
 
   async screenshot(opts?: CaptureViewerViewportOptions): Promise<CaptureViewportResult> {
     this._assertAlive();
-    const effectiveTheme: XCadBackgroundMode =
-      opts?.plotStyle === 'monochrome' ? 'light' : this._bgMode;
+    const resolveEffectiveTheme = (): XCadBackgroundMode =>
+      opts?.plotStyle === 'monochrome' || opts?.paperThemeOverride === 'light'
+        ? 'light'
+        : this._bgMode;
     const merged: CaptureViewerViewportOptions = {
       scope: 'current',
       ...opts,
       ...(opts?.drawMarkups === undefined
         ? {
             drawMarkups: (ctx, _w, _h, capCam) => {
-              this._annEngine.renderForCapture(ctx, capCam, effectiveTheme);
+              this._annEngine.renderForCapture(ctx, capCam, resolveEffectiveTheme());
             },
           }
         : {}),
       ...(opts?.drawMeasurements === undefined
         ? {
             drawMeasurements: (ctx, w, h, capCam) => {
-              this._drawMeasurementsForCapture(ctx, w, h, capCam, effectiveTheme);
+              this._drawMeasurementsForCapture(ctx, w, h, capCam, resolveEffectiveTheme());
             },
           }
         : {}),
@@ -1383,6 +1385,10 @@ export class XCadSDK {
               ? { x: (points[0]!.x + points[1]!.x) * 0.5, y: (points[0]!.y + points[1]!.y) * 0.5 }
               : points[points.length === 3 ? 0 : points.length - 1]!;
       const s = project(anchor.x, anchor.y);
+      if (isCapture && (s.x < 0 || s.x > width || s.y < 0 || s.y > height)) {
+        ctx.restore();
+        return;
+      }
       const sp = label.indexOf(' ');
       const kindTxt = sp > 0 ? label.slice(0, sp) : '';
       const valTxt = sp > 0 ? label.slice(sp + 1) : label;

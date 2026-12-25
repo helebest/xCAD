@@ -1513,9 +1513,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       if (!drag._moved) return;
       this._suppressNextClick = true;
       const [world] = this._eventToWorldAndScreen(ev, !drag._free);
+      const minDragDist = 1e-12 / Math.max(1, this._scale());
       if (!drag._free && this._activeTool === 'rev-cloud-leader') {
         const startPt = drag._pts[0]!;
-        if (dist2d(startPt, world) > 1e-6) {
+        if (dist2d(startPt, world) > minDragDist) {
           this._draftPoints = [startPt, world];
           this._draftCursor = world;
           this._emitHint('rev-cloud-leader:stage2');
@@ -1528,7 +1529,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       if (!drag._free && isTwoPointDragKind(this._activeTool)) {
         const startPt = drag._pts[0]!;
         this._draftCursor = null;
-        if (dist2d(startPt, world) > 1e-6) {
+        if (dist2d(startPt, world) > minDragDist) {
           this._createEnvelopeAndEmit(
             this._activeTool!,
             this._buildParams(this._activeTool!, [startPt, world]),
@@ -1668,6 +1669,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       });
       return;
     }
+
+    if (isPolyKind(kind) && ev.detail >= 2) return;
 
     if (!this._draftPoints.length) {
       this._draftPoints = [world];

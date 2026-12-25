@@ -2099,6 +2099,9 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       env.canvas.dispatchEvent('click', { clientX: p1.x + 4, clientY: p1.y - 3, detail: 1 });
       expect(events.length).toBe(beforeCloud + 1);
       expect(events[beforeCloud]!.data.content.kind).toBe('rev-cloud-poly');
+      // Trailing detail=2 click from double-clicking start vertex must NOT start a stray 1-point draft
+      env.canvas.dispatchEvent('click', { clientX: p1.x + 4, clientY: p1.y - 3, detail: 2 });
+      expect(env.sdk.annotations._getLastDraftPoint()).toBeNull();
     } finally {
       env.cleanup();
     }

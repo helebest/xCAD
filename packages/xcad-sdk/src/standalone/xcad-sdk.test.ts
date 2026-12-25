@@ -2475,13 +2475,35 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
       expect(res._scratch.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
     }
 
-    // Monochrome plotStyle resolves light-mode high-contrast palette
+    // Monochrome & paperThemeOverride='light' both resolve light-mode high-contrast palette
     const monoRes = (await sdk.screenshot({ plotStyle: 'monochrome' })) as unknown as {
       _scratch: MiniEl;
     };
     expect(monoRes._scratch.drawOps.some((o) => o.op === 'stroke' && o.strokeStyle === '#dc2626')).toBe(
       true,
     );
+    const paperLightRes = (await sdk.screenshot({ paperThemeOverride: 'light' })) as unknown as {
+      _scratch: MiniEl;
+    };
+    expect(
+      paperLightRes._scratch.drawOps.some((o) => o.op === 'stroke' && o.strokeStyle === '#dc2626'),
+    ).toBe(true);
+
+    // Off-window measurement labels are excluded during capture (never clamped onto image edge)
+    capSpy.mockImplementationOnce(async (opts = {}) => {
+      const scratch = doc.createElement('canvas');
+      const ctx2d = scratch.getContext('2d') as unknown as CanvasRenderingContext2D;
+      const offscreenCam = {
+        scale: 4,
+        worldToScreen: (wx: number, wy: number): [number, number] => [wx * 4 + 2000, 400 - wy * 4],
+      } as never;
+      if (opts.includeMeasurements !== false) opts.drawMeasurements?.(ctx2d, 800, 600, offscreenCam);
+      return { blob: new Blob(), width: 800, height: 600, watermarkApplied: false, _scratch: scratch } as never;
+    });
+    const offWinRes = (await sdk.screenshot({ scope: 'window', windowBboxWcs: [0, 0, 10, 10] })) as unknown as {
+      _scratch: MiniEl;
+    };
+    expect(offWinRes._scratch.drawnTexts).toHaveLength(0);
 
     // Caller-provided custom callbacks are preserved without being overwritten
     const customMarkups = vi.fn();
