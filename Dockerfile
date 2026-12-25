@@ -100,8 +100,11 @@ RUN pnpm build:wasm \
 
 # ---------------------------------------------------------------------------
 # Stage 2: Native target architecture xcad-server Rust release builder
+# Uses AlmaLinux 8 (glibc 2.28 + gcc-toolset-13) so exported bare-metal Linux
+# binaries run on RHEL/Rocky/AlmaLinux 8+, Kylin V10, UOS, openEuler 20.03+,
+# Debian 10+, and Ubuntu 20.04+ without GLIBC_2.29+ symbol dependencies.
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim AS server-builder
+FROM almalinux:8 AS server-builder
 
 ARG RUST_VERSION=1.100.0
 ARG XCAD_GIT_SHA=unknown
@@ -109,11 +112,17 @@ ARG XCAD_GIT_SHA=unknown
 ENV XCAD_GIT_SHA=${XCAD_GIT_SHA} \
     CARGO_HOME=/root/.cargo \
     RUSTUP_HOME=/root/.rustup \
-    PATH="/root/.cargo/bin:${PATH}"
+    CC=/opt/rh/gcc-toolset-13/root/usr/bin/gcc \
+    CXX=/opt/rh/gcc-toolset-13/root/usr/bin/g++ \
+    AR=/opt/rh/gcc-toolset-13/root/usr/bin/ar \
+    PATH="/opt/rh/gcc-toolset-13/root/usr/bin:/root/.cargo/bin:${PATH}"
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates build-essential cmake pkg-config \
-    && rm -rf /var/lib/apt/lists/*
+RUN dnf install -y --setopt=install_weak_deps=False \
+      ca-certificates curl cmake make perl pkgconf-pkg-config gcc \
+      gcc-toolset-13-gcc gcc-toolset-13-gcc-c++ gcc-toolset-13-binutils \
+    && ln -sf /opt/rh/gcc-toolset-13/root/usr/bin/gcc /opt/rh/gcc-toolset-13/root/usr/bin/cc \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
 
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
@@ -128,6 +137,13 @@ RUN cargo build --release --locked -p xcad-server \
     && mkdir -p /out \
     && cp target/release/xcad-server /out/xcad-server \
     && chmod 0755 /out/xcad-server
+
+# ---------------------------------------------------------------------------
+# Stage 2a: Server-only binary export stage (avoids duplicate web-wasm builds)
+# ---------------------------------------------------------------------------
+FROM scratch AS server-binary-export
+
+COPY --from=server-builder /out/xcad-server /xcad-server
 
 # ---------------------------------------------------------------------------
 # Stage 2b: Binary & web-dist export stage for cross-OS local release builds

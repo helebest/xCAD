@@ -572,6 +572,34 @@ jobs:
             curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
           )
 
+          # Verify bare-metal Linux binary runs natively inside genuine glibc 2.28 (AlmaLinux 8)
+          docker run --rm -v "${PKG_DIR}:/opt/xcad:ro" almalinux:8 bash -euo pipefail -c '
+            ldd --version | head -n1
+            /opt/xcad/xcad-server --version
+            mkdir -p /tmp/xcad-el8-data
+            XCAD_ADDR="127.0.0.1:18093" \
+            XCAD_AUTH_MODE="open" \
+            XCAD_ALLOW_INSECURE_OPEN="1" \
+            XCAD_DATA_DIR="/tmp/xcad-el8-data" \
+            /opt/xcad/xcad-server >/tmp/xcad-el8.log 2>&1 &
+            PID=$!
+            trap "kill -TERM ${PID} 2>/dev/null || true; wait ${PID} 2>/dev/null || true" EXIT
+            READY=0
+            for _ in $(seq 1 40); do
+              if XCAD_ADDR="127.0.0.1:18093" /opt/xcad/xcad-server --healthcheck; then
+                READY=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [ "${READY}" -ne 1 ]; then
+              cat /tmp/xcad-el8.log >&2
+              exit 1
+            fi
+            curl -fsS http://127.0.0.1:18093/ >/dev/null
+            curl -fsS http://127.0.0.1:18093/statics/XCadSDK.js >/dev/null
+          '
+
           # Verify all 4 (2x2: Host/Docker x xcad-server/mock-host) real container + DWG conversion & .xcf stream topologies
           node scripts/verify-docker-4way-matrix.mjs \
             --xcad-image xcad:ci-smoke \

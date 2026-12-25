@@ -38,7 +38,7 @@ import type {
   XCadTipsApi,
 } from './types.js';
 
-export const STANDALONE_SDK_VERSION = '0.1.0';
+export const STANDALONE_SDK_VERSION = '0.1.1';
 
 function resolveContainer(options: XCadSdkOptions): HTMLElement {
   if (options.container && typeof options.container !== 'string') return options.container;

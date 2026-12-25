@@ -131,13 +131,17 @@ jobs:
           cargo fetch --locked
           node scripts/check-licenses.mjs
 
+      - name: Set up Docker Buildx for glibc 2.28 Linux binary & offline Docker bundle
+        if: matrix.docker_arch != ''
+        uses: docker/setup-buildx-action@v3
+
       - name: Package native host release bundle (${{ matrix.target }})
         shell: bash
         env:
           XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
         run: node scripts/package-release.mjs --target host --require-tag
 
-      - name: Smoke-test detached Linux release archive
+      - name: Smoke-test detached Linux release archive (Ubuntu host + AlmaLinux 8 glibc 2.28)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -179,6 +183,35 @@ jobs:
             curl -fsS http://127.0.0.1:18091/ >/dev/null
             curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
           )
+
+          # Verify bare-metal binary runs natively inside genuine glibc 2.28 (AlmaLinux 8)
+          docker run --rm -v "${PKG_DIR}:/opt/xcad:ro" almalinux:8 bash -euo pipefail -c '
+            ldd --version | head -n1
+            /opt/xcad/xcad-server --version
+            mkdir -p /tmp/xcad-el8-data
+            XCAD_ADDR="127.0.0.1:18093" \
+            XCAD_AUTH_MODE="open" \
+            XCAD_ALLOW_INSECURE_OPEN="1" \
+            XCAD_DATA_DIR="/tmp/xcad-el8-data" \
+            /opt/xcad/xcad-server >/tmp/xcad-el8.log 2>&1 &
+            PID=$!
+            trap "kill -TERM ${PID} 2>/dev/null || true; wait ${PID} 2>/dev/null || true" EXIT
+            READY=0
+            for _ in $(seq 1 40); do
+              if XCAD_ADDR="127.0.0.1:18093" /opt/xcad/xcad-server --healthcheck; then
+                READY=1
+                break
+              fi
+              sleep 0.5
+            done
+            if [ "${READY}" -ne 1 ]; then
+              cat /tmp/xcad-el8.log >&2
+              exit 1
+            fi
+            curl -fsS http://127.0.0.1:18093/ >/dev/null
+            curl -fsS http://127.0.0.1:18093/statics/XCadSDK.js >/dev/null
+          '
+
           rm -rf "${SMOKE_ROOT}"
 
       - name: Smoke-test detached Windows release archive
@@ -223,10 +256,6 @@ jobs:
             Remove-Item Env:XCAD_ADDR, Env:XCAD_AUTH_MODE, Env:XCAD_ALLOW_INSECURE_OPEN, Env:XCAD_DATA_DIR -ErrorAction SilentlyContinue
             Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue
           }
-
-      - name: Set up Docker Buildx for air-gapped offline Docker bundle
-        if: matrix.docker_arch != ''
-        uses: docker/setup-buildx-action@v3
 
       - name: Package air-gapped offline Docker bundle (${{ matrix.docker_arch }})
         if: matrix.docker_arch != ''
@@ -316,8 +345,8 @@ jobs:
               "",
               "| Asset | Platform / Format | Description |",
               "| :--- | :--- | :--- |",
-              `| \`xcad-${tag}-linux-x86_64.tar.gz\` | Linux \`x86_64\` | Self-contained All-in-One server binary, precompressed \`@xcad/web\`, \`XCadSDK.js\`, open fonts/patterns, and \`systemd\` scripts |`,
-              `| \`xcad-${tag}-linux-arm64.tar.gz\` | Linux \`arm64\` | Self-contained All-in-One server binary & web assets for ARM64 Linux servers |`,
+              `| \`xcad-${tag}-linux-x86_64.tar.gz\` | Linux \`x86_64\` (\`glibc >= 2.28\`) | Self-contained All-in-One server binary (RHEL/Rocky/Alma 8+, Kylin V10, UOS, openEuler 20.03+, Debian 10+, Ubuntu 20.04+), precompressed \`@xcad/web\`, \`XCadSDK.js\`, open fonts/patterns, and \`systemd\` scripts |`,
+              `| \`xcad-${tag}-linux-arm64.tar.gz\` | Linux \`arm64\` (\`glibc >= 2.28\`) | Self-contained All-in-One server binary (\`glibc >= 2.28\`) & web assets for ARM64 Linux servers |`,
               `| \`xcad-${tag}-windows-x86_64.zip\` | Windows Server \`x86_64\` | Self-contained \`xcad-server.exe\`, web assets, and scheduled-task service scripts |`,
               `| \`xcad-docker-${tag}-amd64.tar.gz\` | Docker Offline (\`linux/amd64\`) | Air-gapped non-root (\`uid=10001\`) image archive + \`docker-compose.yml\` + one-click \`deploy.sh\` / \`deploy.ps1\` |`,
               `| \`xcad-docker-${tag}-arm64.tar.gz\` | Docker Offline (\`linux/arm64\`) | Air-gapped non-root (\`uid=10001\`) ARM64 image archive + \`docker-compose.yml\` + one-click deploy scripts |`,

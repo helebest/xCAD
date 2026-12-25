@@ -215,7 +215,9 @@ Get-FileHash .\xcad-v0.1.0-windows-x86_64.zip -Algorithm SHA256
 
 ## 3. 方式一：正式发行包远程服务器部署（Linux & Windows Server）
 
-### 3.1 Linux 部署（`x86_64` / `arm64` `.tar.gz`）
+### 3.1 Linux 部署（`x86_64` / `arm64` `.tar.gz`，兼容 `glibc >= 2.28`）
+
+> **操作系统兼容基线**：Linux 裸机正式发行包（`x86_64` 与 `arm64`）统一基于 `glibc 2.28` 基线构建并通过 ELF `GLIBC <= 2.28` 符号门禁校验，仅链接标准 C 基础库（`libc` / `libm` / `libpthread` / `libdl` / `libgcc_s`），原生兼容 CentOS / RHEL / Rocky / AlmaLinux 8+、银河麒麟 Kylin V10、统信 UOS 20、openEuler 20.03+、Debian 10+ 及 Ubuntu 20.04 / 22.04 / 24.04+。
 
 #### 步骤 1：解压至 `/opt/xcad` 并校验版本
 

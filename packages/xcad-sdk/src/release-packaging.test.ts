@@ -200,6 +200,40 @@ describe('bump-version.mjs version & Git tag governance', () => {
     expect(parity.ok).toBe(true);
     expect(parity.version).toMatch(/^\d+\.\d+\.\d+/);
   });
+
+  it('synchronizes and checks SDK_VERSION and STANDALONE_SDK_VERSION constants when SDK TypeScript sources exist', async () => {
+    const mod = await import(pathToFileURL(path.join(REPO_ROOT, 'scripts', 'bump-version.mjs')).href);
+    const root = createMockWorkspace('0.1.0');
+    const sdkSrc = path.join(root, 'packages', 'xcad-sdk', 'src');
+    const standaloneSrc = path.join(sdkSrc, 'standalone');
+    fs.mkdirSync(standaloneSrc, { recursive: true });
+    fs.writeFileSync(path.join(sdkSrc, 'index.ts'), "export const SDK_VERSION = '0.1.0';\n", 'utf8');
+    fs.writeFileSync(
+      path.join(standaloneSrc, 'xcad-sdk.ts'),
+      "export const STANDALONE_SDK_VERSION = '0.1.0';\n",
+      'utf8',
+    );
+
+    const res = mod.bumpWorkspaceVersions(root, '0.1.1');
+    expect(res.version).toBe('0.1.1');
+    expect(fs.readFileSync(path.join(sdkSrc, 'index.ts'), 'utf8')).toContain("SDK_VERSION = '0.1.1'");
+    expect(fs.readFileSync(path.join(standaloneSrc, 'xcad-sdk.ts'), 'utf8')).toContain(
+      "STANDALONE_SDK_VERSION = '0.1.1'",
+    );
+
+    const aligned = mod.verifyVersionParity(root, { gitTag: 'v0.1.1', isDirty: false, requireTag: true });
+    expect(aligned.ok).toBe(true);
+
+    // Drift in STANDALONE_SDK_VERSION must fail parity check
+    fs.writeFileSync(
+      path.join(standaloneSrc, 'xcad-sdk.ts'),
+      "export const STANDALONE_SDK_VERSION = '0.1.0';\n",
+      'utf8',
+    );
+    const drifted = mod.verifyVersionParity(root, { gitTag: 'v0.1.1', isDirty: false, requireTag: false });
+    expect(drifted.ok).toBe(false);
+    expect(drifted.errors.some((e: string) => e.includes('STANDALONE_SDK_VERSION'))).toBe(true);
+  });
 });
 
 interface TarEntrySummary {
@@ -748,4 +782,267 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(ciYml).toContain('/tmp/xcad-pkg-smoke');
   });
 });
+
+function buildSyntheticElf64({
+  machine = 62, // 62 = EM_X86_64, 183 = EM_AARCH64
+  needed = ['libc.so.6', 'libm.so.6', 'libgcc_s.so.1'],
+  glibcVersions = ['GLIBC_2.2.5', 'GLIBC_2.17', 'GLIBC_2.28'],
+  runpath = null as string | null,
+}: {
+  machine?: number;
+  needed?: string[];
+  glibcVersions?: string[];
+  runpath?: string | null;
+} = {}): Buffer {
+  // Build .dynstr table
+  const strOffsets = new Map<string, number>();
+  const strChunks: Buffer[] = [Buffer.from([0])];
+  let strCursor = 1;
+  const intern = (s: string): number => {
+    const existing = strOffsets.get(s);
+    if (existing !== undefined) return existing;
+    const buf = Buffer.from(`${s}\0`, 'utf8');
+    const off = strCursor;
+    strOffsets.set(s, off);
+    strChunks.push(buf);
+    strCursor += buf.length;
+    return off;
+  };
+
+  for (const lib of needed) intern(lib);
+  intern('libc.so.6');
+  for (const ver of glibcVersions) intern(ver);
+  if (runpath) intern(runpath);
+  const dynstr = Buffer.concat(strChunks);
+
+  // Build .dynamic section (Elf64_Dyn: i64 d_tag, u64 d_val)
+  const dynEntries: Array<[bigint, bigint]> = [];
+  for (const lib of needed) {
+    dynEntries.push([1n, BigInt(intern(lib))]); // DT_NEEDED = 1
+  }
+  if (runpath) {
+    dynEntries.push([29n, BigInt(intern(runpath))]); // DT_RUNPATH = 29
+  }
+  dynEntries.push([0n, 0n]); // DT_NULL = 0
+  const dynamic = Buffer.alloc(dynEntries.length * 16, 0);
+  dynEntries.forEach(([tag, val], idx) => {
+    dynamic.writeBigInt64LE(tag, idx * 16);
+    dynamic.writeBigUInt64LE(val, idx * 16 + 8);
+  });
+
+  // Build .gnu.version_r (1 Elf64_Verneed + N Elf64_Vernaux)
+  const verneed = Buffer.alloc(glibcVersions.length > 0 ? 16 + glibcVersions.length * 16 : 0, 0);
+  if (glibcVersions.length > 0) {
+    verneed.writeUInt16LE(1, 0); // vn_version = 1
+    verneed.writeUInt16LE(glibcVersions.length, 2); // vn_cnt
+    verneed.writeUInt32LE(intern('libc.so.6'), 4); // vn_file
+    verneed.writeUInt32LE(16, 8); // vn_aux -> immediately follows Verneed
+    verneed.writeUInt32LE(0, 12); // vn_next = 0
+    glibcVersions.forEach((ver, i) => {
+      const auxOff = 16 + i * 16;
+      verneed.writeUInt32LE(0, auxOff); // vna_hash
+      verneed.writeUInt16LE(0, auxOff + 4); // vna_flags
+      verneed.writeUInt16LE(i + 2, auxOff + 6); // vna_other
+      verneed.writeUInt32LE(intern(ver), auxOff + 8); // vna_name
+      verneed.writeUInt32LE(i + 1 < glibcVersions.length ? 16 : 0, auxOff + 12); // vna_next
+    });
+  }
+
+  // Build .shstrtab
+  const shNames = ['', '.dynstr', '.dynamic', '.gnu.version_r', '.shstrtab'];
+  const shNameOffs = new Map<string, number>();
+  const shChunks: Buffer[] = [];
+  let shCur = 0;
+  for (const n of shNames) {
+    shNameOffs.set(n, shCur);
+    const b = Buffer.from(`${n}\0`, 'ascii');
+    shChunks.push(b);
+    shCur += b.length;
+  }
+  const shstrtab = Buffer.concat(shChunks);
+
+  const align8 = (n: number) => (n + 7) & ~7;
+  const ehdrSize = 64;
+  const dynstrOff = align8(ehdrSize);
+  const dynamicOff = align8(dynstrOff + dynstr.length);
+  const verneedOff = align8(dynamicOff + dynamic.length);
+  const shstrOff = align8(verneedOff + verneed.length);
+  const shdrOff = align8(shstrOff + shstrtab.length);
+  const shCount = 5;
+  const totalSize = shdrOff + shCount * 64;
+
+  const out = Buffer.alloc(totalSize, 0);
+  // ELF64 little-endian header
+  out.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  out.writeUInt16LE(3, 16); // ET_DYN (PIE executable)
+  out.writeUInt16LE(machine, 18);
+  out.writeUInt32LE(1, 20); // EV_CURRENT
+  out.writeBigUInt64LE(BigInt(shdrOff), 40); // e_shoff
+  out.writeUInt16LE(64, 52); // e_ehsize
+  out.writeUInt16LE(64, 58); // e_shentsize
+  out.writeUInt16LE(shCount, 60); // e_shnum
+  out.writeUInt16LE(4, 62); // e_shstrndx
+
+  dynstr.copy(out, dynstrOff);
+  dynamic.copy(out, dynamicOff);
+  if (verneed.length > 0) verneed.copy(out, verneedOff);
+  shstrtab.copy(out, shstrOff);
+
+  const writeShdr = (
+    idx: number,
+    name: string,
+    shType: number,
+    offset: number,
+    size: number,
+    link = 0,
+  ) => {
+    const base = shdrOff + idx * 64;
+    out.writeUInt32LE(shNameOffs.get(name) ?? 0, base);
+    out.writeUInt32LE(shType, base + 4);
+    out.writeBigUInt64LE(BigInt(offset), base + 24);
+    out.writeBigUInt64LE(BigInt(size), base + 32);
+    out.writeUInt32LE(link, base + 40);
+  };
+
+  writeShdr(0, '', 0, 0, 0); // SHT_NULL
+  writeShdr(1, '.dynstr', 3, dynstrOff, dynstr.length); // SHT_STRTAB = 3
+  writeShdr(2, '.dynamic', 6, dynamicOff, dynamic.length, 1); // SHT_DYNAMIC = 6, link -> .dynstr
+  writeShdr(3, '.gnu.version_r', 0x6ffffffe, verneedOff, verneed.length, 1); // SHT_GNU_verneed
+  writeShdr(4, '.shstrtab', 3, shstrOff, shstrtab.length);
+
+  return out;
+}
+
+describe('Linux bare-metal ELF64 GLIBC <= 2.28 ceiling and Docker baseline routing', () => {
+  it('accepts ELF64 x86_64/aarch64 binaries with GLIBC <= 2.28 and rejects GLIBC_2.38+, non-base .so, or toolchain RUNPATH', async () => {
+    const mod = await import(pathToFileURL(path.join(REPO_ROOT, 'scripts', 'package-release.mjs')).href);
+
+    const okX64 = buildSyntheticElf64({
+      machine: 62,
+      needed: ['libpthread.so.0', 'libdl.so.2', 'libm.so.6', 'libgcc_s.so.1', 'libc.so.6', 'ld-linux-x86-64.so.2'],
+      glibcVersions: ['GLIBC_2.2.5', 'GLIBC_2.14', 'GLIBC_2.17', 'GLIBC_2.28'],
+    });
+    const resX64 = mod.verifyLinuxElfGlibcCeiling(okX64, { target: 'linux-x64' });
+    expect(resX64.ok).toBe(true);
+    expect(resX64.maxGlibc).toBe('2.28');
+    expect(resX64.errors).toEqual([]);
+
+    const okArm64 = buildSyntheticElf64({
+      machine: 183,
+      needed: ['libm.so.6', 'libgcc_s.so.1', 'libc.so.6', 'ld-linux-aarch64.so.1'],
+      glibcVersions: ['GLIBC_2.17', 'GLIBC_2.28'],
+    });
+    const resArm64 = mod.verifyLinuxElfGlibcCeiling(okArm64, { target: 'linux-arm64' });
+    expect(resArm64.ok).toBe(true);
+    expect(resArm64.maxGlibc).toBe('2.28');
+
+    // Ubuntu 24.04 GLIBC_2.38 / GLIBC_2.39 leak MUST be rejected
+    const leakedGlibc238 = buildSyntheticElf64({
+      machine: 62,
+      glibcVersions: ['GLIBC_2.17', 'GLIBC_2.28', 'GLIBC_2.34', 'GLIBC_2.38'],
+    });
+    const badGlibc = mod.verifyLinuxElfGlibcCeiling(leakedGlibc238, { target: 'linux-x64' });
+    expect(badGlibc.ok).toBe(false);
+    expect(badGlibc.maxGlibc).toBe('2.38');
+    expect(badGlibc.errors.some((e: string) => e.includes('GLIBC_2.38') && e.includes('2.28'))).toBe(true);
+
+    // Architecture mismatch (aarch64 ELF packaged into linux-x64) MUST be rejected
+    const wrongArch = mod.verifyLinuxElfGlibcCeiling(okArm64, { target: 'linux-x64' });
+    expect(wrongArch.ok).toBe(false);
+    expect(wrongArch.errors.some((e: string) => /machine|arch/i.test(e))).toBe(true);
+
+    // Non-base dynamic .so (e.g. libssl.so.3) MUST be rejected
+    const leakedLibssl = buildSyntheticElf64({
+      needed: ['libssl.so.3', 'libc.so.6'],
+      glibcVersions: ['GLIBC_2.28'],
+    });
+    const badSo = mod.verifyLinuxElfGlibcCeiling(leakedLibssl, { target: 'linux-x64' });
+    expect(badSo.ok).toBe(false);
+    expect(badSo.errors.some((e: string) => e.includes('libssl.so.3'))).toBe(true);
+
+    // Leaked build-container RUNPATH (/opt/rh/gcc-toolset-13/...) MUST be rejected
+    const leakedRunpath = buildSyntheticElf64({
+      glibcVersions: ['GLIBC_2.28'],
+      runpath: '/opt/rh/gcc-toolset-13/root/usr/lib64',
+    });
+    const badRpath = mod.verifyLinuxElfGlibcCeiling(leakedRunpath, { target: 'linux-x64' });
+    expect(badRpath.ok).toBe(false);
+    expect(badRpath.errors.some((e: string) => /rpath|runpath/i.test(e))).toBe(true);
+  });
+
+  it('routes Linux packaging on newer-glibc hosts (e.g. Ubuntu 24.04 glibc 2.39) through the glibc 2.28 Docker builder', async () => {
+    const mod = await import(pathToFileURL(path.join(REPO_ROOT, 'scripts', 'package-release.mjs')).href);
+
+    expect(mod.parseGlibcVersionOutput('ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39\n')).toEqual({
+      major: 2,
+      minor: 39,
+    });
+    expect(mod.parseGlibcVersionOutput('ldd (GNU libc) 2.28\n')).toEqual({
+      major: 2,
+      minor: 28,
+    });
+
+    // Ubuntu 24.04 x64 / arm64 runner -> MUST route through Docker glibc 2.28 builder!
+    expect(
+      mod.resolveLinuxBuildStrategy({
+        target: 'linux-x64',
+        hostTarget: 'linux-x64',
+        hostGlibc: { major: 2, minor: 39 },
+        hasDocker: true,
+      }),
+    ).toBe('docker');
+    expect(
+      mod.resolveLinuxBuildStrategy({
+        target: 'linux-arm64',
+        hostTarget: 'linux-arm64',
+        hostGlibc: { major: 2, minor: 39 },
+        hasDocker: true,
+      }),
+    ).toBe('docker');
+
+    // Native AlmaLinux 8 / RHEL 8 / Kylin V10 host (glibc 2.28) without Docker -> can build natively on host
+    expect(
+      mod.resolveLinuxBuildStrategy({
+        target: 'linux-x64',
+        hostTarget: 'linux-x64',
+        hostGlibc: { major: 2, minor: 28 },
+        hasDocker: false,
+      }),
+    ).toBe('host');
+
+    // Newer-glibc host without Docker -> throws clear error rather than silently shipping GLIBC_2.38+
+    expect(() =>
+      mod.resolveLinuxBuildStrategy({
+        target: 'linux-x64',
+        hostTarget: 'linux-x64',
+        hostGlibc: { major: 2, minor: 39 },
+        hasDocker: false,
+      }),
+    ).toThrow(/glibc.*2\.28|docker/i);
+  });
+
+  it('wires almalinux:8 glibc 2.28 server-builder in Dockerfile and enforces almalinux:8 runtime smoke in CI and release workflows', () => {
+    const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
+    const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+    const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8');
+
+    expect(dockerfile).toContain('FROM almalinux:8 AS server-builder');
+    expect(dockerfile).toContain('gcc-toolset-13');
+    expect(dockerfile).toContain('FROM scratch AS server-binary-export');
+    expect(dockerfile).toContain('FROM scratch AS binary-export');
+    expect(dockerfile).toContain('FROM debian:bookworm-slim AS runtime');
+
+    // release.yml must set up Docker Buildx BEFORE package-release.mjs so Ubuntu 24.04 runners export from almalinux:8
+    const buildxIdx = releaseYml.indexOf('docker/setup-buildx-action@v3');
+    const pkgRelIdx = releaseYml.indexOf('node scripts/package-release.mjs --target host --require-tag');
+    expect(buildxIdx).toBeGreaterThan(-1);
+    expect(pkgRelIdx).toBeGreaterThan(-1);
+    expect(buildxIdx).toBeLessThan(pkgRelIdx);
+
+    // Both ci.yml and release.yml must smoke-test the packaged bare-metal Linux binary inside almalinux:8 (glibc 2.28)
+    expect(ciYml).toContain('almalinux:8');
+    expect(releaseYml).toContain('almalinux:8');
+  });
+});
+
 

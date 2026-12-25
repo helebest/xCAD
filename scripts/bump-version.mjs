@@ -19,6 +19,31 @@ export const WORKSPACE_RUST_CRATES = [
   'xcad-server',
 ];
 
+export const SDK_TS_VERSION_CONSTANTS = [
+  {
+    relPath: 'packages/xcad-sdk/src/index.ts',
+    constName: 'SDK_VERSION',
+  },
+  {
+    relPath: 'packages/xcad-sdk/src/standalone/xcad-sdk.ts',
+    constName: 'STANDALONE_SDK_VERSION',
+  },
+];
+
+function parseTsExportedVersionConstant(tsText, constName) {
+  const re = new RegExp(`export\\s+const\\s+${constName}\\s*=\\s*['"]([^'"]+)['"]`);
+  const m = re.exec(tsText);
+  return m ? m[1] : null;
+}
+
+function replaceTsExportedVersionConstant(tsText, constName, nextSemVer) {
+  const re = new RegExp(`(export\\s+const\\s+${constName}\\s*=\\s*['"])([^'"]+)(['"])`);
+  if (!re.test(tsText)) {
+    throw new Error(`Could not locate export const ${constName} in TypeScript source`);
+  }
+  return tsText.replace(re, `$1${nextSemVer}$3`);
+}
+
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
@@ -135,11 +160,23 @@ export function readWorkspaceVersions(rootDir) {
     workspacePackages[rel] = typeof parsed.version === 'string' ? parsed.version : null;
   }
 
+  const tsVersionConstants = {};
+  for (const spec of SDK_TS_VERSION_CONSTANTS) {
+    const absPath = path.join(rootDir, spec.relPath);
+    if (fs.existsSync(absPath)) {
+      tsVersionConstants[`${spec.relPath} (${spec.constName})`] = parseTsExportedVersionConstant(
+        fs.readFileSync(absPath, 'utf8'),
+        spec.constName,
+      );
+    }
+  }
+
   return {
     cargoToml,
     cargoLockMembers,
     rootPackageJson,
     workspacePackages,
+    tsVersionConstants,
   };
 }
 
@@ -235,6 +272,10 @@ export function verifyVersionParity(
     checkEntry(rel, ver);
   }
 
+  for (const [label, ver] of Object.entries(snapshot.tsVersionConstants ?? {})) {
+    checkEntry(label, ver);
+  }
+
   const expectedTag = canonical ? `v${canonical}` : null;
   if (gitTag) {
     if (expectedTag && gitTag !== expectedTag) {
@@ -300,6 +341,22 @@ export function bumpWorkspaceVersions(rootDir, nextSemVer) {
     pendingWrites.push(prepareJsonVersionUpdate(path.join(rootDir, rel), nextSemVer));
   }
 
+  const updatedTsFiles = [];
+  for (const spec of SDK_TS_VERSION_CONSTANTS) {
+    const absPath = path.join(rootDir, spec.relPath);
+    if (fs.existsSync(absPath)) {
+      pendingWrites.push({
+        filePath: absPath,
+        content: replaceTsExportedVersionConstant(
+          fs.readFileSync(absPath, 'utf8'),
+          spec.constName,
+          nextSemVer,
+        ),
+      });
+      updatedTsFiles.push(spec.relPath);
+    }
+  }
+
   for (const item of pendingWrites) {
     fs.writeFileSync(item.filePath, item.content, 'utf8');
   }
@@ -311,6 +368,7 @@ export function bumpWorkspaceVersions(rootDir, nextSemVer) {
       ...(hasCargoLock ? ['Cargo.lock'] : []),
       'package.json',
       ...pkgFiles,
+      ...updatedTsFiles,
     ],
     updatedCrates,
   };
