@@ -112,11 +112,14 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
       await page.screenshot({ path: screenshotPath, fullPage: false });
     }
 
-    // Open ContextMenu while LayerPanel is open -> first Escape closes ONLY ContextMenu (LayerPanel stays open!)
+    // Open ContextMenu while LayerPanel is open -> renders 2-item 测量/批注 menu; first Escape closes ONLY ContextMenu (LayerPanel stays open!)
     // and focus never lands on an aria-hidden="true" element.
     await page.getByTestId('cad-canvas').click({ button: 'right', position: { x: 260, y: 240 } });
     const ctxMenu = page.getByTestId('canvas-context-menu');
     await expect(ctxMenu).toBeVisible();
+    await expect(ctxMenu.getByTestId('ctx-measure')).toBeVisible();
+    await expect(ctxMenu.getByTestId('ctx-markup')).toBeVisible();
+    await expect(ctxMenu.getByTestId('ctx-fit')).toHaveCount(0);
 
     await page.keyboard.press('Escape');
     await expect(ctxMenu).toHaveCount(0);

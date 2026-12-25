@@ -9,6 +9,7 @@ import { solveThreePointDirectedArc } from '../measurement.js';
 import type { SnapKindName, SnapQueryResult, ViewerSceneSummary } from '../types.js';
 import { computeUcsIconGeometry } from '../ucs-icon.js';
 import { XCadViewer } from '../viewer.js';
+import { clamp, createCapsuleBtn, positionCapsuleEl } from './annotation-popovers.js';
 import {
   XCadAnnotationsEngine,
   applyMarkupThemeVars,
@@ -17,7 +18,6 @@ import {
   markActiveSdkStage,
 } from './annotations-engine.js';
 import { XCadSdkHud, createDomEl } from './hud.js';
-import { createRemixIconSvg } from './icons.js';
 import { getSdkStrings, type XCadSdkStrings } from './i18n.js';
 import { ensureSdkStylesInjected } from './styles.js';
 import { XCadSdkTips } from './tips.js';
@@ -131,7 +131,6 @@ function sampleAnalyticArcWorld(
   return out;
 }
 
-const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(Math.max(lo, hi), v));
 const stripUrlSecrets = (raw: string): string => {
   if (/^(?:https?:)?\/\//i.test(raw)) {
     try {
@@ -465,12 +464,15 @@ export class XCadSDK {
 
     const endPan = () => stageEl.removeAttribute?.('data-xcad-panning');
     const tailEvs: ReadonlyArray<readonly [string, EventListener, boolean?]> = [
+      ['contextmenu', (ev) => this._onCanvasContextMenu(ev as MouseEvent)],
+      ['wheel', () => this._hud._closeContextMenu()],
       ['click', (ev) => this._onMeasureClick(ev as MouseEvent)],
       ['dblclick', (ev) => this._onMeasureDblClick(ev as MouseEvent), true],
       ['pointermove', (ev) => this._onMeasurePointerMove(ev as PointerEvent)],
       [
         'pointerdown',
         (ev) => {
+          this._hud._closeContextMenu();
           const btn = (ev as PointerEvent).button;
           if (
             !this._disposed &&
@@ -529,6 +531,8 @@ export class XCadSDK {
       ) {
         ev.preventDefault?.();
         this._deleteSelectedMeasure();
+      } else if (ev.key === 'Escape' && this._hud._closeContextMenu()) {
+        ev.preventDefault?.();
       } else if (ev.key === 'Escape' && this._selectedMeasureId && !this._measurePoints.length) {
         ev.preventDefault?.();
         this._clearMeasureSelection();
@@ -638,6 +642,7 @@ export class XCadSDK {
     this._measureShapes = [];
     this._stopMeasureDrag();
     this._clearMeasureSelection(false);
+    this._viewer.setTool('pan');
     this._annEngine.setActiveTool(null);
     if (switchedFile) this._annEngine.clear();
     this._hud._resetSceneState();
@@ -852,10 +857,82 @@ export class XCadSDK {
     return snap ? { x: snap.x, y: snap.y } : raw;
   }
 
+  private _fmt(v: number): string {
+    return v.toFixed(this._measureAccuracy);
+  }
+
+  private _evalMeasure(
+    kind: 'length' | 'angle' | 'area' | 'arc',
+    pts: ReadonlyArray<{ x: number; y: number }>,
+  ): {
+    _val: number;
+    _formatted: string;
+    _detail: Record<string, number>;
+    _lbl: string;
+    _sub?: string;
+    _unit?: string;
+    _curve?: Array<{ x: number; y: number }>;
+  } | null {
+    const s = this._strings;
+    const sc = this._measureProportion;
+    const f = (v: number) => this._fmt(v);
+    if (kind === 'length') {
+      const r = this._viewer.measureLengthBetweenWorld(pts[0]!, pts[1]!);
+      const val = r.rawLength * sc;
+      const dx = r.rawDx * sc;
+      const dy = r.rawDy * sc;
+      return {
+        _val: val,
+        _formatted: f(val),
+        _detail: { dx, dy, angleDeg: r.angleDeg },
+        _lbl: `${s.mTitleLen} ${f(val)}`,
+        _sub: `ΔX ${f(dx)} · ΔY ${f(dy)} · ${f(r.angleDeg)}°`,
+      };
+    }
+    if (kind === 'angle') {
+      const r = this._viewer.measureAngleFromPointsWorld(pts[0]!, pts[1]!, pts[2]!);
+      return {
+        _val: r.angleDeg,
+        _formatted: `${f(r.angleDeg)}°`,
+        _detail: { supplementaryDeg: r.supplementaryDeg },
+        _lbl: `${s.mTitleAngle} ${f(r.angleDeg)}°`,
+        _sub: `${s.mTitleSupp} ${f(r.supplementaryDeg)}°`,
+        _unit: '°',
+      };
+    }
+    if (kind === 'area') {
+      const r = this._viewer.measurePolygonAreaWorld(pts);
+      if (!r) return null;
+      const a = r.rawArea * sc * sc;
+      const p = r.rawPerimeter * sc;
+      return {
+        _val: a,
+        _formatted: `A=${f(a)}`,
+        _detail: { perimeter: p },
+        _lbl: `${s.mTitleArea} ${f(a)}`,
+        _sub: `${s.mTitlePerim} ${f(p)}`,
+      };
+    }
+    const [p0, p1, p2] = pts as [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
+    // Measure via viewer.measureDirectedArcFrom3PointsWorld so scaled paper viewports report true lengths.
+    const m = this._viewer.measureDirectedArcFrom3PointsWorld(p0, p1, p2);
+    const arcLen = m.rawArcLength * sc;
+    const radius = m.rawRadius * sc;
+    const chord = m.rawChordLength * sc;
+    const col = !Number.isFinite(radius) || radius === 0;
+    return {
+      _val: arcLen,
+      _formatted: col ? `L=${f(arcLen)}` : `L=${f(arcLen)} R=${f(radius)}`,
+      _detail: { arcLength: arcLen, radius: col ? 0 : radius, chordLength: chord, totalAngleDeg: m.centralAngleDeg },
+      _lbl: `${s.measureArcLength} ${f(arcLen)}`,
+      _sub: this._fmtArcSub(radius, chord, m.centralAngleDeg, col),
+      _curve: sampleLayoutArcCurve(p0, p1, p2),
+    };
+  }
+
   private _fmtArcSub(r: number, chord: number, deg: number, collinear = false): string {
-    const f = (v: number) => v.toFixed(this._measureAccuracy);
-    const tail = `${this._strings.measureArcChord} ${f(chord)} · ${f(deg)}°`;
-    return collinear ? tail : `R ${f(r)} · ${tail}`;
+    const tail = `${this._strings.measureArcChord} ${this._fmt(chord)} · ${this._fmt(deg)}°`;
+    return collinear ? tail : `R ${this._fmt(r)} · ${tail}`;
   }
 
   private _recordMeasure(
@@ -889,8 +966,7 @@ export class XCadSDK {
     if (this._disposed || !this._measureTool || this._measureTool === 'setProportion') return;
     const pt = this._pickSnappedWorld(ev);
     const scale = this._measureProportion;
-    const precision = this._measureAccuracy;
-    const fmt = (v: number) => v.toFixed(precision);
+    const fmt = (v: number) => this._fmt(v);
     const s = this._strings;
 
     if (this._measureTool === 'coordinate') {
@@ -917,12 +993,23 @@ export class XCadSDK {
           const radius = analytic.rawRadius * scale;
           const chord = analytic.rawChordLength * scale;
           const cam = this._viewer.getCamera();
-          const p0Rte = analytic.pointsRte[0];
-          const p1Rte = analytic.pointsRte[1];
-          const rRte = p0Rte
-            ? Math.hypot(p0Rte[0] - analytic.centerRte[0], p0Rte[1] - analytic.centerRte[1])
-            : 0;
-          const arcCurve =
+          const [p0Rte, p1Rte] = analytic.pointsRte;
+          const rRte = p0Rte ? Math.hypot(p0Rte[0] - analytic.centerRte[0], p0Rte[1] - analytic.centerRte[1]) : 0;
+          this._hud._setMeasureArcStep(0);
+          this._recordMeasure(
+            'arc',
+            arcLen,
+            `L=${fmt(arcLen)} R=${fmt(radius)}`,
+            { arcLength: arcLen, radius, chordLength: chord, totalAngleDeg: analytic.centralAngleDeg },
+            `${s.measureArcLength} ${fmt(arcLen)}`,
+            this._fmtArcSub(radius, chord, analytic.centralAngleDeg),
+            p0Rte && p1Rte
+              ? [
+                  { x: cam.originX + p0Rte[0], y: cam.originY + p0Rte[1] },
+                  { x: cam.originX + p1Rte[0], y: cam.originY + p1Rte[1] },
+                ]
+              : [pt],
+            '',
             rRte > 1e-9
               ? sampleAnalyticArcWorld(
                   cam.originX,
@@ -932,30 +1019,7 @@ export class XCadSDK {
                   analytic.startAngleRad,
                   analytic.sweepAngleRad,
                 )
-              : undefined;
-          const pts =
-            p0Rte && p1Rte
-              ? [
-                  { x: cam.originX + p0Rte[0], y: cam.originY + p0Rte[1] },
-                  { x: cam.originX + p1Rte[0], y: cam.originY + p1Rte[1] },
-                ]
-              : [pt];
-          this._hud._setMeasureArcStep(0);
-          this._recordMeasure(
-            'arc',
-            arcLen,
-            `L=${fmt(arcLen)} R=${fmt(radius)}`,
-            {
-              arcLength: arcLen,
-              radius,
-              chordLength: chord,
-              totalAngleDeg: analytic.centralAngleDeg,
-            },
-            `${s.measureArcLength} ${fmt(arcLen)}`,
-            this._fmtArcSub(radius, chord, analytic.centralAngleDeg),
-            pts,
-            '',
-            arcCurve,
+              : undefined,
           );
           return;
         }
@@ -965,93 +1029,33 @@ export class XCadSDK {
         this._hud._setMeasureArcStep(this._measurePoints.length);
         this._redrawOverlay();
       } else {
-        const completedPts = [...this._measurePoints] as [
-          { x: number; y: number },
-          { x: number; y: number },
-          { x: number; y: number },
-        ];
+        const pts = [...this._measurePoints];
         this._measurePoints = [];
         this._measureCursor = null;
         this._hud._setMeasureArcStep(0);
-        const [p0, p1, p2] = completedPts;
-        // Measure via viewer.measureDirectedArcFrom3PointsWorld so scaled paper viewports report true lengths.
-        const measured = this._viewer.measureDirectedArcFrom3PointsWorld(p0, p1, p2);
-        const arcLen = measured.rawArcLength * scale;
-        const radius = measured.rawRadius * scale;
-        const chord = measured.rawChordLength * scale;
-        const isCollinear = !Number.isFinite(radius) || radius === 0;
-        this._recordMeasure(
-          'arc',
-          arcLen,
-          isCollinear ? `L=${fmt(arcLen)}` : `L=${fmt(arcLen)} R=${fmt(radius)}`,
-          {
-            arcLength: arcLen,
-            radius: isCollinear ? 0 : radius,
-            chordLength: chord,
-            totalAngleDeg: measured.centralAngleDeg,
-          },
-          `${s.measureArcLength} ${fmt(arcLen)}`,
-          this._fmtArcSub(radius, chord, measured.centralAngleDeg, isCollinear),
-          completedPts,
-          '',
-          sampleLayoutArcCurve(p0, p1, p2),
-        );
+        const evRes = this._evalMeasure('arc', pts)!;
+        this._recordMeasure('arc', evRes._val, evRes._formatted, evRes._detail, evRes._lbl, evRes._sub, pts, '', evRes._curve);
       }
       return;
     }
 
-    if (this._measureTool === 'length') {
+    if (this._measureTool === 'length' || this._measureTool === 'angle') {
+      const need = this._measureTool === 'length' ? 2 : 3;
       this._measurePoints.push(pt);
-      if (this._measurePoints.length === 2) {
-        const completedPts = [...this._measurePoints] as [
-          { x: number; y: number },
-          { x: number; y: number },
-        ];
+      if (this._measurePoints.length === need) {
+        const pts = [...this._measurePoints];
         this._measurePoints = [];
         this._measureCursor = null;
-        const res = this._viewer.measureLengthBetweenWorld(completedPts[0], completedPts[1]);
-        const val = res.rawLength * scale;
-        const dx = res.rawDx * scale;
-        const dy = res.rawDy * scale;
+        const evRes = this._evalMeasure(this._measureTool, pts)!;
         this._recordMeasure(
-          'length',
-          val,
-          fmt(val),
-          { dx, dy, angleDeg: res.angleDeg },
-          `${s.mTitleLen} ${fmt(val)}`,
-          `ΔX ${fmt(dx)} · ΔY ${fmt(dy)} · ${fmt(res.angleDeg)}°`,
-          completedPts,
-        );
-        return;
-      }
-      this._redrawOverlay();
-      return;
-    }
-
-    if (this._measureTool === 'angle') {
-      this._measurePoints.push(pt);
-      if (this._measurePoints.length === 3) {
-        const completedPts = [...this._measurePoints] as [
-          { x: number; y: number },
-          { x: number; y: number },
-          { x: number; y: number },
-        ];
-        this._measurePoints = [];
-        this._measureCursor = null;
-        const res = this._viewer.measureAngleFromPointsWorld(
-          completedPts[0],
-          completedPts[1],
-          completedPts[2],
-        );
-        this._recordMeasure(
-          'angle',
-          res.angleDeg,
-          `${fmt(res.angleDeg)}°`,
-          { supplementaryDeg: res.supplementaryDeg },
-          `${s.mTitleAngle} ${fmt(res.angleDeg)}°`,
-          `${s.mTitleSupp} ${fmt(res.supplementaryDeg)}°`,
-          completedPts,
-          '°',
+          this._measureTool,
+          evRes._val,
+          evRes._formatted,
+          evRes._detail,
+          evRes._lbl,
+          evRes._sub,
+          pts,
+          evRes._unit ?? '',
         );
         return;
       }
@@ -1065,35 +1069,61 @@ export class XCadSDK {
     }
   }
 
+  private _commitAreaPolygonMeasure(): boolean {
+    if (this._measureTool !== 'area' || this._measurePoints.length < 3) return false;
+    const pts = [...this._measurePoints];
+    this._measurePoints = [];
+    this._measureCursor = null;
+    const evRes = this._evalMeasure('area', pts);
+    if (evRes) {
+      this._recordMeasure('area', evRes._val, evRes._formatted, evRes._detail, evRes._lbl, evRes._sub, pts, '', undefined, true);
+      return true;
+    }
+    this._redrawOverlay();
+    return false;
+  }
+
+  private _onCanvasContextMenu(ev: MouseEvent): void {
+    ev.preventDefault();
+    if (this._disposed) return;
+    if (!this._activeLayout) {
+      this._hud._closeContextMenu();
+      return;
+    }
+    markActiveSdkStage(this._stageEl);
+    const mode = this._hud._getActiveMode();
+    if (mode === 'zoom-window' || this._viewer.getTool() === 'zoom-window') {
+      this._hud._enterPanMode();
+      return;
+    }
+    if (mode === 'measures') {
+      this._hud._closeContextMenu();
+      if (this._measureTool === 'area' && this._measurePoints.length >= 3) {
+        this._commitAreaPolygonMeasure();
+      } else if (this._measurePoints.length > 0) {
+        this._measurePoints = [];
+        this._measureCursor = null;
+        this._hud._setMeasureArcStep(0);
+        this._redrawOverlay();
+      } else {
+        this._hud._enterPanMode();
+      }
+      return;
+    }
+    if (mode === 'annotations') {
+      this._hud._closeContextMenu();
+      if (!this._annEngine._handleCanvasContextMenu()) this._hud._enterPanMode();
+      return;
+    }
+    const rect = this._stageEl.getBoundingClientRect?.() ?? { left: 0, top: 0 };
+    this._hud._openContextMenu(ev.clientX - rect.left, ev.clientY - rect.top);
+  }
+
   private _onMeasureDblClick(ev: MouseEvent): void {
     if (this._disposed || this._measureTool !== 'area' || this._measurePoints.length < 3) return;
     ev.preventDefault();
     ev.stopImmediatePropagation?.();
-    const completedPts = [...this._measurePoints];
-    this._measurePoints = [];
-    this._measureCursor = null;
-    const res = this._viewer.measurePolygonAreaWorld(completedPts);
-    if (res) {
-      const s = this._strings;
-      const scale = this._measureProportion;
-      const fmt = (v: number) => v.toFixed(this._measureAccuracy);
-      const areaVal = res.rawArea * scale * scale;
-      const perimVal = res.rawPerimeter * scale;
-      this._recordMeasure(
-        'area',
-        areaVal,
-        `A=${fmt(areaVal)}`,
-        { perimeter: perimVal },
-        `${s.mTitleArea} ${fmt(areaVal)}`,
-        `${s.mTitlePerim} ${fmt(perimVal)}`,
-        completedPts,
-        '',
-        undefined,
-        true,
-      );
-      return;
-    }
-    this._redrawOverlay();
+    this._commitAreaPolygonMeasure();
   }
 
   private _hitMeasureCard(x: number, y: number): MeasureOverlayShape | null {
@@ -1217,24 +1247,15 @@ export class XCadSDK {
       const doc = this._stageEl.ownerDocument ?? document;
       const labelEl = createDomEl(doc, 'span', 'xcad-sdk-cap-label', undefined, [kindLabel]);
       const sepEl = createDomEl(doc, 'span', 'xcad-sdk-cap-sep', { 'aria-hidden': 'true' });
-      const btn = createDomEl(
+      const btn = createCapsuleBtn(
         doc,
-        'button',
         'xcad-sdk-cap-btn is-danger',
-        { 'data-xcad-measure-action': 'delete' },
-        [
-          createDomEl(doc, 'span', 'xcad-sdk-cap-ico', { 'aria-hidden': 'true' }, [
-            createRemixIconSvg(doc, 'deleteBin'),
-          ]),
-          createDomEl(doc, 'span', undefined, undefined, [this._strings.annDelete]),
-        ],
+        'deleteBin',
+        this._strings.annDelete,
+        'data-xcad-measure-action',
+        'delete',
+        () => this._deleteSelectedMeasure(),
       );
-      btn.type = 'button';
-      btn.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
-      btn.addEventListener('click', (ev) => {
-        ev.stopPropagation?.();
-        this._deleteSelectedMeasure();
-      });
       cap = createDomEl(
         doc,
         'div',
@@ -1250,12 +1271,7 @@ export class XCadSDK {
       this._measureCapsuleLabelEl!.textContent = kindLabel;
       cap.setAttribute('aria-label', kindLabel);
     }
-    const [rx, ry, pillW, pillH] = sel._rect;
-    const capW = Math.max(102, cap.offsetWidth || 124);
-    const capH = Math.max(32, cap.offsetHeight || 34);
-    const topAbove = ry - capH - 8;
-    cap.style.left = `${Math.round(clamp(rx + (pillW - capW) * 0.5, 8, width - capW - 8))}px`;
-    cap.style.top = `${Math.round(topAbove >= 8 ? topAbove : clamp(ry + pillH + 8, 8, height - capH - 8))}px`;
+    positionCapsuleEl(cap, sel._rect, width, height, 124);
   }
 
   private _onMeasurePointerMove(ev: PointerEvent): void {
@@ -1451,9 +1467,6 @@ export class XCadSDK {
     this._syncMeasureCapsule(width, height);
     if (this._measurePoints.length > 0) {
       const cur = this._measureCursor;
-      const s = this._strings;
-      const scale = this._measureProportion;
-      const fmt = (v: number) => v.toFixed(this._measureAccuracy);
       const drawDraft = (
         pts: ReadonlyArray<{ x: number; y: number }>,
         closed = false,
@@ -1462,60 +1475,24 @@ export class XCadSDK {
         dashed = true,
         curve?: ReadonlyArray<{ x: number; y: number }>,
       ) => drawShape(pts, closed, lbl, sub, dashed, curve, true);
-      if (this._measureTool === 'arc' && cur) {
-        if (this._measurePoints.length === 1) {
-          const p0 = this._measurePoints[0]!;
-          const chord = viewer.measureLengthBetweenWorld(p0, cur).rawLength * scale;
-          drawDraft([p0, cur], false, `${s.measureArcChord} ${fmt(chord)}`);
-        } else if (this._measurePoints.length === 2) {
-          const [p0, p1] = this._measurePoints as [{ x: number; y: number }, { x: number; y: number }];
-          const measured = viewer.measureDirectedArcFrom3PointsWorld(p0, p1, cur);
-          const arcLen = measured.rawArcLength * scale;
-          const radius = measured.rawRadius * scale;
-          const chord = measured.rawChordLength * scale;
-          const isCollinear = !Number.isFinite(radius) || radius === 0;
-          drawDraft([p0, p1]);
-          drawDraft(
-            [p0, p1, cur],
-            false,
-            `${s.measureArcLength} ${fmt(arcLen)}`,
-            this._fmtArcSub(radius, chord, measured.centralAngleDeg, isCollinear),
-            false,
-            sampleLayoutArcCurve(p0, p1, cur),
-          );
-        }
-      } else if (this._measureTool === 'length' && this._measurePoints.length === 1 && cur) {
-        const res = viewer.measureLengthBetweenWorld(this._measurePoints[0]!, cur);
-        const val = res.rawLength * scale;
-        drawDraft(
-          [this._measurePoints[0]!, cur],
-          false,
-          `${s.mTitleLen} ${fmt(val)}`,
-          `ΔX ${fmt(res.rawDx * scale)} · ΔY ${fmt(res.rawDy * scale)} · ${fmt(res.angleDeg)}°`,
-        );
-      } else if (this._measureTool === 'angle' && this._measurePoints.length === 2 && cur) {
-        const res = viewer.measureAngleFromPointsWorld(
-          this._measurePoints[0]!,
-          this._measurePoints[1]!,
-          cur,
-        );
-        drawDraft(
-          [this._measurePoints[0]!, this._measurePoints[1]!, cur],
-          false,
-          `${s.mTitleAngle} ${fmt(res.angleDeg)}°`,
-          `${s.mTitleSupp} ${fmt(res.supplementaryDeg)}°`,
-        );
-      } else if (this._measureTool === 'area' && this._measurePoints.length >= 2 && cur) {
-        const pts = [...this._measurePoints, cur];
-        const res = viewer.measurePolygonAreaWorld(pts);
-        drawDraft(
-          pts,
-          true,
-          res ? `${s.mTitleArea} ${fmt(res.rawArea * scale * scale)}` : undefined,
-          res ? `${s.mTitlePerim} ${fmt(res.rawPerimeter * scale)}` : undefined,
-        );
+      const ptsWithCur = cur ? [...this._measurePoints, cur] : this._measurePoints;
+      if (this._measureTool === 'arc' && cur && this._measurePoints.length === 1) {
+        const chord = viewer.measureLengthBetweenWorld(this._measurePoints[0]!, cur).rawLength * this._measureProportion;
+        drawDraft(ptsWithCur, false, `${this._strings.measureArcChord} ${this._fmt(chord)}`);
+      } else if (this._measureTool === 'arc' && cur && this._measurePoints.length === 2) {
+        const evRes = this._evalMeasure('arc', ptsWithCur)!;
+        drawDraft(this._measurePoints);
+        drawDraft(ptsWithCur, false, evRes._lbl, evRes._sub, false, evRes._curve);
+      } else if (
+        cur &&
+        ((this._measureTool === 'length' && this._measurePoints.length === 1) ||
+          (this._measureTool === 'angle' && this._measurePoints.length === 2) ||
+          (this._measureTool === 'area' && this._measurePoints.length >= 2))
+      ) {
+        const evRes = this._evalMeasure(this._measureTool, ptsWithCur);
+        drawDraft(ptsWithCur, this._measureTool === 'area', evRes?._lbl, evRes?._sub);
       } else {
-        drawDraft(cur ? [...this._measurePoints, cur] : this._measurePoints, false, undefined, undefined, cur !== null);
+        drawDraft(ptsWithCur, false, undefined, undefined, cur !== null);
       }
     }
     this._annEngine?.renderOverlay(ctx);

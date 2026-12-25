@@ -82,11 +82,12 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
         markupsVisible: true,
         ledgerOpen: false,
         itemCount: 0,
-        canUndo: false,
-        canRedo: false,
         canCreateAnnotation: true,
       },
     });
+
+    expect(wrapper.find('[data-testid="btn-markup-undo"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-markup-redo"]').exists()).toBe(false);
 
     // Backend/SDK preserves all 17 MarkupKinds, while MarkupToolSubPanel exposes ONLY the 11 Stitch grid tools + Hide/Show (no 更多图形 drawer)
     expect(MARKUP_KINDS.length).toBe(17);

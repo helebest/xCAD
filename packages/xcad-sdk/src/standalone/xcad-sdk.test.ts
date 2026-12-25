@@ -2118,4 +2118,265 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     // 7. destroy() removes fullscreenchange listener cleanly
     expect(doc.listeners.get('fullscreenchange')?.size ?? 0).toBe(0);
   });
+
+  it('provides 2-item canvas right-click menu in pan mode, honors hidden groups, exits zoom-window/measures/annotations on right-click, cancels mid-drag zoom-window, and cleans up all listeners on destroy', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const glTracker = createMockGlTracker();
+    const doc = new MiniDoc(() => glTracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    // Scoped CSS includes ctx-menu & ctx-item under .xcad-sdk-stage
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-ctx-menu');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-ctx-item');
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      language: 'zh-cn',
+    });
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvas = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+
+    // 1. Before render() (empty stage): right-click calls preventDefault() and opens NO menu
+    let preRenderPrevented = false;
+    canvas.dispatch('contextmenu', {
+      clientX: 120,
+      clientY: 100,
+      preventDefault: () => {
+        preRenderPrevented = true;
+      },
+    });
+    expect(preRenderPrevented).toBe(true);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+
+    // Load drawing
+    await sdk.render(modelBuf.slice(0));
+
+    // 2. Pan idle mode: right-click opens 2-item menu (测量 / 批注), clamped inside stageEl
+    let panPrevented = false;
+    canvas.dispatch('contextmenu', {
+      clientX: 790,
+      clientY: 590,
+      preventDefault: () => {
+        panPrevented = true;
+      },
+    });
+    expect(panPrevented).toBe(true);
+    const menus = stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1');
+    expect(menus).toHaveLength(1);
+    const menuEl = menus[0]!;
+    expect(menuEl.getAttribute('role')).toBe('menu');
+    // Clamped within 800x600 stage with 8px margin
+    expect(Number.parseInt(menuEl.style.left || '0', 10)).toBeLessThanOrEqual(800 - 144 - 8);
+    expect(Number.parseInt(menuEl.style.top || '0', 10)).toBeLessThanOrEqual(600 - 64 - 8);
+
+    const items = menuEl.queryAll((el) => el.getAttribute('role') === 'menuitem');
+    expect(items.map((el) => el.getAttribute('data-xcad-ctx'))).toEqual([
+      'measures',
+      'annotations',
+    ]);
+    // Key Issue #5: opening context menu auto-focuses first item & ArrowDown/ArrowUp rove focus
+    expect(doc.activeElement).toBe(items[0]);
+    menuEl.dispatch('keydown', { key: 'ArrowDown' });
+    expect(doc.activeElement).toBe(items[1]);
+    menuEl.dispatch('keydown', { key: 'ArrowUp' });
+    expect(doc.activeElement).toBe(items[0]);
+
+    // Key Issue #3: ShadowRoot composedPath() containing menuEl keeps menu open on pointerdown
+    doc.dispatch('pointerdown', {
+      target: doc.body,
+      button: 0,
+      composedPath: () => [items[0], menuEl, stage, doc.body],
+    });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(1);
+
+    // 3. Escape closes context menu FIRST
+    doc.dispatch('keydown', { key: 'Escape', target: menuEl });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+
+    // 4. Wheel dismisses open context menu
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(1);
+    canvas.dispatch('wheel', { deltaY: -100 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+
+    // 5. Outside pointerdown dismisses open context menu
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(1);
+    doc.dispatch('pointerdown', { target: doc.body, button: 0 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+
+    // 6. Clicking 'measures' menu item closes menu and opens measures popover
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    const measureCtxBtn = stage.queryAll((el) => el.getAttribute('data-xcad-ctx') === 'measures')[0]!;
+    measureCtxBtn.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(1);
+
+    // 7. In measures mode:
+    // 7a. Pick 1 point of length -> right-click clears draft (stays in measures, no menu)
+    canvas.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvas.dispatch('contextmenu', { clientX: 150, clientY: 150 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(1);
+
+    // 7b. Switch to area, pick 3 points -> right-click commits area measurement!
+    const areaBtn = stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'area')[0]!;
+    areaBtn.click();
+    const measureEvents: Array<{ kind: string }> = [];
+    sdk.on('measureResult', (ev) => measureEvents.push({ kind: ev.kind }));
+    canvas.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvas.dispatch('click', { clientX: 200, clientY: 100, detail: 1 });
+    canvas.dispatch('click', { clientX: 200, clientY: 200, detail: 1 });
+    canvas.dispatch('contextmenu', { clientX: 220, clientY: 220 });
+    expect(measureEvents.some((e) => e.kind === 'area')).toBe(true);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(1);
+
+    // 7c. Idle measures mode -> right-click exits back to pan!
+    canvas.dispatch('contextmenu', { clientX: 220, clientY: 220 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    const panBtn = stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'pan')[0]!;
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+
+    // 8. Clicking 'annotations' menu item opens annotations popover; right-click handles draft then idle exits to pan
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    const annCtxBtn = stage.queryAll((el) => el.getAttribute('data-xcad-ctx') === 'annotations')[0]!;
+    annCtxBtn.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(1);
+    const lineToolBtn = stage.queryAll((el) => el.getAttribute('data-xcad-ann-tool') === 'line')[0]!;
+    lineToolBtn.click();
+    // Pick 1 point (draft active) -> right-click clears draft without exiting annotations
+    canvas.dispatch('click', { clientX: 120, clientY: 120, detail: 1 });
+    canvas.dispatch('contextmenu', { clientX: 160, clientY: 160 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(1);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    // Idle annotations -> right-click exits to pan
+    canvas.dispatch('contextmenu', { clientX: 160, clientY: 160 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(0);
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+
+    // 9. Zoom-window mode: mid-drag right-click cancels drag, exits to pan, never opens menu, and subsequent pointerup does NOT zoom!
+    const zoomBtn = stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'zoomWindow')[0]!;
+    zoomBtn.click();
+    expect(sdk.getViewer().getTool()).toBe('zoom-window');
+    expect(zoomBtn.classList.contains('is-active')).toBe(true);
+    const zoomBefore = sdk.zoom;
+    canvas.dispatch('pointerdown', { button: 0, pointerId: 7, clientX: 100, clientY: 100 });
+    canvas.dispatch('pointermove', { button: 0, pointerId: 7, clientX: 300, clientY: 250 });
+    canvas.dispatch('contextmenu', { clientX: 300, clientY: 250 });
+    expect(sdk.getViewer().getTool()).toBe('pan');
+    expect(zoomBtn.classList.contains('is-active')).toBe(false);
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    // Releasing left mouse button after mid-drag right-click exit must NOT trigger zoom!
+    canvas.dispatch('pointerup', { button: 0, pointerId: 7, clientX: 300, clientY: 250 });
+    expect(sdk.zoom).toBeCloseTo(zoomBefore, 6);
+
+    // Key Issue #2: Escape inside inline <textarea> (Stage-3 review step-back) MUST NOT close annotations sub-panel!
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    stage.queryAll((el) => el.getAttribute('data-xcad-ctx') === 'annotations')[0]!.click();
+    const reviewToolBtn = stage.queryAll((el) => el.getAttribute('data-xcad-ann-tool') === 'rev-cloud-leader')[0]!;
+    reviewToolBtn.click();
+    // Stage 1 (2 pts) -> Stage 2 -> Stage 3 (inline textarea opens)
+    canvas.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvas.dispatch('click', { clientX: 200, clientY: 180, detail: 1 });
+    canvas.dispatch('click', { clientX: 260, clientY: 140, detail: 1 });
+    const inlineTextarea = stage.queryAll((el) => el.getAttribute('data-xcad-ann-text-input') === '1')[0];
+    expect(inlineTextarea).toBeDefined();
+    let escStopped = false;
+    inlineTextarea!.dispatch('keydown', {
+      key: 'Escape',
+      stopPropagation: () => {
+        escStopped = true;
+      },
+    });
+    expect(escStopped).toBe(true);
+    // Inline textarea closed & stepped back to Stage 2, while annotations sub-panel remains OPEN!
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ann-text-input') === '1')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(1);
+    // Exit annotations cleanly
+    canvas.dispatch('contextmenu', { clientX: 150, clientY: 150 }); // clears stage-2 draft
+    canvas.dispatch('contextmenu', { clientX: 150, clientY: 150 }); // exits to pan
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(0);
+
+    // Key Issue #4a: render() while zoom-window is active resets viewer tool back to pan
+    zoomBtn.click();
+    expect(sdk.getViewer().getTool()).toBe('zoom-window');
+    await sdk.render(modelBuf.slice(0));
+    expect(sdk.getViewer().getTool()).toBe('pan');
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(1);
+    doc.dispatch('keydown', { key: 'Escape', target: stage });
+
+    // Key Issue #4b: programmatic annotations.setActiveTool('polygon') while measures popover is open closes stale measures & routes right-click to annotations
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    stage.queryAll((el) => el.getAttribute('data-xcad-ctx') === 'measures')[0]!.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(1);
+    const addedKinds: string[] = [];
+    sdk.on('annotationChange', (ev) => {
+      if (ev.action === 'add') addedKinds.push(String(ev.data.kind ?? ev.data.content.kind));
+    });
+    sdk.annotations.setActiveTool('polygon');
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(0);
+    canvas.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvas.dispatch('click', { clientX: 200, clientY: 100, detail: 1 });
+    canvas.dispatch('click', { clientX: 200, clientY: 200, detail: 1 });
+    canvas.dispatch('contextmenu', { clientX: 210, clientY: 210 });
+    expect(addedKinds).toContain('polygon');
+    // Second right-click on idle programmatic tool exits to pan
+    canvas.dispatch('contextmenu', { clientX: 210, clientY: 210 });
+    expect(sdk.annotations.getActiveTool()).toBeNull();
+
+    // 10. destroy() removes all listeners cleanly (even if menu is open when destroyed)
+    canvas.dispatch('contextmenu', { clientX: 200, clientY: 180 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(1);
+    sdk.destroy();
+    expect(canvas.listeners.get('contextmenu')?.length ?? 0).toBe(0);
+    expect(canvas.listeners.get('wheel')?.length ?? 0).toBe(0);
+    expect(doc.listeners.get('pointerdown')?.size ?? 0).toBe(0);
+    expect(doc.listeners.get('keydown')?.size ?? 0).toBe(0);
+
+    // 11. Respects toolbarHideItems: hiding measures shows only annotations; hiding both opens nothing
+    const c2 = doc.createElement('div');
+    doc.body.appendChild(c2);
+    const sdkOnlyAnn = new XCadSDK({
+      container: c2 as unknown as HTMLElement,
+      language: 'zh-cn',
+      toolbarHideItems: { measures: [] },
+    });
+    await sdkOnlyAnn.render(modelBuf.slice(0));
+    const st2 = sdkOnlyAnn.getStageElement() as unknown as MiniEl;
+    const cv2 = st2.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    cv2.dispatch('contextmenu', { clientX: 150, clientY: 150 });
+    expect(
+      st2
+        .queryAll((el) => el.getAttribute('role') === 'menuitem')
+        .map((el) => el.getAttribute('data-xcad-ctx')),
+    ).toEqual(['annotations']);
+    sdkOnlyAnn.destroy();
+
+    const c3 = doc.createElement('div');
+    doc.body.appendChild(c3);
+    const sdkNone = new XCadSDK({
+      container: c3 as unknown as HTMLElement,
+      language: 'zh-cn',
+      toolbarHideItems: { measures: [], annotations: [] },
+    });
+    await sdkNone.render(modelBuf.slice(0));
+    const st3 = sdkNone.getStageElement() as unknown as MiniEl;
+    const cv3 = st3.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    let preventedWhenHidden = false;
+    cv3.dispatch('contextmenu', {
+      clientX: 150,
+      clientY: 150,
+      preventDefault: () => {
+        preventedWhenHidden = true;
+      },
+    });
+    expect(preventedWhenHidden).toBe(true);
+    expect(st3.queryAll((el) => el.getAttribute('data-xcad-ctx-menu') === '1')).toHaveLength(0);
+    sdkNone.destroy();
+  });
 });

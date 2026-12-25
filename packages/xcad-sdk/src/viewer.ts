@@ -602,6 +602,11 @@ export class XCadViewer {
     if (tool === 'zoom-window' && !this._zoomEnabled) {
       return;
     }
+    if (tool !== 'zoom-window' && this._dragging && this._dragMode === 'zoom-window') {
+      this._dragging = false;
+      this._dragMode = null;
+      this._releaseActivePointer();
+    }
     this._tool = tool;
     this._options.onToolChange?.(tool);
     if (tool !== 'zoom-window') {

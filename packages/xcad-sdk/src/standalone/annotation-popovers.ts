@@ -1,5 +1,5 @@
 import type { MarkupTextBorderStyle, StampPresetId } from '../markup/types.js';
-import { createDomBtn, createDomEl } from './hud.js';
+import { buildPopoverHeader, createDomBtn, createDomEl } from './hud.js';
 import { createRemixIconSvg } from './icons.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type { XCadAnnotationAttachment, XCadStampCatalogItem, XCadStampData } from './types.js';
@@ -20,8 +20,49 @@ export const DEFAULT_SDK_STAMP_CATALOG: readonly XCadStampCatalogItem[] = (
 const el = createDomEl;
 const btn = createDomBtn;
 
-const clamp = (value: number, min: number, max: number): number =>
+export const clamp = (value: number, min: number, max: number): number =>
   Math.min(Math.max(min, value), Math.max(min, max));
+
+export function createCapsuleBtn(
+  doc: Document,
+  cls: string,
+  icon: 'image' | 'deleteBin',
+  txt: string,
+  attrKey: string,
+  attrVal: string,
+  fn: () => void,
+): HTMLButtonElement {
+  const b = btn(
+    doc,
+    cls,
+    { [attrKey]: attrVal },
+    [
+      el(doc, 'span', 'xcad-sdk-cap-ico', { 'aria-hidden': 'true' }, [createRemixIconSvg(doc, icon)]),
+      el(doc, 'span', undefined, undefined, [txt]),
+    ],
+    (ev) => {
+      ev.stopPropagation?.();
+      fn();
+    },
+  );
+  b.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
+  return b;
+}
+
+export function positionCapsuleEl(
+  cap: HTMLElement,
+  box: readonly [number, number, number, number],
+  stageW: number,
+  stageH: number,
+  fallbackW: number,
+): void {
+  const [bl, bt, bw, bh] = box;
+  const capW = Math.max(102, cap.offsetWidth || fallbackW);
+  const capH = Math.max(32, cap.offsetHeight || 34);
+  const topAbove = bt - capH - 8;
+  cap.style.left = `${Math.round(clamp(bl + (bw - capW) * 0.5, 8, stageW - capW - 8))}px`;
+  cap.style.top = `${Math.round(clamp(topAbove >= 8 ? topAbove : bt + bh + 8, 8, stageH - capH - 8))}px`;
+}
 
 export const clampFontPx = (px: number, min = 10): number => clamp(Math.round(px), min, 48);
 
@@ -329,29 +370,6 @@ export class XCadAnnotationPopovers {
   }): void {
     this._hideCapsule();
     const doc = this._doc;
-    const makeBtn = (
-      cls: string,
-      icon: 'image' | 'deleteBin',
-      txt: string,
-      act: string,
-      fn: () => void,
-    ) => {
-      const b = btn(
-        doc,
-        cls,
-        { 'data-xcad-ann-action': act },
-        [
-          el(doc, 'span', 'xcad-sdk-cap-ico', { 'aria-hidden': 'true' }, [createRemixIconSvg(doc, icon)]),
-          el(doc, 'span', undefined, undefined, [txt]),
-        ],
-        (ev) => {
-          ev.stopPropagation();
-          fn();
-        },
-      );
-      b.addEventListener('pointerdown', (ev) => ev.stopPropagation());
-      return b;
-    };
     const capsule = el(
       doc,
       'div',
@@ -365,23 +383,20 @@ export class XCadAnnotationPopovers {
         el(doc, 'span', 'xcad-sdk-cap-label', undefined, [opts._kindLabel]),
         el(doc, 'span', 'xcad-sdk-cap-sep', { 'aria-hidden': 'true' }),
         opts._showViewPhoto
-          ? makeBtn('xcad-sdk-cap-btn', 'image', this._strings.annViewPhoto, 'inspect', opts._onInspect)
+          ? createCapsuleBtn(doc, 'xcad-sdk-cap-btn', 'image', this._strings.annViewPhoto, 'data-xcad-ann-action', 'inspect', opts._onInspect)
           : null,
-        makeBtn('xcad-sdk-cap-btn is-danger', 'deleteBin', this._strings.annDelete, 'delete', opts._onDelete),
+        createCapsuleBtn(doc, 'xcad-sdk-cap-btn is-danger', 'deleteBin', this._strings.annDelete, 'data-xcad-ann-action', 'delete', opts._onDelete),
       ],
     );
     capsule.addEventListener('pointerdown', (ev) => ev.stopPropagation());
     this._stageEl.appendChild(capsule);
-    const [bl, bt, bw, bh] = opts._screenBox;
-    const stageW = this._stageEl.clientWidth || 640;
-    const stageH = this._stageEl.clientHeight || 480;
-    const capW = capsule.offsetWidth || (opts._showViewPhoto ? 176 : 102);
-    const capH = capsule.offsetHeight || 34;
-    const topAbove = bt - capH - 8;
-    const top = clamp(topAbove >= 8 ? topAbove : bt + bh + 8, 8, stageH - capH - 8);
-    const left = clamp(bl + (bw - capW) * 0.5, 8, stageW - capW - 8);
-    capsule.style.left = `${Math.round(left)}px`;
-    capsule.style.top = `${Math.round(top)}px`;
+    positionCapsuleEl(
+      capsule,
+      opts._screenBox,
+      this._stageEl.clientWidth || 640,
+      this._stageEl.clientHeight || 480,
+      opts._showViewPhoto ? 176 : 102,
+    );
     this._capsuleEl = capsule;
   }
 
@@ -461,22 +476,18 @@ export class XCadAnnotationPopovers {
       isCol ? 'xcad-sdk-stamp-popover' : 'xcad-sdk-ann-card',
       { 'data-xcad-ann-popover': 'stamp', 'data-xcad-stamp-popover': '1' },
       [
-        el(doc, 'div', 'xcad-sdk-popover-header', undefined, [
-          el(doc, 'div', 'xcad-sdk-popover-title-wrap', undefined, [
-            createRemixIconSvg(doc, 'stamp', 'xcad-sdk-popover-title-icon'),
-            el(doc, 'div', 'xcad-sdk-popover-title', undefined, [s.annStampTitle]),
-          ]),
-          btn(
-            doc,
-            'xcad-sdk-icon-btn',
-            { 'aria-label': s.close, 'data-xcad-ann-cancel': '1' },
-            [createRemixIconSvg(doc, 'close')],
-            () => {
-              this._closeCard();
-              opts._onCancel();
-            },
-          ),
-        ]),
+        buildPopoverHeader(
+          doc,
+          s.annStampTitle,
+          'stamp',
+          'close',
+          s.close,
+          () => {
+            this._closeCard();
+            opts._onCancel();
+          },
+          'data-xcad-ann-cancel',
+        ),
         buildStampGrid(doc, opts._catalog, opts._selectedId, (data) => {
           this._closeCard();
           opts._onPick(data);

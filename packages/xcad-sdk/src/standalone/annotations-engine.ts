@@ -71,7 +71,7 @@ export function applyMarkupThemeVars(stageEl: HTMLElement, mode: XCadBackgroundM
   }
 }
 
-function isTargetInsideNode(root: unknown, target: unknown): boolean {
+export function isTargetInsideNode(root: unknown, target: unknown): boolean {
   let cur: unknown = target;
   while (cur && typeof cur === 'object') {
     if (cur === root) return true;
@@ -1712,29 +1712,49 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._createEnvelopeAndEmit(kind!, this._buildParams(kind!, pts));
   }
 
-  private _onKeyDown(ev: KeyboardEvent): void {
-    if (this._disposed || !isStageActiveForDoc(this._deps._stageEl, ev.target)) return;
-    if (ev.key === 'Escape') {
-      if (this._popovers._hasOpenLightbox()) {
-        this._popovers._closeLightbox();
-        return;
-      }
-      if (this._popovers._hasOpenCard()) {
-        if (!this._popovers._cancelOpenCard()) {
-          this._cancelPendingFlows();
-          this._redraw();
-        }
-        return;
-      }
-      if (this._draftPoints.length > 0 || this._pendingCloudLoop || this._cloudDrag) {
-        if (this._cloudDrag) {
-          this._setPointerCapture(this._cloudDrag._pid, false);
-          if (this._cloudDrag._moved) this._suppressNextClick = true;
-        }
-        this._clearDraft();
+  private _dismissDraftOrCard(commitPoly: boolean): boolean {
+    if (this._popovers._hasOpenLightbox()) {
+      this._popovers._closeLightbox();
+      return true;
+    }
+    if (this._popovers._hasOpenCard()) {
+      if (!this._popovers._cancelOpenCard()) {
+        this._cancelPendingFlows();
         this._redraw();
-        return;
       }
+      return true;
+    }
+    if (this._draftPoints.length > 0 || this._pendingCloudLoop || this._cloudDrag) {
+      if (
+        commitPoly &&
+        !this._cloudDrag &&
+        isPolyKind(this._activeTool) &&
+        this._draftPoints.length >= (this._activeTool === 'polyline' ? 2 : 3)
+      ) {
+        const pts = [...this._draftPoints];
+        this._clearDraft();
+        this._createEnvelopeAndEmit(this._activeTool!, this._buildParams(this._activeTool!, pts));
+        return true;
+      }
+      if (this._cloudDrag) {
+        this._setPointerCapture(this._cloudDrag._pid, false);
+        if (this._cloudDrag._moved) this._suppressNextClick = true;
+      }
+      this._clearDraft();
+      this._redraw();
+      return true;
+    }
+    return false;
+  }
+
+  _handleCanvasContextMenu(): boolean {
+    return !this._disposed && this._dismissDraftOrCard(true);
+  }
+
+  private _onKeyDown(ev: KeyboardEvent): void {
+    if (this._disposed || ev.defaultPrevented || !isStageActiveForDoc(this._deps._stageEl, ev.target)) return;
+    if (ev.key === 'Escape') {
+      if (this._dismissDraftOrCard(false)) return;
       if (this._activeTool) {
         this.setActiveTool(null);
         return;
@@ -1758,6 +1778,20 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     return this._disposed || this._flowGen !== gen;
   }
 
+  private _beginFlow(): [string, () => boolean] {
+    const localId = this._mintLocalId();
+    const gen = ++this._flowGen;
+    let settled = false;
+    return [
+      localId,
+      () => {
+        if (settled || this._isFlowStale(gen)) return false;
+        settled = true;
+        return true;
+      },
+    ];
+  }
+
   private _runTextFlow(
     kind: MarkupKind,
     params: number[],
@@ -1765,13 +1799,11 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     screenPos: [number, number],
     leaderStartWorld?: [number, number],
   ): void {
-    const localId = this._mintLocalId();
-    const gen = ++this._flowGen;
+    const [localId, settle] = this._beginFlow();
     const hasHostHook = typeof this.textHooks.onInputText === 'function';
     const worldTextHeight = 18 / this._scale();
     let curParams = [...params];
     let inlineAnchor: [number, number] | null = null;
-    let settled = false;
 
     const cleanup = () => {
       if (this._pendingTextConfirm === confirm) this._pendingTextConfirm = null;
@@ -1779,8 +1811,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._popovers._closeCard();
     };
     const confirm = (text: string) => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
+      if (!settle()) return;
       cleanup();
       this._emitHint(null);
       const trimmed = text.trim();
@@ -1810,8 +1841,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       );
     };
     const cancel = () => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
+      if (!settle()) return;
       cleanup();
       if (isLeaderKind(kind) && leaderStartWorld) {
         this._draftPoints = [leaderStartWorld];
@@ -1878,8 +1908,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       _isFreehand: boolean;
     },
   ): void {
-    const localId = this._mintLocalId();
-    const gen = ++this._flowGen;
+    const [localId, settle] = this._beginFlow();
+    const gen = this._flowGen;
     const worldTextHeight = 18 / this._scale();
     const bboxWcs = computeParamsBbox(params, 'rev-cloud-leader');
     const screenshotDataUrl = cropRegionPng(
@@ -1889,7 +1919,6 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       bboxWcs,
     );
     let curParams = [...params];
-    let settled = false;
 
     const cleanup = () => {
       if (this._pendingReviewConfirm === confirm) this._pendingReviewConfirm = null;
@@ -1897,8 +1926,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._popovers._closeCard();
     };
     const confirm = (text: string) => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
+      if (!settle()) return;
       cleanup();
       this._emitHint(null);
       const trimmed = text.trim();
@@ -1922,8 +1950,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       );
     };
     const cancel = () => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
+      if (!settle()) return;
       cleanup();
       if (meta) {
         if (meta._isFreehand) this._pendingCloudLoop = meta._regionPts;
@@ -1949,7 +1976,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       cancel,
     };
     this.reviewHooks.onScreenshot?.(screenshotDataUrl, ctx);
-    if (settled || this._isFlowStale(gen)) return;
+    if (this._pendingReviewConfirm !== confirm || this._isFlowStale(gen)) return;
     if (typeof this.reviewHooks.onInputText === 'function') {
       this.reviewHooks.onInputText(ctx);
       return;
@@ -2005,10 +2032,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   }
 
   private _runStampFlow(worldPos: [number, number], screenPos: [number, number]): void {
-    const localId = this._mintLocalId();
-    const gen = ++this._flowGen;
+    const [localId, settle] = this._beginFlow();
     const hasHostHook = typeof this.stampHooks.onStampPlaced === 'function';
-    let settled = false;
 
     const cleanup = () => {
       if (this._pendingStampConfirm === confirm) {
@@ -2018,8 +2043,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._popovers._closeCard();
     };
     const confirm = (data: XCadStampData) => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
+      if (!settle()) return;
       cleanup();
       this._selectedStamp = { ...data };
       const preset: StampPresetId = data.stampPreset ?? 'approved';
@@ -2038,9 +2062,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       );
     };
     const cancel = () => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
-      cleanup();
+      if (settle()) cleanup();
     };
 
     this._pendingStampConfirm = confirm;
@@ -2068,12 +2090,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   }
 
   private _runPhotoPinFlow(worldPos: [number, number], screenPos: [number, number]): void {
-    const localId = this._mintLocalId();
-    const gen = ++this._flowGen;
-    let settled = false;
+    const [localId, settle] = this._beginFlow();
     const confirm = (attachments: XCadAnnotationAttachment[], caption?: string) => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
+      if (!settle()) return;
       this._createEnvelopeAndEmit(
         'photo-pin',
         this._buildParams('photo-pin', [worldPos]),
@@ -2085,9 +2104,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       );
     };
     const cancel = () => {
-      if (settled || this._isFlowStale(gen)) return;
-      settled = true;
-      this._popovers._closeCard();
+      if (settle()) this._popovers._closeCard();
     };
     if (typeof this.photoPinHooks.onSelectPhotos === 'function') {
       this.photoPinHooks.onSelectPhotos({

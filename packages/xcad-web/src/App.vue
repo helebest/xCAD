@@ -2348,16 +2348,6 @@ function canPerformMarkupHistoryMutation(
   );
 }
 
-const markupCanUndo = computed<boolean>(() => {
-  void markupVersion.value;
-  return !markupSyncInFlight.value && canPerformMarkupHistoryMutation(markupManager.peekUndo());
-});
-
-const markupCanRedo = computed<boolean>(() => {
-  void markupVersion.value;
-  return !markupSyncInFlight.value && canPerformMarkupHistoryMutation(markupManager.peekRedo());
-});
-
 function currentMarkupWorldScale(): number {
   const cam = viewer && !viewer.isDisposed() ? viewer.getCamera() : null;
   if (!cam || !Number.isFinite(cam.scale) || cam.scale <= 0) return 1;
@@ -10614,6 +10604,10 @@ function handleCanvasContextMenu(ev: MouseEvent): void {
   if (activeView.value !== 'workbench' || !hasActiveDrawing.value) {
     return;
   }
+  if (printCropActive.value || Boolean(registrationWizard.value?.active)) {
+    closeContextMenu();
+    return;
+  }
   if (twoPointPopoverAnchorWorld.value) {
     handleCancelTwoPointScalePopover();
     return;
@@ -10647,7 +10641,19 @@ function handleCanvasContextMenu(ev: MouseEvent): void {
     exitMeasureMode();
     return;
   }
-  contextMenu.value = { open: true, x: ev.clientX, y: ev.clientY };
+  if (activeTool.value === 'zoom-window') {
+    closeContextMenu();
+    activeTool.value = 'pan';
+    windowZoomRect.value = null;
+    if (viewer && !viewer.isDisposed()) {
+      viewer.setTool('pan');
+    }
+    blurExitedRailFocus('zoom-window');
+    return;
+  }
+  if (activeTool.value === 'pan') {
+    contextMenu.value = { open: true, x: ev.clientX, y: ev.clientY };
+  }
 }
 
 function closeContextMenu(): void {
@@ -13055,6 +13061,7 @@ onUnmounted(() => {
       :precision="measurePrecision"
       :calibration-factor="activeCalibrationFactor"
       :calibration-preset-label="activeCalibrationState.presetLabel"
+      :has-source-unit-override="measureSourceUnitOverride !== null"
       @close="handleCloseMeasureLedger"
       @update:display-unit="handleSetMeasureDisplayUnit"
       @update:precision="handleSetMeasurePrecision"
@@ -13072,7 +13079,6 @@ onUnmounted(() => {
       :available-spaces="availableMeasureSpaces"
       :calibration-factor="activeCalibrationFactor"
       :calibration-preset-label="activeCalibrationState.presetLabel"
-      :precision="measurePrecision"
       :source-unit-override="measureSourceUnitOverride"
       :detected-ins-units="activeMeasureUnitMeta.insUnits"
       :two-point-raw-length="activeTwoPointRawLength"
@@ -13083,7 +13089,6 @@ onUnmounted(() => {
       @reset-calibration="handleResetCalibration"
       @start-two-point-pick="handleStartTwoPointCalibrationPick('dialog')"
       @apply-two-point-calibration="handleApplyTwoPointCalibration"
-      @update:precision="handleSetMeasurePrecision"
       @update:source-unit-override="handleSetMeasureSourceUnitOverride"
     />
 
@@ -13103,8 +13108,6 @@ onUnmounted(() => {
       :markups-visible="markupsVisible"
       :ledger-open="markupListOpen"
       :item-count="activeMarkupItems.length"
-      :can-undo="markupCanUndo"
-      :can-redo="markupCanRedo"
       :can-create-annotation="canCreateAnnotation"
       :stamp-picker-open="stampPickerOpen"
       :stamp-preset="stampPreset"
@@ -13126,8 +13129,6 @@ onUnmounted(() => {
       @update:review-shape="handleSetMarkupReviewShape"
       @update:review-border-style="handleSetMarkupReviewBorderStyle"
       @toggle-visible="handleToggleMarkupsVisible"
-      @undo="handleMarkupUndo"
-      @redo="handleMarkupRedo"
       @update:stamp-picker-open="stampPickerOpen = $event"
       @update:stamp-preset="stampPreset = $event"
       @update:stamp-custom-title="stampCustomTitle = $event"
@@ -13342,10 +13343,8 @@ onUnmounted(() => {
       :x="contextMenu.x"
       :y="contextMenu.y"
       @close="closeContextMenu"
-      @fit="handleFitExtents"
-      @zoom-window="handleToggleZoomWindow"
-      @toggle-background="toggleBackgroundTheme"
-      @toggle-layers="layerPanelOpen = !layerPanelOpen"
+      @measure="handleToggleMeasureMode"
+      @markup="handleToggleMarkupMode"
     />
   </div>
 </template>

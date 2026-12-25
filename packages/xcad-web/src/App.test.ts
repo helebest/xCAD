@@ -307,21 +307,60 @@ describe('@xcad/web Workbench App', () => {
     client.dispose();
   });
 
-  it('opens canvas context menu on right-click and closes on Escape', async () => {
+  it('opens 2-item canvas context menu (测量/批注) in pan mode, closes on Escape, activates measure/markup, and exits zoom-window to pan on right-click', async () => {
     const client = createMockClient({ healthOk: true });
-    const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
+    const wrapper = mount(App, { props: { client, initialView: 'workbench' }, attachTo: document.body });
     await openStubDrawingInApp(wrapper);
 
     await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', {
       clientX: 200,
       clientY: 180,
     });
-    expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(true);
+    const menu = wrapper.get('[data-testid="canvas-context-menu"]');
+    expect(menu.find('[data-testid="ctx-measure"]').exists()).toBe(true);
+    expect(menu.find('[data-testid="ctx-markup"]').exists()).toBe(true);
+    expect(menu.find('[data-testid="ctx-fit"]').exists()).toBe(false);
+    expect(menu.find('[data-testid="ctx-zoom-window"]').exists()).toBe(false);
+    expect(menu.find('[data-testid="ctx-toggle-bg"]').exists()).toBe(false);
+    expect(menu.find('[data-testid="ctx-layers"]').exists()).toBe(false);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
     });
+
+    // Clicking ctx-measure enters Measure mode
+    await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 200, clientY: 180 });
+    await wrapper.get('[data-testid="ctx-measure"]').trigger('click');
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
+
+    // Right-click in idle Measure exits to Pan
+    await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 200, clientY: 180 });
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+
+    // Clicking ctx-markup enters Markup mode
+    await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 200, clientY: 180 });
+    await wrapper.get('[data-testid="ctx-markup"]').trigger('click');
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
+
+    // Right-click in idle Markup exits to Pan
+    await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 200, clientY: 180 });
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+
+    // Zoom-window mode: right-click exits directly to Pan without opening context menu and blurs rail button
+    const zoomBtn = wrapper.get('[data-testid="tool-zoom-window"]');
+    (zoomBtn.element as HTMLButtonElement).focus();
+    await zoomBtn.trigger('click');
+    expect(zoomBtn.attributes('aria-pressed')).toBe('true');
+    await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 240, clientY: 200 });
+    expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe('false');
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+    expect(document.activeElement).not.toBe(zoomBtn.element);
 
     wrapper.unmount();
     client.dispose();

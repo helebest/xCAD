@@ -393,11 +393,23 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     const focusedTag = await page.evaluate(() => document.activeElement?.tagName ?? '');
     expect(['BUTTON', 'INPUT']).toContain(focusedTag);
 
-    // Canvas right-click opens context menu and Escape dismisses it.
+    // Canvas right-click opens 2-item context menu (测量/批注) and Escape dismisses it.
     await page.getByTestId('cad-canvas').click({ button: 'right', position: { x: 200, y: 200 } });
-    await expect(page.getByTestId('canvas-context-menu')).toBeVisible();
+    const ctxMenu = page.getByTestId('canvas-context-menu');
+    await expect(ctxMenu).toBeVisible();
+    await expect(ctxMenu.getByTestId('ctx-measure')).toBeVisible();
+    await expect(ctxMenu.getByTestId('ctx-markup')).toBeVisible();
+    await expect(ctxMenu.getByTestId('ctx-fit')).toHaveCount(0);
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('canvas-context-menu')).toHaveCount(0);
+    await expect(ctxMenu).toHaveCount(0);
+
+    // Zoom-window right-click exits directly back to Pan without opening context menu.
+    await page.getByTestId('tool-zoom-window').click();
+    await expect(page.getByTestId('tool-zoom-window')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('cad-canvas').click({ button: 'right', position: { x: 220, y: 220 } });
+    await expect(ctxMenu).toHaveCount(0);
+    await expect(page.getByTestId('tool-zoom-window')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
 
     // Non-blocking Display Settings floating panel opens and Escape dismisses it.
     await page.getByTestId('btn-display-settings').click();

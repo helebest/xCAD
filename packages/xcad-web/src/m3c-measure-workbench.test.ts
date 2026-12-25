@@ -324,19 +324,20 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
     expect(wrapper.emitted('collapse')).toBeTruthy();
   });
 
-  it('supports space-scoped preset/custom calibration, 2-point reference calibration, precision 0..6, and INSUNITS override', async () => {
+  it('supports space-scoped preset/custom calibration, 2-point reference calibration, and INSUNITS override (omitting duplicate precision selector)', async () => {
     const wrapper = mount(MeasureCalibrationDialog, {
       props: {
         open: true,
         activeSpace: VP_1_100_TILTED,
         calibrationFactor: 1,
-        precision: 2,
         sourceUnitOverride: null,
         detectedInsUnits: 4,
         twoPointRawLength: 50,
       },
     });
 
+    expect(wrapper.get('#measure-calibration-title').text().trim()).toBe('比例校准与源单位');
+    expect(wrapper.find('[data-testid="cal-precision-select"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="cal-active-space"]').text()).toContain('视口 #2 (1:100)');
     expect(wrapper.get('[data-testid="cal-raw-distance"]').text()).toContain('50');
 
@@ -354,9 +355,6 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
     await wrapper.get('[data-testid="cal-real-unit-select"]').setValue('mm');
     await wrapper.get('[data-testid="btn-cal-apply-two-point"]').trigger('click');
     expect(wrapper.emitted('applyTwoPointCalibration')?.[0]).toEqual([1000, 'mm']);
-
-    await wrapper.get('[data-testid="cal-precision-select"]').setValue('4');
-    expect(wrapper.emitted('update:precision')?.[0]).toEqual([4]);
 
     await wrapper.get('[data-testid="cal-source-unit-select"]').setValue('21');
     expect(wrapper.emitted('update:sourceUnitOverride')?.[0]).toEqual([21]);
@@ -592,7 +590,6 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
         availableSpaces: [paperSpace, VP_1_100_TILTED],
         calibrationFactor: 1,
         calibrationPresetLabel: '1:1',
-        precision: 2,
         sourceUnitOverride: null,
       },
     });

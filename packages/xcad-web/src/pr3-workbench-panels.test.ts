@@ -9,6 +9,7 @@ import {
   type ViewerLayerState,
 } from '@xcad/sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextTick } from 'vue';
 import App from './App.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import BookmarkPanel from './components/BookmarkPanel.vue';
@@ -330,8 +331,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           markupsVisible: true,
           ledgerOpen: false,
           itemCount: 0,
-          canUndo: false,
-          canRedo: false,
           canCreateAnnotation: true,
         },
       });
@@ -644,6 +643,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           items: [coordItem, selfIntersectingArea],
           selectedId: 'm-coord',
         },
+        attachTo: document.body,
       });
 
       expect(wrapper.find('[data-testid="measure-warning-tilted-3d"]').text()).toContain(
@@ -652,20 +652,32 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="measure-warning-self-intersecting"]').text()).toContain(
         '自交净面积',
       );
-      const precisionSelect = wrapper.get('[data-testid="measure-precision-select"]')
-        .element as HTMLSelectElement;
-      expect(Array.from(precisionSelect.options).map((o) => o.value)).toEqual([
-        '0',
-        '1',
-        '2',
-        '3',
-        '4',
-        '5',
-        '6',
+      const precisionTrigger = wrapper.get('[data-testid="measure-precision-select"]');
+      expect(precisionTrigger.text()).toContain('5位');
+      await precisionTrigger.trigger('click');
+      let precOptions: HTMLElement[] = [];
+      await vi.waitFor(() => {
+        precOptions = Array.from(
+          document.body.querySelectorAll<HTMLElement>('[data-testid^="measure-precision-option-"]'),
+        );
+        expect(precOptions).toHaveLength(7);
+      });
+      expect(precOptions.map((o) => o.getAttribute('data-testid'))).toEqual([
+        'measure-precision-option-0',
+        'measure-precision-option-1',
+        'measure-precision-option-2',
+        'measure-precision-option-3',
+        'measure-precision-option-4',
+        'measure-precision-option-5',
+        'measure-precision-option-6',
       ]);
-      expect(precisionSelect.value).toBe('5');
+      expect(
+        document.body
+          .querySelector('[data-testid="measure-precision-option-5"]')
+          ?.getAttribute('aria-selected'),
+      ).toBe('true');
 
-      // Narrow-screen rail clearance & min-w-0 select overflow protection
+      // Narrow-screen rail clearance & min-w-0 trigger overflow protection
       expect(wrapper.get('[data-testid="measure-ledger-panel"]').classes().join(' ')).toContain(
         'max-[640px]:max-w-[calc(100vw-88px)]',
       );
@@ -741,8 +753,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           markupsVisible: true,
           ledgerOpen: false,
           itemCount: 2,
-          canUndo: false,
-          canRedo: false,
           canCreateAnnotation: false,
         },
       });

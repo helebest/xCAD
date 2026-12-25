@@ -171,8 +171,6 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
         markupsVisible: true,
         ledgerOpen: false,
         itemCount: 1,
-        canUndo: true,
-        canRedo: true,
         canCreateAnnotation: false,
         stampPickerOpen: true,
         stampPreset: 'approved',
@@ -184,9 +182,9 @@ describe('Atomic 8+1 Capabilities UI Gating Matrix (@xcad/web)', () => {
     expect((subWrap.get('[data-testid="markup-tool-rect"]').element as HTMLButtonElement).disabled).toBe(true);
     expect(subWrap.find('[data-testid="stamp-picker-popover"]').exists()).toBe(false);
     expect((subWrap.get('[data-testid="btn-markup-toggle-visible"]').element as HTMLButtonElement).disabled).toBe(false);
-    // History undo/redo buttons follow operation-specific canUndo/canRedo, not creation-only canCreateAnnotation
-    expect((subWrap.get('[data-testid="btn-markup-undo"]').element as HTMLButtonElement).disabled).toBe(false);
-    expect((subWrap.get('[data-testid="btn-markup-redo"]').element as HTMLButtonElement).disabled).toBe(false);
+    // Header omits undo/redo icon buttons (keyboard Ctrl/Cmd+Z & Ctrl/Cmd+Shift+Z remain active)
+    expect(subWrap.find('[data-testid="btn-markup-undo"]').exists()).toBe(false);
+    expect(subWrap.find('[data-testid="btn-markup-redo"]').exists()).toBe(false);
     subWrap.unmount();
 
     const ownAnn: AnnotationItem = createLocalAnnotation({

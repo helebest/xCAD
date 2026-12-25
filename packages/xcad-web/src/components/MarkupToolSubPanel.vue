@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import {
-  RiArrowGoBackLine,
-  RiArrowGoForwardLine,
   RiArrowRightUpLine,
   RiAwardLine,
   RiCheckboxBlankCircleLine,
@@ -101,8 +99,6 @@ const props = withDefaults(
     markupsVisible: boolean;
     ledgerOpen: boolean;
     itemCount: number;
-    canUndo: boolean;
-    canRedo: boolean;
     canCreateAnnotation?: boolean;
     stampPickerOpen: boolean;
     stampPreset: StampPresetId;
@@ -139,8 +135,6 @@ const emit = defineEmits<{
   'update:reviewShape': [shape: MarkupReviewRegionShape];
   'update:reviewBorderStyle': [style: MarkupTextBorderStyle];
   toggleVisible: [];
-  undo: [];
-  redo: [];
   'update:stampPickerOpen': [open: boolean];
   'update:stampPreset': [preset: StampPresetId];
   'update:stampCustomTitle': [value: string];
@@ -235,24 +229,6 @@ function handleSelectTool(kind: MarkupKind): void {
         <h2 class="m-0 text-section font-medium text-foreground truncate">批注</h2>
       </div>
       <div class="inline-flex items-center gap-0.5 shrink-0">
-        <IconButton
-          label="撤销批注操作 (Ctrl+Z)"
-          :disabled="!canUndo"
-          class="min-w-6 min-h-6"
-          data-testid="btn-markup-undo"
-          @click="emit('undo')"
-        >
-          <RiArrowGoBackLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
-        </IconButton>
-        <IconButton
-          label="重做批注操作 (Ctrl+Shift+Z)"
-          :disabled="!canRedo"
-          class="min-w-6 min-h-6"
-          data-testid="btn-markup-redo"
-          @click="emit('redo')"
-        >
-          <RiArrowGoForwardLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
-        </IconButton>
         <IconButton
           label="关闭批注面板"
           class="min-w-6 min-h-6"
