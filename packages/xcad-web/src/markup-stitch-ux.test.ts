@@ -131,8 +131,6 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         markupsVisible: true,
         ledgerOpen: false,
         itemCount: 3,
-        canUndo: true,
-        canRedo: false,
         canCreateAnnotation: true,
         stampPickerOpen: false,
         stampPreset: 'urgent',
@@ -227,7 +225,9 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
     expect(wrapper.emitted('update:ledgerOpen')?.[0]).toEqual([true]);
 
-    // Header close button uses × icon & "关闭批注面板" label and emits collapse (wired to exitMarkupMode in App.vue)
+    // Header omits undo/redo buttons and uses × icon & "关闭批注面板" label (wired to exitMarkupMode in App.vue)
+    expect(wrapper.find('[data-testid="btn-markup-undo"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-markup-redo"]').exists()).toBe(false);
     const closeBtn = wrapper.get('[data-testid="btn-markup-subpanel-collapse"]');
     expect(closeBtn.attributes('aria-label')).toBe('关闭批注面板');
     await closeBtn.trigger('click');
@@ -246,8 +246,6 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         markupsVisible: true,
         ledgerOpen: false,
         itemCount: 2,
-        canUndo: false,
-        canRedo: false,
         canCreateAnnotation: true,
         stampPickerOpen: false,
         stampPreset: 'urgent',
@@ -299,8 +297,6 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
         markupsVisible: true,
         ledgerOpen: false,
         itemCount: 1,
-        canUndo: false,
-        canRedo: false,
         canCreateAnnotation: true,
         stampPickerOpen: false,
         stampPreset: 'urgent',
@@ -983,8 +979,10 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       await flushPromises();
       expect(wrapper.find('[data-testid="markup-list-row-ann-s1"]').exists()).toBe(false);
 
-      // 2. Undo deletion via btn-markup-undo -> re-creates ann-s2 and MUST NOT tombstone ann-s2!
-      await wrapper.get('[data-testid="btn-markup-undo"]').trigger('click');
+      // 2. Header has NO undo/redo icons; undo deletion via keyboard Ctrl+Z -> re-creates ann-s2 and MUST NOT tombstone ann-s2!
+      expect(wrapper.find('[data-testid="btn-markup-undo"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-markup-redo"]').exists()).toBe(false);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, cancelable: true }));
       await flushPromises();
       expect(createdCount).toBe(1);
       expect(wrapper.find('[data-testid="markup-list-row-ann-s2"]').exists()).toBe(true);

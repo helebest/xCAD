@@ -670,7 +670,9 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(page.getByTestId('markup-step-hint')).toHaveText(
       '按住拖动绘制云线（回起点闭合），或依次点击顶点',
     );
-    await page.getByTestId('btn-markup-undo').click();
+    await expect(page.getByTestId('btn-markup-undo')).toHaveCount(0);
+    await expect(page.getByTestId('btn-markup-redo')).toHaveCount(0);
+    await page.keyboard.press('ControlOrMeta+z');
     await expect(page.getByTestId('markup-subpanel-ledger-count')).toHaveText(
       String(beforeCloudCount),
     );

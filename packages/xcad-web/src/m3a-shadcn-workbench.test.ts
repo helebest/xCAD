@@ -717,7 +717,11 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
 
     // Right-click canvas to open ContextMenu while LayerPanel is open.
     await appWrap.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 200, clientY: 180 });
-    expect(appWrap.find('[data-testid="canvas-context-menu"]').exists()).toBe(true);
+    const ctxMenu = appWrap.get('[data-testid="canvas-context-menu"]');
+    expect(ctxMenu.classes()).toContain('min-w-[144px]');
+    expect(ctxMenu.find('[data-testid="ctx-measure"]').exists()).toBe(true);
+    expect(ctxMenu.find('[data-testid="ctx-markup"]').exists()).toBe(true);
+    expect(ctxMenu.find('[data-testid="ctx-fit"]').exists()).toBe(false);
 
     // First Escape closes ONLY ContextMenu; LayerPanel MUST stay open!
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));

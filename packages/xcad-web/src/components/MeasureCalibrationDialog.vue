@@ -22,11 +22,6 @@ const PRESET_OPTIONS: readonly SelectOption[] = [
   })),
 ];
 
-const PRECISION_OPTIONS: readonly SelectOption[] = [0, 1, 2, 3, 4, 5, 6].map((n) => ({
-  value: String(n),
-  label: `${n} 位小数`,
-}));
-
 const REAL_UNIT_OPTIONS: readonly SelectOption[] = [
   { value: 'mm', label: 'mm' },
   { value: 'cm', label: 'cm' },
@@ -52,7 +47,6 @@ const props = withDefaults(
     availableSpaces?: readonly MeasureSpaceDescriptor[];
     calibrationFactor: number;
     calibrationPresetLabel?: string | null;
-    precision: number;
     sourceUnitOverride: number | null;
     detectedInsUnits?: number;
     twoPointRawLength?: number | null;
@@ -73,7 +67,6 @@ const emit = defineEmits<{
   resetCalibration: [];
   startTwoPointPick: [];
   applyTwoPointCalibration: [knownRealLength: number, knownUnit: MeasureDisplayUnit];
-  'update:precision': [precision: number];
   'update:sourceUnitOverride': [code: number | null];
 }>();
 
@@ -145,13 +138,6 @@ function handleApplyTwoPoint(): void {
   }
 }
 
-function handlePrecisionChange(val: string): void {
-  const n = Number(val);
-  if (Number.isInteger(n) && n >= 0 && n <= 6) {
-    emit('update:precision', n);
-  }
-}
-
 function handleSourceUnitChange(val: string): void {
   if (val === 'auto') {
     emit('update:sourceUnitOverride', null);
@@ -173,7 +159,7 @@ function handleRealUnitChange(val: string): void {
 <template>
   <Dialog
     :open="open"
-    title="比例校准与单位精度"
+    title="比例校准与源单位"
     title-id="measure-calibration-title"
     close-label="关闭比例校准"
     close-test-id="measure-calibration-close"
@@ -325,25 +311,8 @@ function handleRealUnitChange(val: string): void {
       </div>
     </div>
 
-    <!-- Decimal Precision & Source $INSUNITS Override -->
+    <!-- Source $INSUNITS Override -->
     <div class="flex flex-col gap-2.5 px-4 py-3">
-      <div class="flex items-center justify-between gap-3">
-        <div class="flex flex-col gap-0.5">
-          <label for="cal-precision-select" class="text-body font-medium text-foreground">
-            小数显示精度
-          </label>
-          <span class="text-meta text-text-secondary">对当前所有测量读数实时生效（0–6 位）</span>
-        </div>
-        <Select
-          id="cal-precision-select"
-          :model-value="String(precision)"
-          :options="PRECISION_OPTIONS"
-          numeric
-          data-testid="cal-precision-select"
-          @update:model-value="handlePrecisionChange"
-        />
-      </div>
-
       <div class="flex items-center justify-between gap-3">
         <div class="flex flex-col gap-0.5">
           <label for="cal-source-unit-select" class="text-body font-medium text-foreground">

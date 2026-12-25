@@ -392,14 +392,25 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       await page.screenshot({ path: screenshotPath, fullPage: true });
     }
 
-    // M-08: Live lossless unit switching mm -> m -> ft -> mm
-    await page.getByTestId('measure-unit-select').selectOption('m');
+    // M-08: Live lossless unit switching mm -> m -> ft -> mm via themed Popover Listbox
+    await page.getByTestId('measure-unit-select').click();
+    await expect(page.getByTestId('measure-unit-listbox')).toBeVisible();
+    await page.getByTestId('measure-unit-option-m').click();
     await expect(firstCallout).toContainText('0.12 m');
 
-    await page.getByTestId('measure-unit-select').selectOption('ft');
+    await page.getByTestId('measure-unit-select').click();
+    await page.getByTestId('measure-unit-option-ft').click();
     await expect(firstCallout).toContainText('0.39 ft');
 
-    await page.getByTestId('measure-unit-select').selectOption('mm');
+    // Escape closes ONLY the open unit listbox without closing MeasureLedgerPanel
+    await page.getByTestId('measure-unit-select').click();
+    await expect(page.getByTestId('measure-unit-listbox')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('measure-unit-listbox')).toHaveCount(0);
+    await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
+
+    await page.getByTestId('measure-unit-select').click();
+    await page.getByTestId('measure-unit-option-mm').click();
     await expect(firstCallout).toContainText('120.00 mm');
 
     // Close right ledger so canvas-only direct deletion is verified without opening ledger
@@ -514,10 +525,12 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(paperCallout).toContainText('300.00 mm');
     await expect(vpCallout).toContainText('5000.00 mm');
 
-    // 4. Precision 0..6 live update via right-hand MeasureLedgerPanel
+    // 4. Precision 0..6 live update via right-hand MeasureLedgerPanel themed Popover Listbox
     await page.getByTestId('toggle-measure-ledger').check();
     await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
-    await page.getByTestId('measure-precision-select').selectOption('4');
+    await page.getByTestId('measure-precision-select').click();
+    await expect(page.getByTestId('measure-precision-listbox')).toBeVisible();
+    await page.getByTestId('measure-precision-option-4').click();
     await expect(vpCallout).toContainText('5000.0000 mm');
 
     // 5. Switch to Model layout and back to Paper layout via LayoutPanel -> session ledger persists!

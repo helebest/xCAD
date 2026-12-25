@@ -494,8 +494,6 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           stampCustomAuthor: '',
           stampCustomDate: '',
           markupsVisible: true,
-          canUndo: false,
-          canRedo: false,
           itemCount: 0,
           ledgerOpen: false,
           canCreateAnnotation: true,

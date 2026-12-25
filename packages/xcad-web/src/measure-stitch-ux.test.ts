@@ -427,36 +427,116 @@ describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () 
         precision: 2,
         calibrationFactor: 100,
         calibrationPresetLabel: '1:100',
+        hasSourceUnitOverride: false,
       },
+      attachTo: document.body,
     });
 
     expect(wrapper.find('[data-testid="btn-measure-export-csv"]').exists()).toBe(false);
     expect(wrapper.find('.font-mono').exists()).toBe(false);
+    expect(wrapper.find('select').exists()).toBe(false);
     const ledgerCount = wrapper.get('[data-testid="measure-ledger-count"]');
     expect(ledgerCount.classes()).toContain('font-sans');
     expect(ledgerCount.classes()).toContain('text-control');
     expect(ledgerCount.classes()).toContain('leading-none');
     expect(ledgerCount.classes()).toContain('tabular-nums');
 
+    const settingsStrip = wrapper.get('[data-testid="measure-ledger-settings-strip"]');
+    expect(settingsStrip.classes()).toContain('grid');
+    expect(settingsStrip.classes()).toContain('grid-cols-3');
+
     const unitSelect = wrapper.get('[data-testid="measure-unit-select"]');
     const precisionSelect = wrapper.get('[data-testid="measure-precision-select"]');
+    const calBtn = wrapper.get('[data-testid="btn-measure-calibration"]');
     const scaleBadge = wrapper.get('[data-testid="measure-ledger-scale-badge"]');
     expect(unitSelect.classes()).toContain('font-sans');
     expect(unitSelect.classes()).toContain('text-control');
     expect(unitSelect.classes()).toContain('leading-none');
+    expect(unitSelect.text()).toContain('单位');
+    expect(unitSelect.text()).toContain('mm');
+    expect(unitSelect.attributes('aria-label')).toBe('测量显示单位 mm');
     expect(precisionSelect.classes()).toContain('font-sans');
     expect(precisionSelect.classes()).toContain('text-control');
     expect(precisionSelect.classes()).toContain('leading-none');
+    expect(precisionSelect.text()).toContain('精度');
+    expect(precisionSelect.text()).toContain('2位');
+    expect(precisionSelect.attributes('aria-label')).toBe('测量小数精度 2位');
     expect(scaleBadge.classes()).toContain('font-sans');
     expect(scaleBadge.classes()).toContain('text-control');
     expect(scaleBadge.classes()).toContain('leading-none');
     expect(scaleBadge.text()).toContain('1:100');
+    expect(calBtn.text()).toContain('比例');
+    expect(calBtn.attributes('aria-label')).toBe('比例校准与源单位设置 1:100');
+    // Active calibration (1:100 != 1:1) lights amber emphasis
+    expect(calBtn.classes()).toContain('border-focus-accent-border');
+    expect(calBtn.classes()).toContain('bg-focus-accent-surface');
+    expect(calBtn.classes()).toContain('text-focus-accent');
+
+    // Reset to 1:1 with no source unit override -> neutral state
+    await wrapper.setProps({ calibrationFactor: 1, calibrationPresetLabel: '1:1', hasSourceUnitOverride: false });
+    expect(calBtn.classes()).not.toContain('bg-focus-accent-surface');
+    expect(calBtn.classes()).toContain('bg-surface');
+    expect(calBtn.attributes('aria-label')).toBe('比例校准与源单位设置 1:1');
+
+    // Manual source unit override even at 1:1 -> amber emphasis
+    await wrapper.setProps({ hasSourceUnitOverride: true });
+    expect(calBtn.classes()).toContain('border-focus-accent-border');
+    expect(calBtn.classes()).toContain('bg-focus-accent-surface');
+    expect(calBtn.classes()).toContain('text-focus-accent');
 
     expect(wrapper.get('[data-testid="measure-unit-equivalents"]').text()).toContain('100.00');
-    await unitSelect.setValue('m');
+
+    // Open themed Unit listbox popover -> first-open auto-focuses current option -> click 'm' -> emits update:displayUnit
+    await unitSelect.trigger('click');
+    let unitListbox: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      unitListbox = document.body.querySelector<HTMLElement>('[data-testid="measure-unit-listbox"]');
+      expect(unitListbox).not.toBeNull();
+      expect(document.activeElement).toBe(
+        document.body.querySelector('[data-testid="measure-unit-option-mm"]'),
+      );
+    });
+    expect(unitListbox!.getAttribute('role')).toBe('listbox');
+    const unitOptM = document.body.querySelector<HTMLElement>('[data-testid="measure-unit-option-m"]');
+    expect(unitOptM?.textContent).toContain('米 (m)');
+    unitOptM?.click();
+    await nextTick();
     expect(wrapper.emitted('update:displayUnit')?.[0]).toEqual(['m']);
-    await precisionSelect.setValue('4');
-    expect(wrapper.emitted('update:precision')?.[0]).toEqual([4]);
+
+    // Open themed Precision listbox popover -> keyboard ArrowDown + Enter selects next option (3)
+    await precisionSelect.trigger('click');
+    let precListbox: HTMLElement | null = null;
+    await vi.waitFor(() => {
+      precListbox = document.body.querySelector<HTMLElement>(
+        '[data-testid="measure-precision-listbox"]',
+      );
+      expect(precListbox).not.toBeNull();
+      expect(document.activeElement).toBe(
+        document.body.querySelector('[data-testid="measure-precision-option-2"]'),
+      );
+    });
+    expect(precListbox!.getAttribute('role')).toBe('listbox');
+    precListbox!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+    );
+    await nextTick();
+    precListbox!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    await nextTick();
+    expect(wrapper.emitted('update:precision')?.[0]).toEqual([3]);
+
+    // Open Unit popover and press Escape -> closes ONLY popover, returns focus to trigger, does NOT emit panel close!
+    await unitSelect.trigger('click');
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[data-testid="measure-unit-listbox"]')).not.toBeNull();
+    });
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      expect(unitSelect.attributes('aria-expanded')).toBe('false');
+      expect(document.activeElement).toBe(unitSelect.element);
+    });
+    expect(wrapper.emitted('close')).toBeUndefined();
 
     const row = wrapper.get(`[data-testid="measure-ledger-item-${items[0]!.record.id}"]`);
     expect(row.text()).toContain('M1');

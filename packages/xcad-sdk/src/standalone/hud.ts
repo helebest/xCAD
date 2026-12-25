@@ -6,12 +6,13 @@ import type {
   StampPresetId,
 } from '../markup/types.js';
 import type { XCadViewer } from '../viewer.js';
-import { buildStampGrid } from './annotation-popovers.js';
+import { buildStampGrid, clamp } from './annotation-popovers.js';
 import {
   SDK_ANNOTATION_COLORS,
   SDK_ANNOTATION_LINE_WIDTHS,
   type XCadAnnotationsEngine,
   isStageActiveForDoc,
+  isTargetInsideNode,
 } from './annotations-engine.js';
 import { REMIX_ICON_PATHS, createRemixIconSvg, type RemixIconName } from './icons.js';
 import type { XCadSdkStrings } from './i18n.js';
@@ -102,11 +103,32 @@ export function createDomBtn(
   return btn;
 }
 
-function clearElement(node: HTMLElement): void {
-  while (node.children.length > 0) {
-    node.children[node.children.length - 1]?.remove();
-  }
-  node.textContent = '';
+export function buildPopoverHeader(
+  doc: Document,
+  title: string,
+  titleIcon: RemixIconName | null,
+  closeIcon: 'close' | 'collapseLeft',
+  closeLabel: string,
+  onClose: () => void,
+  closeAttr = 'data-xcad-popover-close',
+  extraAction?: HTMLElement,
+): HTMLDivElement {
+  return createDomEl(doc, 'div', 'xcad-sdk-popover-header', undefined, [
+    createDomEl(doc, 'div', 'xcad-sdk-popover-title-wrap', undefined, [
+      titleIcon ? createRemixIconSvg(doc, titleIcon, 'xcad-sdk-popover-title-icon') : null,
+      createDomEl(doc, 'div', 'xcad-sdk-popover-title', undefined, [title]),
+    ]),
+    createDomEl(doc, 'div', 'xcad-sdk-popover-header-actions', undefined, [
+      extraAction,
+      createDomBtn(
+        doc,
+        'xcad-sdk-icon-btn',
+        { 'aria-label': closeLabel, [closeAttr]: '1' },
+        [createRemixIconSvg(doc, closeIcon)],
+        onClose,
+      ),
+    ]),
+  ]);
 }
 
 function themeModeIcon(mode: XCadBackgroundMode): RemixIconName {
@@ -192,6 +214,7 @@ export class XCadSdkHud {
   private _topRightEl: HTMLDivElement | null = null;
   private _popoverEl: HTMLDivElement | null = null;
   private _stampPopoverEl: HTMLDivElement | null = null;
+  private _ctxMenuEl: HTMLDivElement | null = null;
   private _measureHintTextEl: HTMLElement | null = null;
   private _measureArcStep = 0;
   private _activePopover: PopoverKind = null;
@@ -217,15 +240,37 @@ export class XCadSdkHud {
   private _sceneGen = 0;
   private readonly _buttonRefs = new Map<string, HTMLButtonElement>();
   private readonly _onKeyDown: (ev: KeyboardEvent) => void;
+  private readonly _onCtxDocEvent: (ev: Event) => void;
   private _disposed = false;
 
   constructor(stageEl: HTMLElement, config: HudConfig) {
     this._stageEl = stageEl;
     this._doc = stageEl.ownerDocument ?? document;
     this._config = config;
+    this._onCtxDocEvent = (ev) => {
+      const menu = this._ctxMenuEl;
+      if (!menu) return;
+      if (ev.type === 'keydown') {
+        if ((ev as KeyboardEvent).key === 'Escape') {
+          ev.preventDefault?.();
+          ev.stopImmediatePropagation?.();
+          this._closeContextMenu();
+        }
+        return;
+      }
+      if (
+        (ev as Event & { composedPath?: () => EventTarget[] }).composedPath?.().includes(menu) ||
+        isTargetInsideNode(menu, ev.target)
+      ) {
+        return;
+      }
+      this._closeContextMenu();
+    };
     this._onKeyDown = (ev) => {
       if (ev.key !== 'Escape' || !isStageActiveForDoc(this._stageEl, ev.target)) return;
-      if (this._activeMeasureTool !== null) {
+      if (this._closeContextMenu()) {
+        ev.preventDefault?.();
+      } else if (this._activeMeasureTool !== null) {
         this._setActiveMeasureTool(null);
       } else if (this._windowZoomActive) {
         this._windowZoomActive = false;
@@ -388,6 +433,7 @@ export class XCadSdkHud {
     );
     pushIfVisible(viewportBtns, 'viewport', 'fit', 'fit', s.fit, () => this._config._viewer.fitExtents());
     pushIfVisible(viewportBtns, 'viewport', 'zoomWindow', 'zoomWindow', s.zoomWindow, () => {
+      this._closeContextMenu();
       if (this._activeMeasureTool !== null) this._setActiveMeasureTool(null);
       if (this._activeAnnotationTool !== null) this._setActiveAnnotationTool(null);
       if (this._activePopover === 'measures' || this._activePopover === 'annotations') {
@@ -524,7 +570,72 @@ export class XCadSdkHud {
     }
   }
 
-  private _enterPanMode(): void {
+  private _bindCtxDoc(on: boolean): void {
+    const m = on ? 'addEventListener' : 'removeEventListener';
+    this._doc[m]('pointerdown', this._onCtxDocEvent, true);
+    this._doc[m]('keydown', this._onCtxDocEvent, true);
+  }
+
+  _getActiveMode(): 'zoom-window' | 'measures' | 'annotations' | 'pan' {
+    if (this._windowZoomActive) return 'zoom-window';
+    if (this._activeAnnotationTool !== null) return 'annotations';
+    if (this._activeMeasureTool !== null) return 'measures';
+    return this._activePopover === 'annotations' || this._activePopover === 'measures'
+      ? this._activePopover
+      : 'pan';
+  }
+
+  _closeContextMenu(): boolean {
+    if (!this._ctxMenuEl) return false;
+    this._ctxMenuEl.remove();
+    this._ctxMenuEl = null;
+    this._bindCtxDoc(false);
+    return true;
+  }
+
+  _openContextMenu(stageX: number, stageY: number): boolean {
+    this._closeContextMenu();
+    if (this._disposed) return false;
+    const { _strings: s, _callbacks: cb } = this._config;
+    const entries = (['measures', 'annotations'] as const).filter((id) => !this._isGroupHidden(id));
+    if (!entries.length) return false;
+
+    const itemBtns = entries.map((id) =>
+      this._btn('xcad-sdk-ctx-item', { role: 'menuitem', 'data-xcad-ctx': id }, [this._icon(id), s[id]], () => {
+        if (this._disposed) return;
+        this._closeContextMenu();
+        cb._onCommandTrigger(id, id);
+        if (!this._disposed) this._toggleLeftToolPopover(id);
+      }),
+    );
+
+    const menu = this._el('div', 'xcad-sdk-ctx-menu', { role: 'menu', 'data-xcad-ctx-menu': '1' }, itemBtns);
+    menu.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault?.();
+        ev.stopPropagation?.();
+        this._closeContextMenu();
+      } else if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault?.();
+        const activeEl =
+          (this._stageEl.getRootNode?.() as Document | ShadowRoot | undefined)?.activeElement ??
+          this._doc.activeElement;
+        const idx = itemBtns.indexOf(activeEl as HTMLButtonElement);
+        itemBtns[(idx + (ev.key === 'ArrowDown' ? 1 : itemBtns.length - 1)) % itemBtns.length]?.focus?.();
+      }
+    });
+
+    this._stageEl.appendChild(menu);
+    this._ctxMenuEl = menu;
+    menu.style.left = `${clamp(Math.round(stageX), 8, (this._stageEl.clientWidth || 800) - Math.max(144, menu.offsetWidth || 144) - 8)}px`;
+    menu.style.top = `${clamp(Math.round(stageY), 8, (this._stageEl.clientHeight || 600) - Math.max(entries.length * 32 + 10, menu.offsetHeight || entries.length * 32 + 10) - 8)}px`;
+    this._bindCtxDoc(true);
+    itemBtns[0]?.focus?.({ preventScroll: true });
+    return true;
+  }
+
+  _enterPanMode(): void {
+    this._closeContextMenu();
     this._windowZoomActive = false;
     this._scaleDrawerOpen = false;
     this._clearMeasureState(true);
@@ -537,6 +648,7 @@ export class XCadSdkHud {
   }
 
   private _toggleLeftToolPopover(target: 'measures' | 'annotations'): void {
+    this._closeContextMenu();
     if (this._activePopover === target) {
       this._closePopover();
       return;
@@ -653,6 +765,7 @@ export class XCadSdkHud {
   }
 
   _resetSceneState(): void {
+    this._closeContextMenu();
     this._sceneGen += 1;
     this._searchQuery = '';
     this._layerFilterQuery = '';
@@ -692,6 +805,7 @@ export class XCadSdkHud {
   }
 
   _setWindowZoomActive(active: boolean): void {
+    if (active) this._closeContextMenu();
     this._windowZoomActive = active;
     this._syncActiveStates();
   }
@@ -700,12 +814,16 @@ export class XCadSdkHud {
     if (this._activeAnnotationTool === kind) return;
     this._activeAnnotationTool = kind;
     if (kind !== 'stamp') this._selectedStampId = null;
-    if (kind !== null) this._clearMeasureState(false);
-    if (
-      this._activePopover === 'annotations' ||
-      (this._activePopover === 'measures' && kind !== null)
-    ) {
-      this._renderPopover(this._activePopover);
+    if (kind !== null) {
+      this._closeContextMenu();
+      this._clearMeasureState(false);
+      if (this._activePopover === 'measures') {
+        this._closePopover();
+        return;
+      }
+    }
+    if (this._activePopover === 'annotations') {
+      this._renderPopover('annotations');
     } else {
       this._syncActiveStates();
     }
@@ -755,6 +873,7 @@ export class XCadSdkHud {
   }
 
   private _togglePopover(target: Exclude<PopoverKind, null>): void {
+    this._closeContextMenu();
     if (this._activePopover === target) {
       this._closePopover();
       return;
@@ -802,6 +921,19 @@ export class XCadSdkHud {
     }
   }
 
+  private _input(
+    cls: string,
+    attrs: Record<string, string>,
+    value: string,
+    placeholder?: string,
+  ): HTMLInputElement {
+    const inp = this._el('input', cls, attrs);
+    inp.type = 'text';
+    if (placeholder !== undefined) inp.placeholder = placeholder;
+    inp.value = value;
+    return inp;
+  }
+
   private _buildPopoverHeader(
     title: string,
     titleIcon: RemixIconName | null,
@@ -809,23 +941,16 @@ export class XCadSdkHud {
     onClose: () => void,
     extraAction?: HTMLElement,
   ): HTMLDivElement {
-    const closeLabel =
-      closeIcon === 'collapseLeft' ? this._config._strings.collapse : this._config._strings.close;
-    return this._el('div', 'xcad-sdk-popover-header', [
-      this._el('div', 'xcad-sdk-popover-title-wrap', [
-        titleIcon ? this._icon(titleIcon, 'xcad-sdk-popover-title-icon') : null,
-        this._el('div', 'xcad-sdk-popover-title', [title]),
-      ]),
-      this._el('div', 'xcad-sdk-popover-header-actions', [
-        extraAction,
-        this._btn(
-          'xcad-sdk-icon-btn',
-          { 'aria-label': closeLabel, 'data-xcad-popover-close': '1' },
-          [this._icon(closeIcon)],
-          onClose,
-        ),
-      ]),
-    ]);
+    return buildPopoverHeader(
+      this._doc,
+      title,
+      titleIcon,
+      closeIcon,
+      closeIcon === 'collapseLeft' ? this._config._strings.collapse : this._config._strings.close,
+      onClose,
+      'data-xcad-popover-close',
+      extraAction,
+    );
   }
 
   private _renderPopover(kind: Exclude<PopoverKind, null>): void {
@@ -1110,13 +1235,16 @@ export class XCadSdkHud {
       popover.appendChild(this._buildPopoverHeader(s.tools, 'search', 'collapseLeft', close));
       const body = this._el('div', 'xcad-sdk-popover-body');
       if (!this._isItemHidden('tools', 'search')) {
-        const searchInput = this._el('input', 'xcad-sdk-input', { 'data-xcad-search-input': '1' });
-        searchInput.type = 'text';
-        searchInput.placeholder = s.searchPlaceholder;
-        searchInput.value = this._searchQuery;
+        const searchInput = this._input(
+          'xcad-sdk-input',
+          { 'data-xcad-search-input': '1' },
+          this._searchQuery,
+          s.searchPlaceholder,
+        );
         const resultsEl = this._el('div', undefined, { 'data-xcad-search-results': '1' });
         const drawMatches = (matches: TextSearchMatch[]) => {
-          clearElement(resultsEl);
+          resultsEl.textContent = '';
+          while (resultsEl.children.length > 0) resultsEl.children[resultsEl.children.length - 1]?.remove();
           if (this._searchQuery.trim() && !matches.length) {
             resultsEl.appendChild(this._el('div', 'xcad-sdk-row', [s.searchEmpty]));
             return;
@@ -1194,13 +1322,12 @@ export class XCadSdkHud {
         this._renderPopover('layer');
       };
       allCheckbox.addEventListener('change', () => toggleAll(allCheckbox.checked));
-      const filterInput = this._el('input', 'xcad-sdk-input', {
-        'aria-label': s.layerFilterPlaceholder,
-        'data-xcad-layer-filter': '1',
-      });
-      filterInput.type = 'text';
-      filterInput.placeholder = s.layerFilterPlaceholder;
-      filterInput.value = this._layerFilterQuery;
+      const filterInput = this._input(
+        'xcad-sdk-input',
+        { 'aria-label': s.layerFilterPlaceholder, 'data-xcad-layer-filter': '1' },
+        this._layerFilterQuery,
+        s.layerFilterPlaceholder,
+      );
       popover.appendChild(
         this._el('div', 'xcad-sdk-layer-toolbar', [
           allCheckbox,
@@ -1215,7 +1342,8 @@ export class XCadSdkHud {
       );
       const listEl = this._el('div', 'xcad-sdk-list');
       const drawLayers = () => {
-        clearElement(listEl);
+        listEl.textContent = '';
+        while (listEl.children.length > 0) listEl.children[listEl.children.length - 1]?.remove();
         const q = this._layerFilterQuery.trim().toLowerCase();
         const filtered = q
           ? this._layers.filter((l) => l.name.toLowerCase().includes(q))
@@ -1307,6 +1435,7 @@ export class XCadSdkHud {
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
+    this._closeContextMenu();
     this._doc.removeEventListener('keydown', this._onKeyDown);
     this._closePopover();
     this._railEl?.remove();
