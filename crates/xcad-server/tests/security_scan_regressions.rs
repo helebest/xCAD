@@ -1596,6 +1596,59 @@ fn build_unsigned_test_jwt(payload_json: &str) -> String {
     )
 }
 
+async fn read_full_tls_record<S: tokio::io::AsyncRead + Unpin>(sock: &mut S) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = sock.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() >= 5 {
+            let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+            if buf.len() >= 5 + rec_len {
+                break;
+            }
+        }
+    }
+    buf
+}
+
+async fn read_full_http_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
+    let mut req = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        req.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none() {
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..pos]);
+                let cl = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(pos + 4 + cl);
+            }
+        }
+        if expected_total.is_some_and(|tot| req.len() >= tot) {
+            break;
+        }
+    }
+    req
+}
+
 #[tokio::test]
 async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_private_ca() {
     // 1. Captured ClientHello through the real /api/v1/auth/sso/callback request path MUST offer
@@ -1606,21 +1659,8 @@ async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_priva
     let (ch_tx, ch_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
     tokio::spawn(async move {
         let (mut sock, _) = ch_listener.accept().await.unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = sock.read(&mut chunk).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.len() >= 5 {
-                let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-                if buf.len() >= 5 + rec_len {
-                    break;
-                }
-            }
-        }
+        let buf = read_full_tls_record(&mut sock).await;
+        let _ = sock.shutdown().await;
         let _ = ch_tx.send(buf);
     });
 
@@ -1683,9 +1723,9 @@ async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_priva
     let tls12_server = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut sock, _) = tls12_listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf).await;
+            let _ = read_full_tls_record(&mut sock).await;
             let _ = sock.write_all(&build_tls12_server_hello_record()).await;
+            let _ = sock.shutdown().await;
         }
     });
 
@@ -1733,32 +1773,85 @@ async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_priva
     );
     let _ = tls12_server.await;
 
-    // Also verify a TLS 1.2-only peer sending a fatal protocol_version alert (code 70) returns
-    // the same actionable TLS 1.3 error.
+    // Also verify typed error classification across TLS alerts and unrelated failures:
+    // - ProtocolVersion alert (70 = 0x46) -> definite TLS 1.3 requirement hint
+    // - HandshakeFailure alert (40 = 0x28) -> likely-cause TLS 1.3 hint
+    // - UnrecognizedName alert (112 = 0x70), plaintext HTTP on HTTPS, and EOF -> neutral error
+    //   with NO misleading TLS 1.3 or CA hint.
     let alert_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let alert_addr = alert_listener.local_addr().unwrap();
     let alert_server = tokio::spawn(async move {
-        let (mut sock, _) = alert_listener.accept().await.unwrap();
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        // TLS fatal alert: AlertDescription::ProtocolVersion (70 = 0x46)
-        let _ = sock
-            .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46])
-            .await;
+        let responses: [&[u8]; 5] = [
+            // 1. AlertDescription::ProtocolVersion (70 = 0x46)
+            &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46],
+            // 2. AlertDescription::HandshakeFailure (40 = 0x28)
+            &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28],
+            // 3. AlertDescription::UnrecognizedName (112 = 0x70)
+            &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70],
+            // 4. Plaintext HTTP response on an https:// endpoint (InvalidContentType)
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            // 5. Immediate EOF after ClientHello
+            b"",
+        ];
+        for payload in responses {
+            let (mut sock, _) = alert_listener.accept().await.unwrap();
+            let _ = read_full_tls_record(&mut sock).await;
+            if !payload.is_empty() {
+                let _ = sock.write_all(payload).await;
+            }
+            let _ = sock.shutdown().await;
+        }
     });
-    let alert_err = sso_http_request(
-        "GET",
-        &format!("https://127.0.0.1:{}/userinfo", alert_addr.port()),
-        &[],
-        None,
-        None,
-    )
-    .await
-    .unwrap_err();
+
+    let alert_url = format!("https://127.0.0.1:{}/userinfo", alert_addr.port());
+    let proto_err = sso_http_request("GET", &alert_url, &[], None, None)
+        .await
+        .unwrap_err();
     assert!(
-        alert_err.contains("must support TLS 1.3") && alert_err.contains("TLS 1.2 is disabled"),
-        "expected actionable TLS 1.3 error for protocol_version alert, got: {alert_err}"
+        proto_err.contains("must support TLS 1.3") && proto_err.contains("TLS 1.2 is disabled"),
+        "expected definite TLS 1.3 hint for protocol_version alert, got: {proto_err}"
     );
+
+    let hsf_err = sso_http_request("GET", &alert_url, &[], None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        hsf_err.contains("TLS 1.2 is disabled")
+            && hsf_err.contains("check that the IAM token/userinfo endpoint supports TLS 1.3"),
+        "expected likely-cause TLS 1.3 hint for handshake_failure alert, got: {hsf_err}"
+    );
+
+    for (label, err) in [
+        (
+            "UnrecognizedName alert",
+            sso_http_request("GET", &alert_url, &[], None, None)
+                .await
+                .unwrap_err(),
+        ),
+        (
+            "plaintext HTTP on HTTPS",
+            sso_http_request("GET", &alert_url, &[], None, None)
+                .await
+                .unwrap_err(),
+        ),
+        (
+            "immediate EOF",
+            sso_http_request("GET", &alert_url, &[], None, None)
+                .await
+                .unwrap_err(),
+        ),
+    ] {
+        assert!(
+            err.starts_with("TLS 1.3 handshake with '127.0.0.1' failed: "),
+            "expected neutral TLS handshake error prefix for {label}, got: {err}"
+        );
+        assert!(
+            !err.contains("must support TLS 1.3")
+                && !err.contains("TLS 1.2 is disabled")
+                && !err.contains("XCAD_SSO_CA_CERT_PATH"),
+            "unrelated failure ({label}) must NOT emit TLS 1.3 or CA hint, got: {err}"
+        );
+    }
     let _ = alert_server.await;
 
     // 3. A real TLS 1.3 server whose leaf cert chains to a private CA MUST fail without
@@ -1819,9 +1912,8 @@ async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_priva
                     .map(|g| g.name());
                 negotiated_srv.lock().await.push((proto, kx));
 
-                let mut req_buf = vec![0u8; 4096];
-                let n = tls.read(&mut req_buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let req_bytes = read_full_http_request(&mut tls).await;
+                let req_str = String::from_utf8_lossy(&req_bytes);
                 let resp_body = if req_str.starts_with("POST /token ") {
                     format!(
                         r#"{{"access_token":"tls13-access-tok","token_type":"Bearer","id_token":"{id_token}"}}"#

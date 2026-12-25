@@ -36,7 +36,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::{Error as RustlsError, RootCertStore};
+use tokio_rustls::rustls::{
+    AlertDescription, Error as RustlsError, InvalidMessage, PeerIncompatible, PeerMisbehaved,
+    RootCertStore,
+};
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
@@ -1137,19 +1140,39 @@ fn build_sso_tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<Tls
 }
 
 fn format_sso_tls_handshake_error(host: &str, err: &std::io::Error) -> String {
-    let is_cert_error = err
+    let tls_err = err
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<RustlsError>())
-        .is_some_and(|tls_err| matches!(tls_err, RustlsError::InvalidCertificate(_)));
+        .and_then(|inner| inner.downcast_ref::<RustlsError>());
 
-    if is_cert_error {
-        format!(
-            "TLS 1.3 handshake with '{host}' failed: {err} (verify the IAM server certificate chain or configure XCAD_SSO_CA_CERT_PATH for a private CA)"
-        )
-    } else {
-        format!(
+    match tls_err {
+        Some(
+            RustlsError::PeerIncompatible(
+                PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+                | PeerIncompatible::ServerDoesNotSupportTls12Or13,
+            )
+            | RustlsError::PeerMisbehaved(
+                PeerMisbehaved::SelectedTls12UsingTls13VersionExtension
+                | PeerMisbehaved::IllegalHelloRetryRequestWithUnsupportedVersion,
+            )
+            | RustlsError::InvalidMessage(InvalidMessage::UnknownProtocolVersion)
+            | RustlsError::AlertReceived(AlertDescription::ProtocolVersion),
+        ) => format!(
             "TLS 1.3 handshake with '{host}' failed: {err} (the IAM token/userinfo endpoint must support TLS 1.3; TLS 1.2 is disabled)"
-        )
+        ),
+        Some(RustlsError::AlertReceived(
+            AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
+        )) => format!(
+            "TLS 1.3 handshake with '{host}' failed: {err} (TLS 1.2 is disabled; check that the IAM token/userinfo endpoint supports TLS 1.3)"
+        ),
+        Some(
+            RustlsError::InvalidCertificate(_)
+            | RustlsError::NoCertificatesPresented
+            | RustlsError::UnsupportedNameType
+            | RustlsError::InvalidCertRevocationList(_),
+        ) => format!(
+            "TLS 1.3 handshake with '{host}' failed: {err} (verify the IAM server certificate chain or configure XCAD_SSO_CA_CERT_PATH for a private CA)"
+        ),
+        _ => format!("TLS 1.3 handshake with '{host}' failed: {err}"),
     }
 }
 
