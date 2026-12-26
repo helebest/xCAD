@@ -837,7 +837,6 @@ export class XCadSdkHud {
 
   private _resolveMeasureHint(): string {
     const s = this._config._strings;
-    if (this._scaleDrawerOpen) return s.measureHints.setProportion;
     const tool = this._activeMeasureTool ?? 'length';
     if (tool === 'arc') {
       if (this._measureArcStep === 1) return s.measureArcStep1;
@@ -947,35 +946,43 @@ export class XCadSdkHud {
       );
       const body = this._el('div', 'xcad-sdk-popover-body');
       const grid = this._el('div', 'xcad-sdk-grid-2', radioGroup(s.measures));
-      const measureTools: ReadonlyArray<[XCadMeasureToolKind, string, RemixIconName]> = [
+      const measureTools: ReadonlyArray<[Exclude<XCadMeasureToolKind, 'setProportion'>, string, RemixIconName]> = [
         ['length', s.measureLength, 'measureLength'],
         ['area', s.measureArea, 'measureArea'],
         ['coordinate', s.measureCoord, 'measureCoord'],
         ['arc', s.measureArc, 'measureArc'],
         ['angle', s.measureAngle, 'measureAngle'],
-        ['setProportion', s.measureProportion, 'measureScale'],
       ];
       for (const [toolId, label, iconName] of measureTools) {
         if (this._isItemHidden('measures', toolId)) continue;
-        const active =
-          toolId === 'setProportion'
-            ? this._scaleDrawerOpen
-            : !this._scaleDrawerOpen && this._activeMeasureTool === toolId;
         grid.appendChild(
           this._radioBtn(
             'xcad-sdk-tool-tile',
-            active,
+            this._activeMeasureTool === toolId,
             { 'data-xcad-cmd': toolId, 'data-xcad-measure-tool': toolId },
             [this._icon(iconName), label],
             () => {
               cb._onCommandTrigger('measures', toolId);
-              if (toolId === 'setProportion') {
-                this._scaleDrawerOpen = !this._scaleDrawerOpen;
-                this._renderPopover('measures');
-              } else {
-                this._scaleDrawerOpen = false;
-                this._setActiveMeasureTool(this._activeMeasureTool === toolId ? null : toolId);
-              }
+              this._scaleDrawerOpen = false;
+              this._setActiveMeasureTool(this._activeMeasureTool === toolId ? null : toolId);
+            },
+          ),
+        );
+      }
+      if (!this._isItemHidden('measures', 'setProportion')) {
+        grid.appendChild(
+          this._btn(
+            `xcad-sdk-tool-tile${this._scaleDrawerOpen ? ' is-expanded' : ''}`,
+            {
+              'data-xcad-cmd': 'setProportion',
+              'data-xcad-measure-tool': 'setProportion',
+              'aria-expanded': String(this._scaleDrawerOpen),
+            },
+            [this._icon('measureScale'), s.measureProportion],
+            () => {
+              cb._onCommandTrigger('measures', 'setProportion');
+              this._scaleDrawerOpen = !this._scaleDrawerOpen;
+              this._renderPopover('measures');
             },
           ),
         );
@@ -999,24 +1006,29 @@ export class XCadSdkHud {
       if (this._scaleDrawerOpen) {
         const input = this._el('input', 'xcad-sdk-scale-input', {
           'data-xcad-measure-scale-input': '1',
+          inputmode: 'decimal',
         });
-        input.type = 'number';
-        input.step = 'any';
-        input.min = '0.0001';
+        input.type = 'text';
+        input.inputMode = 'decimal';
         input.value = String(this._config._getProportion());
-        const applyScale = () => {
-          const parsed = Number.parseFloat(input.value);
+        const commitScale = () => {
+          const raw = input.value.trim();
+          const parsed = /^(?:\d+\.?\d*|\.\d+)$/.test(raw) ? Number(raw) : Number.NaN;
           if (Number.isFinite(parsed) && parsed > 0) {
-            cb._onSetProportion(parsed);
-            this._scaleDrawerOpen = false;
-            this._renderPopover('measures');
+            const committed = cb._onSetProportion(parsed);
+            input.value = String(committed);
+          } else {
+            input.value = String(this._config._getProportion());
           }
         };
         input.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter') {
             ev.preventDefault();
-            applyScale();
+            commitScale();
           }
+        });
+        input.addEventListener('blur', () => {
+          commitScale();
         });
         body.appendChild(
           this._el('div', 'xcad-sdk-section-sep', { 'data-xcad-measure-scale-drawer': '1' }, [
@@ -1029,7 +1041,7 @@ export class XCadSdkHud {
                 'xcad-sdk-btn',
                 { 'data-xcad-measure-scale-apply': '1' },
                 [s.measureProportionApply],
-                applyScale,
+                commitScale,
               ),
             ]),
           ]),

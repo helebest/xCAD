@@ -9,13 +9,11 @@ import {
   RiRulerLine,
 } from '@remixicon/vue';
 import type { EvaluatedMeasurement, MeasureDisplayUnit } from '@xcad/sdk';
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
-import { computeMeasureUnitEquivalents } from '../lib/measure-equivalents';
+import { nextTick, onUnmounted, ref, watch } from 'vue';
 import {
   MEASURE_TOOL_LABELS,
-  formatEvaluatedPrimary,
-  formatEvaluatedSecondary,
-  formatMeasureSpaceBadge,
+  formatEvaluatedSpaceScale,
+  formatMeasurementCopyText,
 } from '../measure-overlay';
 import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
@@ -48,18 +46,10 @@ const props = withDefaults(
     selectedId: string | null;
     displayUnit?: MeasureDisplayUnit;
     precision?: number;
-    calibrationFactor?: number;
-    calibrationPresetLabel?: string | null;
-    hasSourceUnitOverride?: boolean;
-    arcBottomBarOpen?: boolean;
   }>(),
   {
     displayUnit: 'mm',
     precision: 2,
-    calibrationFactor: 1,
-    calibrationPresetLabel: '1:1',
-    hasSourceUnitOverride: false,
-    arcBottomBarOpen: false,
   },
 );
 
@@ -71,7 +61,6 @@ const emit = defineEmits<{
   clear: [];
   'update:displayUnit': [unit: MeasureDisplayUnit];
   'update:precision': [precision: number];
-  openCalibration: [];
 }>();
 
 const copiedId = ref<string | null>(null);
@@ -85,12 +74,6 @@ const precisionTriggerRef = ref<HTMLButtonElement | null>(null);
 const precisionListboxRef = ref<HTMLUListElement | null>(null);
 const activeUnitIdx = ref(0);
 const activePrecisionIdx = ref(2);
-
-const isCalibrationActive = computed<boolean>(
-  () =>
-    props.hasSourceUnitOverride ||
-    (Number.isFinite(props.calibrationFactor) && Math.abs(props.calibrationFactor - 1) >= 1e-6),
-);
 
 function focusOptionAt(listbox: HTMLUListElement | null, index: number): void {
   if (!listbox) return;
@@ -248,48 +231,16 @@ function handlePrecisionListboxKeyDown(ev: KeyboardEvent): void {
   }
 }
 
-const activeMeasurement = computed<EvaluatedMeasurement | null>(() => {
-  if (props.items.length === 0) return null;
-  if (props.selectedId) {
-    const match = props.items.find((item) => item.record.id === props.selectedId);
-    if (match) return match;
-  }
-  return props.items[props.items.length - 1] ?? null;
-});
+const PANEL_CLASS =
+  'max-w-[316px] w-[min(316px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(316px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)] max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]';
 
-const liveEquivalents = computed(() => computeMeasureUnitEquivalents(activeMeasurement.value));
-
-const scaleBadgeText = computed<string>(() => {
-  if (props.calibrationPresetLabel) {
-    return props.calibrationPresetLabel;
-  }
-  const f = props.calibrationFactor;
-  if (!Number.isFinite(f) || Math.abs(f - 1) < 1e-6) {
-    return '1:1';
-  }
-  const rounded = Math.round(f);
-  if (f >= 1 && Math.abs(f - rounded) < 1e-4) {
-    return `1:${rounded}`;
-  }
-  return `×${f.toFixed(2)}`;
-});
-
-const panelClass = computed<string>(() => {
-  const base =
-    'max-w-[316px] w-[min(316px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(316px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)]';
-  const narrowMaxH = props.arcBottomBarOpen
-    ? 'max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-164px)] max-[640px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-172px)]'
-    : 'max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]';
-  return `${base} ${narrowMaxH}`;
-});
-
-async function handleCopy(item: EvaluatedMeasurement): Promise<void> {
+async function handleCopy(item: EvaluatedMeasurement, index1Based: number): Promise<void> {
   emit('copy', item);
   if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
     return;
   }
   try {
-    await navigator.clipboard.writeText(formatEvaluatedPrimary(item));
+    await navigator.clipboard.writeText(formatMeasurementCopyText(item, index1Based));
     copiedId.value = item.record.id;
     if (copiedTimer) clearTimeout(copiedTimer);
     copiedTimer = setTimeout(() => {
@@ -317,7 +268,7 @@ onUnmounted(() => {
     close-label="关闭测量台账"
     close-test-id="measure-ledger-close"
     placement="top-right"
-    :class="panelClass"
+    :class="PANEL_CLASS"
     data-testid="measure-ledger-panel"
     @close="emit('close')"
   >
@@ -345,9 +296,9 @@ onUnmounted(() => {
       </Button>
     </template>
 
-    <!-- Compact 3-Column Themed Control Strip: Unit / Precision / Calibration Scale -->
+    <!-- Symmetric 2-Column Themed Control Strip: Unit / Precision -->
     <div
-      class="grid grid-cols-3 gap-1.5 px-3 py-1.5 border-b border-border bg-surface-dim shrink-0"
+      class="grid grid-cols-2 gap-1.5 px-3 py-1.5 border-b border-border bg-surface-dim shrink-0"
       data-testid="measure-ledger-settings-strip"
     >
       <Popover
@@ -368,7 +319,7 @@ onUnmounted(() => {
             :aria-expanded="unitOpen ? 'true' : 'false'"
             aria-controls="measure-unit-listbox"
             :aria-label="`测量显示单位 ${displayUnit}`"
-            class="min-w-0 w-full h-7 px-1.5 inline-flex items-center justify-between gap-1 rounded-sm border font-sans text-control leading-none tabular-nums cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
+            class="min-w-0 w-full h-7 px-2 inline-flex items-center justify-between gap-1 rounded-sm border font-sans text-control leading-none tabular-nums cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
             :class="
               unitOpen
                 ? 'border-focus-accent-border bg-surface text-foreground'
@@ -377,7 +328,7 @@ onUnmounted(() => {
             data-testid="measure-unit-select"
             @keydown="handleUnitTriggerKeyDown"
           >
-            <span class="inline-flex items-center gap-1 min-w-0">
+            <span class="inline-flex items-center gap-1.5 min-w-0">
               <span class="text-meta text-text-secondary shrink-0">单位</span>
               <span class="font-medium truncate">{{ displayUnit }}</span>
             </span>
@@ -431,7 +382,7 @@ onUnmounted(() => {
       <Popover
         v-model:open="precisionOpen"
         side="bottom"
-        align="center"
+        align="end"
         :side-offset="4"
         portal-to="body"
         :prevent-open-auto-focus="true"
@@ -446,7 +397,7 @@ onUnmounted(() => {
             :aria-expanded="precisionOpen ? 'true' : 'false'"
             aria-controls="measure-precision-listbox"
             :aria-label="`测量小数精度 ${precision}位`"
-            class="min-w-0 w-full h-7 px-1.5 inline-flex items-center justify-between gap-1 rounded-sm border font-sans text-control leading-none tabular-nums cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
+            class="min-w-0 w-full h-7 px-2 inline-flex items-center justify-between gap-1 rounded-sm border font-sans text-control leading-none tabular-nums cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
             :class="
               precisionOpen
                 ? 'border-focus-accent-border bg-surface text-foreground'
@@ -455,7 +406,7 @@ onUnmounted(() => {
             data-testid="measure-precision-select"
             @keydown="handlePrecisionTriggerKeyDown"
           >
-            <span class="inline-flex items-center gap-1 min-w-0">
+            <span class="inline-flex items-center gap-1.5 min-w-0">
               <span class="text-meta text-text-secondary shrink-0">精度</span>
               <span class="font-medium truncate">{{ precision }}位</span>
             </span>
@@ -505,66 +456,6 @@ onUnmounted(() => {
           </li>
         </ul>
       </Popover>
-
-      <button
-        type="button"
-        :aria-label="`比例校准与源单位设置 ${scaleBadgeText}`"
-        data-testid="btn-measure-calibration"
-        class="min-w-0 w-full h-7 px-1.5 inline-flex items-center justify-between gap-1 rounded-sm border font-sans text-control leading-none tabular-nums cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
-        :class="
-          isCalibrationActive
-            ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
-            : 'border-border bg-surface text-foreground hover:border-outline hover:bg-surface-container'
-        "
-        @click="emit('openCalibration')"
-      >
-        <span
-          class="text-meta shrink-0"
-          :class="isCalibrationActive ? 'text-focus-accent' : 'text-text-secondary'"
-        >
-          比例
-        </span>
-        <span
-          class="font-sans text-control leading-none tabular-nums truncate"
-          :class="isCalibrationActive ? 'text-focus-accent font-medium' : 'font-medium text-foreground'"
-          data-testid="measure-ledger-scale-badge"
-        >
-          {{ scaleBadgeText }}
-        </span>
-      </button>
-    </div>
-
-    <!-- Compact Live Multi-Unit Equivalent Strip (flat hairline, zero nested bordered cards) -->
-    <div
-      v-if="liveEquivalents.length > 0"
-      class="grid grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 border-b border-border bg-surface-dim shrink-0"
-      data-testid="measure-unit-equivalents"
-    >
-      <div
-        v-for="eq in liveEquivalents"
-        :key="`${eq.label}-${eq.unit}`"
-        class="flex items-center justify-between gap-1.5 min-w-0"
-        :class="[
-          eq.isCurrent ? 'text-focus-accent' : 'text-foreground',
-          activeMeasurement?.record.kind === 'coordinate' && 'col-span-2',
-        ]"
-      >
-        <span class="font-sans text-meta leading-none text-text-secondary shrink-0">
-          {{
-            activeMeasurement &&
-            (activeMeasurement.record.kind === 'coordinate' ||
-              activeMeasurement.record.kind === 'angle')
-              ? `${eq.label} (${eq.unit})`
-              : eq.unit
-          }}
-        </span>
-        <span
-          class="font-sans text-meta font-medium leading-none tabular-nums truncate"
-          :title="eq.formatted"
-        >
-          {{ eq.formatted }}
-        </span>
-      </div>
     </div>
 
     <div
@@ -580,8 +471,13 @@ onUnmounted(() => {
         <li
           v-for="(item, index) in items"
           :key="item.record.id"
-          class="flex flex-col gap-1 px-3 py-2 cursor-pointer transition-colors duration-150 ease-out hover:bg-surface-hover"
-          :class="item.record.id === selectedId ? 'bg-surface-hover' : ''"
+          class="flex flex-col gap-1 px-3 py-2 cursor-pointer transition-colors duration-150 ease-out"
+          :class="
+            item.record.id === selectedId
+              ? 'bg-focus-accent-surface'
+              : 'hover:bg-surface-hover'
+          "
+          :aria-current="selectedId === item.record.id ? 'true' : undefined"
           :data-testid="`measure-ledger-item-${item.record.id}`"
           @click="emit('focus', item)"
         >
@@ -591,8 +487,11 @@ onUnmounted(() => {
                 M{{ index + 1 }}
               </span>
               <Badge class="leading-none">{{ MEASURE_TOOL_LABELS[item.record.kind] }}</Badge>
-              <span class="font-sans text-meta leading-none text-text-secondary truncate">
-                {{ formatMeasureSpaceBadge(item.record.space) }}
+              <span
+                class="font-sans text-meta leading-none text-text-secondary tabular-nums truncate"
+                data-testid="measure-ledger-row-space-scale"
+              >
+                {{ formatEvaluatedSpaceScale(item) }}
               </span>
             </div>
 
@@ -611,7 +510,7 @@ onUnmounted(() => {
                 variant="subtle"
                 class="min-w-[24px] min-h-[24px]"
                 :data-testid="`btn-measure-copy-${item.record.id}`"
-                @click.stop="handleCopy(item)"
+                @click.stop="handleCopy(item, index + 1)"
               >
                 <RiCheckLine
                   v-if="copiedId === item.record.id"
@@ -636,15 +535,23 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="font-sans text-body font-medium leading-snug text-foreground tabular-nums break-all">
-            {{ formatEvaluatedPrimary(item) }}
-          </div>
-
-          <div
-            v-if="formatEvaluatedSecondary(item)"
-            class="font-sans text-meta leading-normal text-text-secondary tabular-nums break-all"
-          >
-            {{ formatEvaluatedSecondary(item) }}
+          <div class="flex flex-col gap-0.5">
+            <div
+              v-for="(line, lineIdx) in item.primaryLines"
+              :key="`p-${lineIdx}`"
+              class="font-sans text-body font-medium leading-snug text-foreground tabular-nums"
+              data-testid="measure-ledger-primary-line"
+            >
+              {{ line }}
+            </div>
+            <div
+              v-for="(line, lineIdx) in item.secondaryLines"
+              :key="`s-${lineIdx}`"
+              class="font-sans text-meta leading-normal text-text-secondary tabular-nums"
+              data-testid="measure-ledger-secondary-line"
+            >
+              {{ line }}
+            </div>
           </div>
 
           <div

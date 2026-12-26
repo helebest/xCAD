@@ -448,8 +448,9 @@ describe('M3a Form & Collection primitives (Tabs, ToggleGroup, Select, Input, Ba
       attrs: { 'data-testid': 'num-input' },
     });
     const inputEl = inputWrap.get('[data-testid="num-input"]');
-    expect(inputEl.classes()).toContain('font-mono');
+    expect(inputEl.classes()).toContain('font-sans');
     expect(inputEl.classes()).toContain('tabular-nums');
+    expect(inputEl.classes()).not.toContain('font-mono');
     await inputEl.setValue('42.00');
     expect(inputWrap.emitted('update:modelValue')?.[0]).toEqual(['42.00']);
     inputWrap.unmount();

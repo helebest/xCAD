@@ -1359,7 +1359,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(appSrc).toMatch(/function handleExitCompareOverlay\(\): void \{[\s\S]*?clearMobileDisplacedIf\('compare'\);/);
     expect(appSrc).toMatch(/function exitMeasureMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('measure'\);/);
     expect(appSrc).toMatch(/function exitMarkupMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('markup'\);/);
-    expect(appSrc).toMatch(/watch\(\s*\[\s*printDialogOpen,\s*uploadDialogOpen,\s*measureCalibrationOpen,\s*clearMarkupsDialogOpen,\s*printCropActive,\s*inlineMarkupEditor,?\s*\]/);
+    expect(appSrc).toMatch(/watch\(\s*\[\s*printDialogOpen,\s*uploadDialogOpen,\s*clearMeasurementsDialogOpen,\s*clearMarkupsDialogOpen,\s*printCropActive,\s*inlineMarkupEditor,?\s*\]/);
     expect(appSrc).toContain('function setSnapBase(pt: WorldCoords | null, space: MeasureSpaceDescriptor | null = null): void {');
     expect(appSrc).toContain('function evictSearchIndexKey(key: string): void {');
     expect(appSrc).toContain('function dismissNarrowSnapPopoverOnCapture(): void {');

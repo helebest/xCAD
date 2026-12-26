@@ -801,13 +801,16 @@ describe('SDK <-> Web Icon & Left Rail Parity Gate', () => {
       sourceMmPerUnit: 1,
       primaryValue: 10,
       primaryFormatted: '10.00 mm',
-      secondaryFormatted: 'ΔX 10.00',
-      spaceBadge: '模型空间',
+      primaryLines: ['10.00 mm'],
+      secondaryFormatted: 'ΔX 10.00 mm · ΔY 0.00 mm · 角度 0.00°',
+      secondaryLines: ['ΔX 10.00 mm', 'ΔY 0.00 mm', '角度 0.00°'],
+      spaceBadge: 'Model',
+      spaceScaleBadge: '模型空间 · 1:1',
       isTilted3dProjection: false,
       values: { length: 10, dx: 10, dy: 0, angleDeg: 0 },
     };
     const webMeasureCap = mount(MeasureSelectionCapsule, {
-      props: { open: true, item: measureFixture, leftPx: 100, topPx: 100 },
+      props: { open: true, item: measureFixture, index1Based: 1, leftPx: 100, topPx: 100 },
     });
     activeCleanups.push(() => {
       webMarkupCap.unmount();
@@ -852,6 +855,11 @@ describe('SDK <-> Web Icon & Left Rail Parity Gate', () => {
     );
     window.dispatchEvent(
       new PointerEvent('pointerup', { button: 0, pointerId: 1, clientX: rx + 10, clientY: ry + 10, bubbles: true }),
+    );
+    expect(
+      extractSvgPath(stage.querySelector('[data-xcad-measure-action="copy"]'), 'sdk:cap-measure-copy'),
+    ).toBe(
+      extractSvgPath(webMeasureCap.get('[data-testid="btn-measure-capsule-copy"]').element, 'web:cap-measure-copy'),
     );
     expect(
       extractSvgPath(stage.querySelector('[data-xcad-measure-action="delete"]'), 'sdk:cap-measure-delete'),

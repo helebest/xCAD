@@ -7,7 +7,13 @@ import {
 } from 'xcad-wasm-worker';
 import type { CadCamera } from '../camera.js';
 import type { CaptureViewportResult } from '../capture.js';
-import { solveThreePointDirectedArc } from '../measurement.js';
+import {
+  formatMeasurementCopyText,
+  resolveSpaceSourceMm,
+  solveThreePointDirectedArc,
+  type EvaluatedMeasurement,
+  type MeasureSpaceDescriptor,
+} from '../measurement.js';
 import type { SnapKindName, SnapQueryResult, ViewerSceneSummary } from '../types.js';
 import { computeUcsIconGeometry } from '../ucs-icon.js';
 import { XCadViewer, type CaptureViewerViewportOptions } from '../viewer.js';
@@ -19,7 +25,8 @@ import {
   isEditableTarget,
   markActiveSdkStage,
 } from './annotations-engine.js';
-import { XCadSdkHud, createDomEl } from './hud.js';
+import { XCadSdkHud, createDomBtn, createDomEl } from './hud.js';
+import { REMIX_ICON_PATHS, createRemixIconSvg } from './icons.js';
 import { getSdkStrings, type XCadSdkStrings } from './i18n.js';
 import { ensureSdkStylesInjected } from './styles.js';
 import { XCadSdkTips } from './tips.js';
@@ -201,11 +208,20 @@ function traceSdkSnapReticle(
   }
 }
 
+type MeasureRawData =
+  | { _kind: 'length'; _space: MeasureSpaceDescriptor; _rawLength: number; _rawDx: number; _rawDy: number; _angleDeg: number }
+  | { _kind: 'area'; _space: MeasureSpaceDescriptor; _rawArea: number; _rawPerimeter: number }
+  | { _kind: 'coordinate'; _space: MeasureSpaceDescriptor; _rawX: number; _rawY: number }
+  | { _kind: 'arc'; _space: MeasureSpaceDescriptor; _rawArcLength: number; _rawRadius: number; _rawChordLength: number; _centralAngleDeg: number }
+  | { _kind: 'angle'; _space: MeasureSpaceDescriptor; _angleDeg: number; _supplementaryDeg: number };
+
 interface MeasureOverlayShape {
   _id: string;
   _kind: XCadMeasureResultEvent['kind'];
+  _raw: MeasureRawData;
   _pts: Array<{ x: number; y: number }>;
   _lbl: string;
+  _primaryFormatted: string;
   _sub?: string;
   _closed?: boolean;
   _curve?: Array<{ x: number; y: number }>;
@@ -252,6 +268,10 @@ export class XCadSDK {
   private _layouts: XCadLayoutInfo[] = [];
   private _measureAccuracy = 2;
   private _measureProportion = 1;
+  private _pendingProportion: number | null = null;
+  private _proportionScopeKey = '';
+  private _anonRenderSeq = 0;
+  private readonly _layoutProportions = new Map<string, number>();
   private _measureTool: XCadMeasureToolKind | null = null;
   private _measurePoints: Array<{ x: number; y: number }> = [];
   private _measureCursor: { x: number; y: number } | null = null;
@@ -259,7 +279,11 @@ export class XCadSDK {
   private _measureSeq = 0;
   private _selectedMeasureId: string | null = null;
   private _measureCapsuleEl: HTMLDivElement | null = null;
+  private _measureCapsuleIndexEl: HTMLSpanElement | null = null;
   private _measureCapsuleLabelEl: HTMLSpanElement | null = null;
+  private _measureCapsuleCopyPathEl: SVGPathElement | null = null;
+  private _measureCapsuleCopyTextEl: HTMLSpanElement | null = null;
+  private _measureCopyTimer: ReturnType<typeof setTimeout> | null = null;
   private _measureDrag: {
     _id: string;
     _pid: number;
@@ -325,13 +349,24 @@ export class XCadSDK {
       set accuracy(val: number) {
         if (Number.isFinite(val)) {
           self._measureAccuracy = Math.max(0, Math.min(6, Math.round(val)));
+          if (!self._disposed) self._reevaluateCommittedMeasures();
         }
       },
       get proportion() {
         return self._measureProportion;
       },
       setProportion: (val: number) => {
-        if (Number.isFinite(val) && val > 0) this._measureProportion = val;
+        if (Number.isFinite(val) && val > 0) {
+          this._measureProportion = val;
+          const layoutKey = this._getProportionLayoutKey();
+          if (layoutKey) {
+            this._pendingProportion = null;
+            this._layoutProportions.set(layoutKey, val);
+          } else {
+            this._pendingProportion = val;
+          }
+          if (!this._disposed) this._reevaluateCommittedMeasures();
+        }
         return this._measureProportion;
       },
     };
@@ -484,10 +519,16 @@ export class XCadSDK {
         () => {
           endPan();
           if (!this._measureDrag && canvasEl.style.cursor) canvasEl.style.cursor = '';
+          let needRedraw = false;
+          if (this._measureTool === 'coordinate' && this._measureCursor) {
+            this._measureCursor = null;
+            needRedraw = true;
+          }
           if (this._hoverSnap) {
             this._setHoverSnap(null);
-            this._redrawOverlay();
+            needRedraw = true;
           }
+          if (needRedraw) this._redrawOverlay();
         },
       ],
     ];
@@ -513,6 +554,15 @@ export class XCadSDK {
         if (!next) this._setHoverSnap(null);
         this._redrawOverlay();
         this._tips.showToast(next ? strings.snapOn : strings.snapOff, 1500);
+      } else if (
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.altKey &&
+        ev.key.toLowerCase() === 'c' &&
+        this._selectedMeasureId &&
+        !this._measurePoints.length
+      ) {
+        ev.preventDefault?.();
+        this._copySelectedMeasure();
       } else if (
         (ev.key === 'Delete' || ev.key === 'Backspace') &&
         this._selectedMeasureId &&
@@ -623,6 +673,8 @@ export class XCadSDK {
 
     const switchedFile =
       options.fileId !== undefined && this._fileId !== null && options.fileId !== this._fileId;
+    const nextProportionScopeKey =
+      options.fileId !== undefined ? `file:${options.fileId}` : `render:${++this._anonRenderSeq}`;
     this._fileId = options.fileId ?? this._fileId;
     this._measureTool = null;
     this._measurePoints = [];
@@ -632,7 +684,10 @@ export class XCadSDK {
     this._clearMeasureSelection(false);
     this._viewer.setTool('pan');
     this._annEngine.setActiveTool(null);
-    if (switchedFile) this._annEngine.clear();
+    if (switchedFile) {
+      this._annEngine.clear();
+      this._layoutProportions.clear();
+    }
     this._hud._resetSceneState();
 
     let resolvedSource: XCadRenderSource = source;
@@ -686,6 +741,18 @@ export class XCadSDK {
       this._layouts = layouts;
       this._activeLayout = activeLayout;
       this._activeUcsOff = activeUcsOff;
+      if (this._proportionScopeKey !== nextProportionScopeKey) {
+        this._layoutProportions.clear();
+        this._proportionScopeKey = nextProportionScopeKey;
+      }
+      const propKey = this._getProportionLayoutKey();
+      if (this._pendingProportion !== null) {
+        this._measureProportion = this._pendingProportion;
+        if (propKey) this._layoutProportions.set(propKey, this._pendingProportion);
+        this._pendingProportion = null;
+      } else {
+        this._measureProportion = (propKey ? this._layoutProportions.get(propKey) : undefined) ?? 1;
+      }
       this._hud._setSceneData(this.layers, layouts);
       this._annEngine.onLayoutChanged();
       this._redrawOverlay();
@@ -854,97 +921,201 @@ export class XCadSDK {
     return v.toFixed(this._measureAccuracy);
   }
 
+  private _getProportionLayoutKey(): string | null {
+    return this._activeLayout ? `${this._proportionScopeKey}::${this._activeLayout.globalName}` : null;
+  }
+
+  private _reevaluateCommittedMeasures(): void {
+    for (const shape of this._measureShapes) {
+      const evRes = this._formatRawMeasure(shape._raw);
+      shape._lbl = evRes._lbl;
+      shape._primaryFormatted = evRes._primaryFormatted;
+      if (evRes._sub) shape._sub = evRes._sub;
+      else delete shape._sub;
+    }
+    this._redrawOverlay();
+  }
+
+  private _formatRawMeasure(raw: MeasureRawData): {
+    _val: number;
+    _formatted: string;
+    _primaryFormatted: string;
+    _sub?: string;
+    _lbl: string;
+    _unit: string;
+    _detail: Record<string, number>;
+  } {
+    const s = this._strings;
+    const srcMm = resolveSpaceSourceMm(raw._space, this._viewer.getActiveSceneUnitMeta());
+    const linScale = srcMm * this._measureProportion;
+    const u = 'mm';
+    const f = (v: number) => this._fmt(v);
+    if (raw._kind === 'length') {
+      const val = raw._rawLength * linScale;
+      const dx = raw._rawDx * linScale;
+      const dy = raw._rawDy * linScale;
+      const primaryFormatted = `${f(val)} ${u}`;
+      return {
+        _val: val,
+        _formatted: primaryFormatted,
+        _primaryFormatted: primaryFormatted,
+        _lbl: `${s.mTitleLen} ${primaryFormatted}`,
+        _sub: `ΔX ${f(dx)} ${u} · ΔY ${f(dy)} ${u} · ${s.mTitleAngle} ${f(raw._angleDeg)}°`,
+        _unit: u,
+        _detail: { dx, dy, angleDeg: raw._angleDeg },
+      };
+    }
+    if (raw._kind === 'angle') {
+      const primaryFormatted = `${f(raw._angleDeg)}°`;
+      return {
+        _val: raw._angleDeg,
+        _formatted: primaryFormatted,
+        _primaryFormatted: primaryFormatted,
+        _lbl: `${s.mTitleAngle} ${primaryFormatted}`,
+        _sub: `${s.mTitleSupp} ${f(raw._supplementaryDeg)}°`,
+        _unit: '°',
+        _detail: { supplementaryDeg: raw._supplementaryDeg },
+      };
+    }
+    if (raw._kind === 'area') {
+      const a = raw._rawArea * linScale * linScale;
+      const p = raw._rawPerimeter * linScale;
+      const primaryFormatted = `${f(a)} ${u}²`;
+      return {
+        _val: a,
+        _formatted: primaryFormatted,
+        _primaryFormatted: primaryFormatted,
+        _lbl: `${s.mTitleArea} ${primaryFormatted}`,
+        _sub: `${s.mTitlePerim} ${f(p)} ${u}`,
+        _unit: `${u}²`,
+        _detail: { perimeter: p },
+      };
+    }
+    if (raw._kind === 'coordinate') {
+      const x = raw._rawX * linScale;
+      const y = raw._rawY * linScale;
+      const primaryFormatted = `X ${f(x)} ${u} · Y ${f(y)} ${u}`;
+      return {
+        _val: Math.hypot(x, y),
+        _formatted: primaryFormatted,
+        _primaryFormatted: primaryFormatted,
+        _lbl: `${s.mTitleCoord} ${primaryFormatted}`,
+        _unit: u,
+        _detail: { x, y },
+      };
+    }
+    const arcLen = raw._rawArcLength * linScale;
+    const radius = raw._rawRadius * linScale;
+    const chord = raw._rawChordLength * linScale;
+    const col = !Number.isFinite(radius) || radius <= 0;
+    const primaryFormatted = `${f(arcLen)} ${u}`;
+    return {
+      _val: arcLen,
+      _formatted: primaryFormatted,
+      _primaryFormatted: primaryFormatted,
+      _lbl: `${s.measureArcLength} ${primaryFormatted}`,
+      _sub: this._fmtArcSub(radius, chord, raw._centralAngleDeg, col),
+      _unit: u,
+      _detail: {
+        arcLength: arcLen,
+        radius: col ? 0 : radius,
+        chordLength: chord,
+        totalAngleDeg: raw._centralAngleDeg,
+      },
+    };
+  }
+
   private _evalMeasure(
     kind: 'length' | 'angle' | 'area' | 'arc',
     pts: ReadonlyArray<{ x: number; y: number }>,
   ): {
+    _raw: MeasureRawData;
     _val: number;
     _formatted: string;
+    _primaryFormatted: string;
     _detail: Record<string, number>;
     _lbl: string;
     _sub?: string;
-    _unit?: string;
+    _unit: string;
     _curve?: Array<{ x: number; y: number }>;
   } | null {
-    const s = this._strings;
-    const sc = this._measureProportion;
-    const f = (v: number) => this._fmt(v);
     if (kind === 'length') {
       const r = this._viewer.measureLengthBetweenWorld(pts[0]!, pts[1]!);
-      const val = r.rawLength * sc;
-      const dx = r.rawDx * sc;
-      const dy = r.rawDy * sc;
-      return {
-        _val: val,
-        _formatted: f(val),
-        _detail: { dx, dy, angleDeg: r.angleDeg },
-        _lbl: `${s.mTitleLen} ${f(val)}`,
-        _sub: `ΔX ${f(dx)} · ΔY ${f(dy)} · ${f(r.angleDeg)}°`,
+      const raw: MeasureRawData = {
+        _kind: 'length',
+        _space: r.space,
+        _rawLength: r.rawLength,
+        _rawDx: r.rawDx,
+        _rawDy: r.rawDy,
+        _angleDeg: r.angleDeg,
       };
+      return { _raw: raw, ...this._formatRawMeasure(raw) };
     }
     if (kind === 'angle') {
       const r = this._viewer.measureAngleFromPointsWorld(pts[0]!, pts[1]!, pts[2]!);
-      return {
-        _val: r.angleDeg,
-        _formatted: `${f(r.angleDeg)}°`,
-        _detail: { supplementaryDeg: r.supplementaryDeg },
-        _lbl: `${s.mTitleAngle} ${f(r.angleDeg)}°`,
-        _sub: `${s.mTitleSupp} ${f(r.supplementaryDeg)}°`,
-        _unit: '°',
+      const raw: MeasureRawData = {
+        _kind: 'angle',
+        _space: r.space,
+        _angleDeg: r.angleDeg,
+        _supplementaryDeg: r.supplementaryDeg,
       };
+      return { _raw: raw, ...this._formatRawMeasure(raw) };
     }
     if (kind === 'area') {
       const r = this._viewer.measurePolygonAreaWorld(pts);
       if (!r) return null;
-      const a = r.rawArea * sc * sc;
-      const p = r.rawPerimeter * sc;
-      return {
-        _val: a,
-        _formatted: `A=${f(a)}`,
-        _detail: { perimeter: p },
-        _lbl: `${s.mTitleArea} ${f(a)}`,
-        _sub: `${s.mTitlePerim} ${f(p)}`,
+      const raw: MeasureRawData = {
+        _kind: 'area',
+        _space: r.space,
+        _rawArea: r.rawArea,
+        _rawPerimeter: r.rawPerimeter,
       };
+      return { _raw: raw, ...this._formatRawMeasure(raw) };
     }
     const [p0, p1, p2] = pts as [{ x: number; y: number }, { x: number; y: number }, { x: number; y: number }];
     // Measure via viewer.measureDirectedArcFrom3PointsWorld so scaled paper viewports report true lengths.
     const m = this._viewer.measureDirectedArcFrom3PointsWorld(p0, p1, p2);
-    const arcLen = m.rawArcLength * sc;
-    const radius = m.rawRadius * sc;
-    const chord = m.rawChordLength * sc;
-    const col = !Number.isFinite(radius) || radius === 0;
+    const raw: MeasureRawData = {
+      _kind: 'arc',
+      _space: m.space,
+      _rawArcLength: m.rawArcLength,
+      _rawRadius: m.rawRadius,
+      _rawChordLength: m.rawChordLength,
+      _centralAngleDeg: m.centralAngleDeg,
+    };
     return {
-      _val: arcLen,
-      _formatted: col ? `L=${f(arcLen)}` : `L=${f(arcLen)} R=${f(radius)}`,
-      _detail: { arcLength: arcLen, radius: col ? 0 : radius, chordLength: chord, totalAngleDeg: m.centralAngleDeg },
-      _lbl: `${s.measureArcLength} ${f(arcLen)}`,
-      _sub: this._fmtArcSub(radius, chord, m.centralAngleDeg, col),
+      _raw: raw,
+      ...this._formatRawMeasure(raw),
       _curve: sampleLayoutArcCurve(p0, p1, p2),
     };
   }
 
   private _fmtArcSub(r: number, chord: number, deg: number, collinear = false): string {
-    const tail = `${this._strings.measureArcChord} ${this._fmt(chord)} · ${this._fmt(deg)}°`;
-    return collinear ? tail : `R ${this._fmt(r)} · ${tail}`;
+    const s = this._strings;
+    const tail = `${s.measureArcChord} ${this._fmt(chord)} mm · ${s.mTitleAngle} ${this._fmt(deg)}°`;
+    return collinear ? tail : `${s.measureArcRadius} ${this._fmt(r)} mm · ${tail}`;
   }
 
   private _recordMeasure(
-    kind: XCadMeasureResultEvent['kind'],
+    raw: MeasureRawData,
     value: number,
     formatted: string,
+    primaryFormatted: string,
     detail: Record<string, number>,
     _lbl: string,
     _sub?: string,
     _pts: Array<{ x: number; y: number }> = [...this._measurePoints],
-    unit = '',
+    unit = 'mm',
     _curve?: Array<{ x: number; y: number }>,
     _closed?: boolean,
   ): void {
     this._measureShapes.push({
       _id: `m-${++this._measureSeq}`,
-      _kind: kind,
+      _kind: raw._kind,
+      _raw: raw,
       _pts,
       _lbl,
+      _primaryFormatted: primaryFormatted,
       _offsetX: 0,
       _offsetY: 0,
       ...(_sub ? { _sub } : {}),
@@ -952,28 +1123,32 @@ export class XCadSDK {
       ...(_closed ? { _closed } : {}),
     });
     this._redrawOverlay();
-    this._emitMeasureResult({ kind, value, formatted, unit, detail });
+    this._emitMeasureResult({ kind: raw._kind, value, formatted, unit, detail });
   }
 
   private _onMeasureClick(ev: MouseEvent): void {
     if (this._disposed || !this._measureTool || this._measureTool === 'setProportion') return;
     const pt = this._pickSnappedWorld(ev);
-    const scale = this._measureProportion;
-    const fmt = (v: number) => this._fmt(v);
-    const s = this._strings;
 
     if (this._measureTool === 'coordinate') {
       const coord = this._viewer.measureCoordinateAtWorld(pt.x, pt.y);
-      const x = coord.rawX * scale;
-      const y = coord.rawY * scale;
+      const raw: MeasureRawData = {
+        _kind: 'coordinate',
+        _space: coord.space,
+        _rawX: coord.rawX,
+        _rawY: coord.rawY,
+      };
+      const evRes = this._formatRawMeasure(raw);
       this._recordMeasure(
-        'coordinate',
-        Math.hypot(x, y),
-        `X=${fmt(x)}, Y=${fmt(y)}`,
-        { x, y },
-        `${s.mTitleCoord} X ${fmt(x)}, Y ${fmt(y)}`,
-        undefined,
+        raw,
+        evRes._val,
+        evRes._formatted,
+        evRes._primaryFormatted,
+        evRes._detail,
+        evRes._lbl,
+        evRes._sub,
         [pt],
+        evRes._unit,
       );
       return;
     }
@@ -982,27 +1157,34 @@ export class XCadSDK {
       if (!this._measurePoints.length) {
         const analytic = this._viewer.pickAndMeasureArcAtWorld(pt.x, pt.y);
         if (analytic) {
-          const arcLen = analytic.rawArcLength * scale;
-          const radius = analytic.rawRadius * scale;
-          const chord = analytic.rawChordLength * scale;
+          const raw: MeasureRawData = {
+            _kind: 'arc',
+            _space: analytic.space,
+            _rawArcLength: analytic.rawArcLength,
+            _rawRadius: analytic.rawRadius,
+            _rawChordLength: analytic.rawChordLength,
+            _centralAngleDeg: analytic.centralAngleDeg,
+          };
+          const evRes = this._formatRawMeasure(raw);
           const cam = this._viewer.getCamera();
           const [p0Rte, p1Rte] = analytic.pointsRte;
           const rRte = p0Rte ? Math.hypot(p0Rte[0] - analytic.centerRte[0], p0Rte[1] - analytic.centerRte[1]) : 0;
           this._hud._setMeasureArcStep(0);
           this._recordMeasure(
-            'arc',
-            arcLen,
-            `L=${fmt(arcLen)} R=${fmt(radius)}`,
-            { arcLength: arcLen, radius, chordLength: chord, totalAngleDeg: analytic.centralAngleDeg },
-            `${s.measureArcLength} ${fmt(arcLen)}`,
-            this._fmtArcSub(radius, chord, analytic.centralAngleDeg),
+            raw,
+            evRes._val,
+            evRes._formatted,
+            evRes._primaryFormatted,
+            evRes._detail,
+            evRes._lbl,
+            evRes._sub,
             p0Rte && p1Rte
               ? [
                   { x: cam.originX + p0Rte[0], y: cam.originY + p0Rte[1] },
                   { x: cam.originX + p1Rte[0], y: cam.originY + p1Rte[1] },
                 ]
               : [pt],
-            '',
+            evRes._unit,
             rRte > 1e-9
               ? sampleAnalyticArcWorld(
                   cam.originX,
@@ -1027,7 +1209,18 @@ export class XCadSDK {
         this._measureCursor = null;
         this._hud._setMeasureArcStep(0);
         const evRes = this._evalMeasure('arc', pts)!;
-        this._recordMeasure('arc', evRes._val, evRes._formatted, evRes._detail, evRes._lbl, evRes._sub, pts, '', evRes._curve);
+        this._recordMeasure(
+          evRes._raw,
+          evRes._val,
+          evRes._formatted,
+          evRes._primaryFormatted,
+          evRes._detail,
+          evRes._lbl,
+          evRes._sub,
+          pts,
+          evRes._unit,
+          evRes._curve,
+        );
       }
       return;
     }
@@ -1041,14 +1234,15 @@ export class XCadSDK {
         this._measureCursor = null;
         const evRes = this._evalMeasure(this._measureTool, pts)!;
         this._recordMeasure(
-          this._measureTool,
+          evRes._raw,
           evRes._val,
           evRes._formatted,
+          evRes._primaryFormatted,
           evRes._detail,
           evRes._lbl,
           evRes._sub,
           pts,
-          evRes._unit ?? '',
+          evRes._unit,
         );
         return;
       }
@@ -1069,7 +1263,19 @@ export class XCadSDK {
     this._measureCursor = null;
     const evRes = this._evalMeasure('area', pts);
     if (evRes) {
-      this._recordMeasure('area', evRes._val, evRes._formatted, evRes._detail, evRes._lbl, evRes._sub, pts, '', undefined, true);
+      this._recordMeasure(
+        evRes._raw,
+        evRes._val,
+        evRes._formatted,
+        evRes._primaryFormatted,
+        evRes._detail,
+        evRes._lbl,
+        evRes._sub,
+        pts,
+        evRes._unit,
+        undefined,
+        true,
+      );
       return true;
     }
     this._redrawOverlay();
@@ -1143,14 +1349,95 @@ export class XCadSDK {
     this._bindMeasureDrag(drag._tgt, false);
   }
 
+  private _resetMeasureCopyFeedback(): void {
+    if (this._measureCopyTimer !== null) {
+      clearTimeout(this._measureCopyTimer);
+      this._measureCopyTimer = null;
+    }
+    if (this._measureCapsuleCopyPathEl) {
+      this._measureCapsuleCopyPathEl.setAttribute('d', REMIX_ICON_PATHS.copy);
+    }
+    if (this._measureCapsuleCopyTextEl) {
+      this._measureCapsuleCopyTextEl.textContent = this._strings.measureCopy;
+    }
+  }
+
   private _clearMeasureSelection(redraw = true): void {
     this._stopMeasureDrag();
+    this._resetMeasureCopyFeedback();
     this._selectedMeasureId = null;
     this._measureCapsuleEl?.remove();
     this._measureCapsuleEl = null;
+    this._measureCapsuleIndexEl = null;
     this._measureCapsuleLabelEl = null;
+    this._measureCapsuleCopyPathEl = null;
+    this._measureCapsuleCopyTextEl = null;
     if (this._canvasEl.style.cursor) this._canvasEl.style.cursor = '';
     if (redraw && !this._disposed) this._redrawOverlay();
+  }
+
+  private _buildMeasureCopyText(shape: MeasureOverlayShape, index1Based: number): string {
+    const space = shape._raw._space;
+    const sourceMmPerUnit = resolveSpaceSourceMm(space, this._viewer.getActiveSceneUnitMeta());
+    const evaluated: EvaluatedMeasurement = {
+      record: {
+        id: shape._id,
+        sessionKey: '',
+        kind: shape._kind,
+        space,
+        spaceKey: space.kind === 'viewport' ? `vp:${space.viewportId}` : space.kind,
+        calloutOffsetPx: [shape._offsetX, shape._offsetY],
+        createdAtMs: 0,
+      } as EvaluatedMeasurement['record'],
+      unit: 'mm',
+      areaUnit: 'mm²',
+      precision: this._measureAccuracy,
+      calibrationFactor: this._measureProportion,
+      sourceMmPerUnit,
+      primaryValue: 0,
+      primaryFormatted: shape._primaryFormatted,
+      primaryLines: [shape._primaryFormatted],
+      secondaryFormatted: shape._sub ?? '',
+      secondaryLines: shape._sub ? [shape._sub] : [],
+      spaceBadge: '',
+      spaceScaleBadge: '',
+      isTilted3dProjection: space.kind === 'viewport' && space.isTilted3dProjection,
+      values: {},
+    };
+    return formatMeasurementCopyText(evaluated, index1Based);
+  }
+
+  private _copySelectedMeasure(): void {
+    const targetId = this._selectedMeasureId;
+    if (!targetId) return;
+    const idx = this._measureShapes.findIndex((s) => s._id === targetId);
+    if (idx < 0) return;
+    const text = this._buildMeasureCopyText(this._measureShapes[idx]!, idx + 1);
+    const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    if (!clip || typeof clip.writeText !== 'function') return;
+    try {
+      void Promise.resolve(clip.writeText(text)).then(
+        () => {
+          if (this._disposed || this._selectedMeasureId !== targetId) return;
+          if (this._measureCopyTimer !== null) clearTimeout(this._measureCopyTimer);
+          if (this._measureCapsuleCopyPathEl) {
+            this._measureCapsuleCopyPathEl.setAttribute('d', REMIX_ICON_PATHS.check);
+          }
+          if (this._measureCapsuleCopyTextEl) {
+            this._measureCapsuleCopyTextEl.textContent = this._strings.measureCopied;
+          }
+          this._measureCopyTimer = setTimeout(() => {
+            this._measureCopyTimer = null;
+            if (!this._disposed) this._resetMeasureCopyFeedback();
+          }, 1500);
+        },
+        () => {
+          // Clipboard write rejected — do not display copied feedback.
+        },
+      );
+    } catch {
+      // Clipboard write threw synchronously — do not display copied feedback.
+    }
   }
 
   private _deleteSelectedMeasure(): void {
@@ -1174,6 +1461,9 @@ export class XCadSDK {
     markActiveSdkStage(this._stageEl);
     this._annEngine?.select(null);
     this._stopMeasureDrag();
+    if (this._selectedMeasureId !== hit._id) {
+      this._resetMeasureCopyFeedback();
+    }
     this._selectedMeasureId = hit._id;
     const doc = this._stageEl.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
     const win = (doc?.defaultView ?? (typeof window !== 'undefined' ? window : doc)) as EventTarget | null;
@@ -1224,22 +1514,52 @@ export class XCadSDK {
   }
 
   private _syncMeasureCapsule(width: number, height: number): void {
-    const sel = this._selectedMeasureId
-      ? this._measureShapes.find((s) => s._id === this._selectedMeasureId)
-      : null;
+    const selIdx = this._selectedMeasureId
+      ? this._measureShapes.findIndex((s) => s._id === this._selectedMeasureId)
+      : -1;
+    const sel = selIdx >= 0 ? this._measureShapes[selIdx]! : null;
     if (!sel?._rect) {
+      this._resetMeasureCopyFeedback();
       this._measureCapsuleEl?.remove();
       this._measureCapsuleEl = null;
+      this._measureCapsuleIndexEl = null;
       this._measureCapsuleLabelEl = null;
+      this._measureCapsuleCopyPathEl = null;
+      this._measureCapsuleCopyTextEl = null;
       if (!sel) this._selectedMeasureId = null;
       return;
     }
+    const indexBadge = `M${selIdx + 1}`;
     const kindLabel = String(this._strings[MEASURE_KIND_LABEL_KEY[sel._kind]] || sel._kind);
     let cap = this._measureCapsuleEl;
     if (!cap) {
       const doc = this._stageEl.ownerDocument ?? document;
+      const indexEl = createDomEl(
+        doc,
+        'span',
+        'xcad-sdk-cap-index',
+        { 'data-xcad-measure-index': indexBadge },
+        [indexBadge],
+      );
       const labelEl = createDomEl(doc, 'span', 'xcad-sdk-cap-label', undefined, [kindLabel]);
       const sepEl = createDomEl(doc, 'span', 'xcad-sdk-cap-sep', { 'aria-hidden': 'true' });
+      const copySvg = createRemixIconSvg(doc, 'copy');
+      const copyPathEl = (copySvg.children[0] ?? null) as SVGPathElement | null;
+      const copyTextEl = createDomEl(doc, 'span', undefined, undefined, [this._strings.measureCopy]);
+      const copyBtn = createDomBtn(
+        doc,
+        'xcad-sdk-cap-btn',
+        { 'data-xcad-measure-action': 'copy' },
+        [
+          createDomEl(doc, 'span', 'xcad-sdk-cap-ico', { 'aria-hidden': 'true' }, [copySvg]),
+          copyTextEl,
+        ],
+        (ev) => {
+          ev.stopPropagation?.();
+          this._copySelectedMeasure();
+        },
+      );
+      copyBtn.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
       const btn = createCapsuleBtn(
         doc,
         'xcad-sdk-cap-btn is-danger',
@@ -1254,17 +1574,22 @@ export class XCadSDK {
         'div',
         'xcad-sdk-ann-capsule',
         { 'data-xcad-measure-capsule': '1', role: 'toolbar', 'aria-label': kindLabel },
-        [labelEl, sepEl, btn],
+        [indexEl, labelEl, sepEl, copyBtn, btn],
       );
       cap.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
       this._stageEl.appendChild(cap);
       this._measureCapsuleEl = cap;
+      this._measureCapsuleIndexEl = indexEl;
       this._measureCapsuleLabelEl = labelEl;
+      this._measureCapsuleCopyPathEl = copyPathEl;
+      this._measureCapsuleCopyTextEl = copyTextEl;
     } else {
+      this._measureCapsuleIndexEl!.textContent = indexBadge;
+      this._measureCapsuleIndexEl!.setAttribute('data-xcad-measure-index', indexBadge);
       this._measureCapsuleLabelEl!.textContent = kindLabel;
       cap.setAttribute('aria-label', kindLabel);
     }
-    positionCapsuleEl(cap, sel._rect, width, height, 124);
+    positionCapsuleEl(cap, sel._rect, width, height, 196);
   }
 
   private _onMeasurePointerMove(ev: PointerEvent): void {
@@ -1303,7 +1628,7 @@ export class XCadSDK {
     if (
       !this._measureTool ||
       this._measureTool === 'setProportion' ||
-      !this._measurePoints.length
+      (!this._measurePoints.length && this._measureTool !== 'coordinate')
     ) {
       if (dirty) this._redrawOverlay();
       return;
@@ -1329,6 +1654,7 @@ export class XCadSDK {
     isDraft = false,
     shape?: MeasureOverlayShape,
     isCapture = false,
+    indexLabel?: string,
   ): void {
     if (!points.length) return;
     const [primaryCol, areaCol, warnCol, haloCol, pillBg, cardBorder, primaryFg, secondaryFg] =
@@ -1389,17 +1715,20 @@ export class XCadSDK {
         ctx.restore();
         return;
       }
+      const idxTxt = !isDraft && indexLabel ? indexLabel : '';
       const sp = label.indexOf(' ');
       const kindTxt = sp > 0 ? label.slice(0, sp) : '';
       const valTxt = sp > 0 ? label.slice(sp + 1) : label;
       const fontSec = `400 11px ${SANS_FONT}`;
       const fontPri = `500 12px ${SANS_FONT}`;
+      const fontIdx = `500 11px ${SANS_FONT}`;
       const measureW = (txt: string, font: string, fallback: number) => {
         ctx.font = font;
         return ctx.measureText ? ctx.measureText(txt).width : txt.length * fallback;
       };
+      const idxW = idxTxt ? measureW(idxTxt, fontIdx, 7) : 0;
       const kw = kindTxt ? measureW(kindTxt, fontSec, 7) : 0;
-      const w1 = (kindTxt ? kw + 6 : 0) + measureW(valTxt, fontPri, 7.5);
+      const w1 = (idxTxt ? idxW + 6 : 0) + (kindTxt ? kw + 6 : 0) + measureW(valTxt, fontPri, 7.5);
       const w2 = subLabel ? measureW(subLabel, fontSec, 7) : 0;
       const pillW = Math.ceil(Math.max(w1, w2)) + 16;
       const pillH = subLabel ? 40 : 24;
@@ -1433,14 +1762,22 @@ export class XCadSDK {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       const y1 = subLabel ? ry + 12.5 : ry + 12;
+      let cursorX = rx + 8;
+      if (idxTxt) {
+        ctx.font = fontIdx;
+        ctx.fillStyle = warnCol;
+        ctx.fillText(idxTxt, cursorX, y1);
+        cursorX += idxW + 6;
+      }
       if (kindTxt) {
         ctx.font = fontSec;
         ctx.fillStyle = secondaryFg;
-        ctx.fillText(kindTxt, rx + 8, y1);
+        ctx.fillText(kindTxt, cursorX, y1);
+        cursorX += kw + 6;
       }
       ctx.font = fontPri;
       ctx.fillStyle = primaryFg;
-      ctx.fillText(valTxt, rx + 8 + (kindTxt ? kw + 6 : 0), y1);
+      ctx.fillText(valTxt, cursorX, y1);
       if (subLabel) {
         ctx.font = fontSec;
         ctx.fillStyle = secondaryFg;
@@ -1461,7 +1798,7 @@ export class XCadSDK {
       const [x, y] = camera.worldToScreen(wx, wy);
       return { x, y };
     };
-    for (const shape of this._measureShapes) {
+    this._measureShapes.forEach((shape, idx) => {
       this._drawMeasureOverlayItem(
         ctx,
         width,
@@ -1477,8 +1814,9 @@ export class XCadSDK {
         false,
         shape,
         true,
+        `M${idx + 1}`,
       );
-    }
+    });
   }
 
   private _redrawOverlay(): void {
@@ -1509,6 +1847,7 @@ export class XCadSDK {
       curve?: ReadonlyArray<{ x: number; y: number }>,
       isDraft = false,
       shape?: MeasureOverlayShape,
+      indexLabel?: string,
     ) =>
       this._drawMeasureOverlayItem(
         ctx,
@@ -1525,13 +1864,33 @@ export class XCadSDK {
         isDraft,
         shape,
         false,
+        indexLabel,
       );
 
-    for (const shape of this._measureShapes) {
-      drawShape(shape._pts, Boolean(shape._closed), shape._lbl, shape._sub, false, shape._curve, false, shape);
-    }
+    this._measureShapes.forEach((shape, idx) => {
+      drawShape(
+        shape._pts,
+        Boolean(shape._closed),
+        shape._lbl,
+        shape._sub,
+        false,
+        shape._curve,
+        false,
+        shape,
+        `M${idx + 1}`,
+      );
+    });
     this._syncMeasureCapsule(width, height);
-    if (this._measurePoints.length > 0) {
+    if (this._measureTool === 'coordinate' && this._measureCursor && !this._measurePoints.length) {
+      const coord = viewer.measureCoordinateAtWorld(this._measureCursor.x, this._measureCursor.y);
+      const evRes = this._formatRawMeasure({
+        _kind: 'coordinate',
+        _space: coord.space,
+        _rawX: coord.rawX,
+        _rawY: coord.rawY,
+      });
+      drawShape([this._measureCursor], false, evRes._lbl, evRes._sub, false, undefined, true);
+    } else if (this._measurePoints.length > 0) {
       const cur = this._measureCursor;
       const drawDraft = (
         pts: ReadonlyArray<{ x: number; y: number }>,
@@ -1543,8 +1902,10 @@ export class XCadSDK {
       ) => drawShape(pts, closed, lbl, sub, dashed, curve, true);
       const ptsWithCur = cur ? [...this._measurePoints, cur] : this._measurePoints;
       if (this._measureTool === 'arc' && cur && this._measurePoints.length === 1) {
-        const chord = viewer.measureLengthBetweenWorld(this._measurePoints[0]!, cur).rawLength * this._measureProportion;
-        drawDraft(ptsWithCur, false, `${this._strings.measureArcChord} ${this._fmt(chord)}`);
+        const seg = viewer.measureLengthBetweenWorld(this._measurePoints[0]!, cur);
+        const srcMm = resolveSpaceSourceMm(seg.space, viewer.getActiveSceneUnitMeta());
+        const chord = seg.rawLength * srcMm * this._measureProportion;
+        drawDraft(ptsWithCur, false, `${this._strings.measureArcChord} ${this._fmt(chord)} mm`);
       } else if (this._measureTool === 'arc' && cur && this._measurePoints.length === 2) {
         const evRes = this._evalMeasure('arc', ptsWithCur)!;
         drawDraft(this._measurePoints);
@@ -1680,6 +2041,7 @@ export class XCadSDK {
     this._layouts = [];
     this._measurePoints = [];
     this._measureShapes = [];
+    this._layoutProportions.clear();
     this._activeLayout = null;
     this._activeUcsOff = false;
     this._measureCursor = null;

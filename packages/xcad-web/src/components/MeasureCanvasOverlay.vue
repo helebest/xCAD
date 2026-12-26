@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { CadCamera, EvaluatedMeasurement, MeasureDisplayUnit } from '@xcad/sdk';
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   MEASURE_TOOL_LABELS,
   computeMeasurementAnchorRte,
@@ -12,13 +12,24 @@ import {
   type TwoPointScalePopoverState,
 } from '../measure-overlay';
 import { Button } from './ui/button';
+import { Select, type SelectOption } from './ui/select';
 
-const UNIT_OPTIONS: readonly MeasureDisplayUnit[] = ['mm', 'cm', 'm', 'in', 'ft'];
+const UNIT_SELECT_OPTIONS: readonly SelectOption[] = [
+  { value: 'mm', label: 'mm' },
+  { value: 'cm', label: 'cm' },
+  { value: 'm', label: 'm' },
+  { value: 'in', label: 'in' },
+  { value: 'ft', label: 'ft' },
+];
+
+const FALLBACK_CALLOUT_HALF_W = 88;
+const FALLBACK_CALLOUT_HALF_H = 28;
 
 const props = withDefaults(
   defineProps<{
     camera: CadCamera | null;
     cameraVersion: number;
+    measureVersion?: number;
     items: readonly EvaluatedMeasurement[];
     selectedId: string | null;
     draft: MeasureDraftOverlayState | null;
@@ -26,12 +37,14 @@ const props = withDefaults(
     getViewportClipPolygon?: ((viewportId: number) => readonly [number, number][] | null) | undefined;
   }>(),
   {
+    measureVersion: 0,
     twoPointPopover: null,
   },
 );
 
 const emit = defineEmits<{
   select: [id: string];
+  remove: [id: string];
   'update:calloutOffset': [id: string, offsetPx: [number, number]];
   confirmTwoPointScale: [realLength: number, unit: MeasureDisplayUnit];
   cancelTwoPointScale: [];
@@ -41,9 +54,74 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 const draftReadoutRef = ref<HTMLElement | null>(null);
 const draftMeasuredSize = ref<{ width: number; height: number }>({ width: 0, height: 0 });
 let draftResizeObserver: ResizeObserver | null = null;
+const calloutMeasuredHalfSizes = ref<Record<string, { halfW: number; halfH: number }>>({});
+const calloutEls = new Map<string, HTMLElement>();
+let calloutResizeObserver: ResizeObserver | null = null;
+
 const twoPointInputRef = ref<HTMLInputElement | null>(null);
 const twoPointLengthText = ref<string>('');
 const twoPointUnit = ref<MeasureDisplayUnit>('mm');
+
+function measureCalloutElement(id: string, el: HTMLElement): void {
+  const rect = el.getBoundingClientRect();
+  const w = Math.ceil(rect.width || el.offsetWidth || 0);
+  const h = Math.ceil(rect.height || el.offsetHeight || 0);
+  if (w <= 0 || h <= 0) return;
+  const halfW = Math.ceil(w * 0.5);
+  const halfH = Math.ceil(h * 0.5);
+  const prev = calloutMeasuredHalfSizes.value[id];
+  if (!prev || prev.halfW !== halfW || prev.halfH !== halfH) {
+    calloutMeasuredHalfSizes.value = {
+      ...calloutMeasuredHalfSizes.value,
+      [id]: { halfW, halfH },
+    };
+  }
+}
+
+function setCalloutElRef(id: string, el: unknown): void {
+  const prev = calloutEls.get(id);
+  if (prev && prev !== el) {
+    calloutResizeObserver?.unobserve(prev);
+    calloutEls.delete(id);
+  }
+  if (el instanceof HTMLElement) {
+    calloutEls.set(id, el);
+    measureCalloutElement(id, el);
+    if (typeof ResizeObserver !== 'undefined') {
+      if (!calloutResizeObserver) {
+        calloutResizeObserver = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const target = entry.target as HTMLElement;
+            const targetId = target.dataset.calloutId;
+            if (targetId) {
+              measureCalloutElement(targetId, target);
+            }
+          }
+        });
+      }
+      calloutResizeObserver.observe(el);
+    }
+  }
+}
+
+watch(
+  () => props.items,
+  (nextItems) => {
+    const validIds = new Set(nextItems.map((it) => it.record.id));
+    let changed = false;
+    const nextSizes: Record<string, { halfW: number; halfH: number }> = {};
+    for (const [id, size] of Object.entries(calloutMeasuredHalfSizes.value)) {
+      if (validIds.has(id)) {
+        nextSizes[id] = size;
+      } else {
+        changed = true;
+      }
+    }
+    if (changed) {
+      calloutMeasuredHalfSizes.value = nextSizes;
+    }
+  },
+);
 
 watch(
   () => props.twoPointPopover?.referenceId ?? null,
@@ -86,34 +164,35 @@ const twoPointPopoverPos = computed<{ leftPx: number; topPx: number } | null>(()
   };
 });
 
-function handleTwoPointUnitChange(ev: Event): void {
-  const val = (ev.target as HTMLSelectElement).value;
+function handleTwoPointUnitUpdate(val: string): void {
   if (val === 'mm' || val === 'cm' || val === 'm' || val === 'in' || val === 'ft') {
     twoPointUnit.value = val;
   }
 }
 
 function handleConfirmTwoPointScale(): void {
-  const val = Number(twoPointLengthText.value);
+  const val = Number(twoPointLengthText.value.trim());
   if (Number.isFinite(val) && val > 0) {
     emit('confirmTwoPointScale', val, twoPointUnit.value);
   }
 }
 
 function handleTwoPointKeydown(ev: KeyboardEvent): void {
-  if (ev.key === 'Enter') {
-    ev.preventDefault();
-    ev.stopPropagation();
-    handleConfirmTwoPointScale();
-  } else if (ev.key === 'Escape') {
+  if (ev.key === 'Escape') {
     ev.preventDefault();
     ev.stopPropagation();
     emit('cancelTwoPointScale');
+  } else if (ev.key === 'Enter' && ev.target === twoPointInputRef.value) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    handleConfirmTwoPointScale();
   }
 }
 
 interface PositionedCallout {
   item: EvaluatedMeasurement;
+  index1Based: number;
+  kindLabel: string;
   primaryText: string;
   secondaryText: string;
   isSelfIntersecting: boolean;
@@ -124,19 +203,30 @@ interface PositionedCallout {
 
 const positionedCallouts = computed<PositionedCallout[]>(() => {
   void props.cameraVersion;
+  void props.measureVersion;
   const cam = props.camera;
   if (!cam) return [];
   const maxW = Math.max(80, cam.viewportWidth);
   const maxH = Math.max(80, cam.viewportHeight);
-  return props.items.map((item) => {
+  const measuredMap = calloutMeasuredHalfSizes.value;
+  return props.items.map((item, idx) => {
     const anchor = rteToScreen(cam, computeMeasurementAnchorRte(item.record));
     const [dx, dy] = item.record.calloutOffsetPx;
     const rawX = anchor[0] + dx;
     const rawY = anchor[1] + dy;
-    const leftPx = Math.min(Math.max(16, rawX), maxW - 16);
-    const topPx = Math.min(Math.max(60, rawY), maxH - 60);
+    const measured = measuredMap[item.record.id];
+    const halfW = Math.min(measured?.halfW ?? FALLBACK_CALLOUT_HALF_W, Math.max(16, maxW * 0.5 - 12));
+    const halfH = Math.min(measured?.halfH ?? FALLBACK_CALLOUT_HALF_H, Math.max(16, maxH * 0.5 - 12));
+    const minX = Math.min(maxW * 0.5, halfW + 12);
+    const maxX = Math.max(minX, maxW - halfW - 12);
+    const minY = Math.min(maxH * 0.5, Math.max(60, halfH + 12));
+    const maxY = Math.max(minY, maxH - Math.max(60, halfH + 12));
+    const leftPx = Math.min(Math.max(minX, rawX), maxX);
+    const topPx = Math.min(Math.max(minY, rawY), maxY);
     return {
       item,
+      index1Based: idx + 1,
+      kindLabel: MEASURE_TOOL_LABELS[item.record.kind],
       primaryText: formatEvaluatedPrimary(item),
       secondaryText: formatEvaluatedSecondary(item),
       isSelfIntersecting: item.record.kind === 'area' && item.record.isSelfIntersecting,
@@ -257,6 +347,8 @@ watch(
   },
 );
 
+let redrawRafId: number | null = null;
+
 function redraw(): void {
   const canvas = canvasRef.value;
   if (!canvas || !props.camera) return;
@@ -270,14 +362,43 @@ function redraw(): void {
   );
 }
 
-watch(
-  () => [props.camera, props.cameraVersion, props.items, props.selectedId, props.draft],
-  async () => {
-    await nextTick();
+function scheduleRedraw(): void {
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
     redraw();
+    return;
+  }
+  if (redrawRafId !== null) return;
+  redrawRafId = window.requestAnimationFrame(() => {
+    redrawRafId = null;
+    redraw();
+  });
+}
+
+function cancelScheduledRedraw(): void {
+  if (redrawRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(redrawRafId);
+  }
+  redrawRafId = null;
+}
+
+watch(
+  [
+    () => props.camera,
+    () => props.cameraVersion,
+    () => props.measureVersion,
+    () => props.items,
+    () => props.selectedId,
+    () => props.draft,
+  ],
+  () => {
+    scheduleRedraw();
   },
-  { immediate: true, deep: true },
+  { flush: 'post' },
 );
+
+onMounted(() => {
+  redraw();
+});
 
 let activeDrag: {
   id: string;
@@ -287,6 +408,37 @@ let activeDrag: {
   baseOffset: [number, number];
   moved: boolean;
 } | null = null;
+let dragEmitRafId: number | null = null;
+let pendingDragEmit: { id: string; offset: [number, number] } | null = null;
+
+function flushPendingDragEmit(): void {
+  if (dragEmitRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(dragEmitRafId);
+  }
+  dragEmitRafId = null;
+  if (pendingDragEmit) {
+    const payload = pendingDragEmit;
+    pendingDragEmit = null;
+    emit('update:calloutOffset', payload.id, payload.offset);
+  }
+}
+
+function scheduleDragOffsetEmit(id: string, offset: [number, number]): void {
+  pendingDragEmit = { id, offset };
+  if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+    flushPendingDragEmit();
+    return;
+  }
+  if (dragEmitRafId !== null) return;
+  dragEmitRafId = window.requestAnimationFrame(() => {
+    dragEmitRafId = null;
+    if (pendingDragEmit) {
+      const payload = pendingDragEmit;
+      pendingDragEmit = null;
+      emit('update:calloutOffset', payload.id, payload.offset);
+    }
+  });
+}
 
 function handleWindowPointerMove(ev: PointerEvent): void {
   if (!activeDrag || ev.pointerId !== activeDrag.pointerId) return;
@@ -299,23 +451,38 @@ function handleWindowPointerMove(ev: PointerEvent): void {
     Math.round(activeDrag.baseOffset[0] + dx),
     Math.round(activeDrag.baseOffset[1] + dy),
   ];
-  emit('update:calloutOffset', activeDrag.id, nextOffset);
+  scheduleDragOffsetEmit(activeDrag.id, nextOffset);
 }
 
 function handleWindowPointerUp(ev: PointerEvent): void {
   if (!activeDrag || ev.pointerId !== activeDrag.pointerId) return;
   const finished = activeDrag;
+  flushPendingDragEmit();
   stopDragging();
   if (!finished.moved) {
     emit('select', finished.id);
   }
 }
 
+function handleWindowPointerCancel(ev: Event): void {
+  if (!activeDrag) return;
+  if ('pointerId' in ev && typeof (ev as PointerEvent).pointerId === 'number') {
+    if ((ev as PointerEvent).pointerId !== activeDrag.pointerId) return;
+  }
+  stopDragging();
+}
+
 function stopDragging(): void {
+  if (dragEmitRafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(dragEmitRafId);
+  }
+  dragEmitRafId = null;
+  pendingDragEmit = null;
   activeDrag = null;
   window.removeEventListener('pointermove', handleWindowPointerMove);
   window.removeEventListener('pointerup', handleWindowPointerUp);
-  window.removeEventListener('pointercancel', handleWindowPointerUp);
+  window.removeEventListener('pointercancel', handleWindowPointerCancel);
+  window.removeEventListener('blur', handleWindowPointerCancel);
 }
 
 function handleCalloutPointerDown(ev: PointerEvent, item: EvaluatedMeasurement): void {
@@ -332,13 +499,49 @@ function handleCalloutPointerDown(ev: PointerEvent, item: EvaluatedMeasurement):
   };
   window.addEventListener('pointermove', handleWindowPointerMove);
   window.addEventListener('pointerup', handleWindowPointerUp);
-  window.addEventListener('pointercancel', handleWindowPointerUp);
+  window.addEventListener('pointercancel', handleWindowPointerCancel);
+  window.addEventListener('blur', handleWindowPointerCancel);
+}
+
+function handleCalloutKeydown(ev: KeyboardEvent, item: EvaluatedMeasurement): void {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    emit('select', item.record.id);
+    return;
+  }
+  if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    emit('remove', item.record.id);
+    return;
+  }
+  const step = ev.shiftKey ? 10 : 4;
+  let dx = 0;
+  let dy = 0;
+  if (ev.key === 'ArrowLeft') dx = -step;
+  else if (ev.key === 'ArrowRight') dx = step;
+  else if (ev.key === 'ArrowUp') dy = -step;
+  else if (ev.key === 'ArrowDown') dy = step;
+  if (dx !== 0 || dy !== 0) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    emit('update:calloutOffset', item.record.id, [
+      Math.round(item.record.calloutOffsetPx[0] + dx),
+      Math.round(item.record.calloutOffsetPx[1] + dy),
+    ]);
+  }
 }
 
 onUnmounted(() => {
+  cancelScheduledRedraw();
   stopDragging();
   draftResizeObserver?.disconnect();
   draftResizeObserver = null;
+  calloutResizeObserver?.disconnect();
+  calloutResizeObserver = null;
+  calloutEls.clear();
 });
 
 defineExpose({ redraw });
@@ -359,23 +562,36 @@ defineExpose({ redraw });
       <div
         v-for="callout in positionedCallouts"
         :key="callout.item.record.id"
-        class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border shadow-capsule cursor-move select-none max-w-[min(360px,calc(100vw-32px))]"
-        :class="callout.isSelected ? 'border-status-warning' : 'border-border'"
+        :ref="(el) => setCalloutElRef(callout.item.record.id, el)"
+        tabindex="0"
+        role="button"
+        :aria-pressed="callout.isSelected ? 'true' : 'false'"
+        :aria-label="`M${callout.index1Based} ${callout.kindLabel} ${callout.primaryText}`"
+        class="pointer-events-auto touch-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border shadow-capsule cursor-move select-none max-w-[min(360px,calc(100vw-32px))] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-accent-border"
+        :class="callout.isSelected ? 'border-focus-accent-border' : 'border-border'"
         :style="{
           left: `${callout.leftPx}px`,
           top: `${callout.topPx}px`,
         }"
+        :data-callout-id="callout.item.record.id"
         :data-testid="`measure-callout-${callout.item.record.id}`"
         :data-measure-kind="callout.item.record.kind"
         :data-offset-x="callout.item.record.calloutOffsetPx[0]"
         :data-offset-y="callout.item.record.calloutOffsetPx[1]"
         title="拖动调整标注位置，点击选中或删除"
         @pointerdown="handleCalloutPointerDown($event, callout.item)"
+        @keydown="handleCalloutKeydown($event, callout.item)"
         @click.stop
       >
         <div class="flex items-center gap-1.5">
+          <span
+            class="font-sans text-meta font-medium leading-none text-focus-accent tabular-nums shrink-0"
+            data-testid="measure-callout-index"
+          >
+            M{{ callout.index1Based }}
+          </span>
           <span class="font-sans text-meta leading-none text-text-secondary shrink-0">
-            {{ MEASURE_TOOL_LABELS[callout.item.record.kind] }}
+            {{ callout.kindLabel }}
           </span>
           <span
             class="font-sans text-control font-medium leading-snug text-foreground tabular-nums whitespace-nowrap"
@@ -415,7 +631,7 @@ defineExpose({ redraw });
       <div
         v-if="draftReadoutPosition"
         ref="draftReadoutRef"
-        class="pointer-events-none absolute flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-sans tabular-nums max-w-[calc(100vw-24px)] whitespace-normal break-words"
+        class="pointer-events-none absolute flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border border-focus-accent-border shadow-capsule font-sans tabular-nums max-w-[calc(100vw-24px)] whitespace-normal break-words"
         :style="{
           left: `${draftReadoutPosition.leftPx}px`,
           top: `${draftReadoutPosition.topPx}px`,
@@ -446,6 +662,7 @@ defineExpose({ redraw });
       data-testid="two-point-scale-popover"
       @pointerdown.stop
       @click.stop
+      @keydown="handleTwoPointKeydown"
     >
       <div class="flex flex-col gap-0.5">
         <span class="text-control font-medium text-foreground">输入两点实际长度</span>
@@ -458,25 +675,22 @@ defineExpose({ redraw });
         <input
           ref="twoPointInputRef"
           v-model="twoPointLengthText"
-          type="number"
-          step="any"
-          min="0.0001"
+          type="text"
+          inputmode="decimal"
           placeholder="输入实际长度"
           aria-label="两点实际长度"
           class="flex-1 min-w-0 h-8 px-2 rounded-sm border border-border bg-surface-container font-sans text-control leading-none text-foreground tabular-nums focus:outline-none focus:border-focus-accent-border"
           data-testid="two-point-scale-input"
-          @keydown="handleTwoPointKeydown"
         />
-        <select
-          :value="twoPointUnit"
+        <Select
+          :model-value="twoPointUnit"
+          :options="UNIT_SELECT_OPTIONS"
+          numeric
           aria-label="实际长度单位"
-          class="h-8 px-1.5 rounded-sm border border-border bg-surface font-sans text-control leading-none text-foreground tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
+          class="h-8 min-h-8 px-1.5 leading-none"
           data-testid="two-point-scale-unit"
-          @change="handleTwoPointUnitChange"
-          @keydown="handleTwoPointKeydown"
-        >
-          <option v-for="u in UNIT_OPTIONS" :key="u" :value="u">{{ u }}</option>
-        </select>
+          @update:model-value="handleTwoPointUnitUpdate"
+        />
       </div>
 
       <div class="flex items-center justify-end gap-1.5">
@@ -491,7 +705,7 @@ defineExpose({ redraw });
         <Button
           variant="primary"
           size="sm"
-          :disabled="!Number.isFinite(Number(twoPointLengthText)) || Number(twoPointLengthText) <= 0"
+          :disabled="!Number.isFinite(Number(twoPointLengthText.trim())) || Number(twoPointLengthText.trim()) <= 0"
           data-testid="btn-two-point-scale-confirm"
           @click="handleConfirmTwoPointScale"
         >

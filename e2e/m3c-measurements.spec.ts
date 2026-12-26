@@ -277,7 +277,10 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await clickWorld(0, 0);
     await clickWorld(120, 0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(1);
-    await expect(page.locator('[data-measure-kind="length"]').first()).toContainText('120.00 mm');
+    const lengthCallout = page.locator('[data-measure-kind="length"]').first();
+    await expect(lengthCallout.getByTestId('measure-callout-index')).toHaveText('M1');
+    await expect(lengthCallout.getByTestId('measure-callout-primary')).toHaveText('120.00 mm');
+    await expect(lengthCallout).toContainText('ΔX 120.00 mm · ΔY 0.00 mm · 角度 0.00°');
     await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
 
     // M-03 Mode A: Polygon vertex picking only (no 拾取 mode toggle) -> 60 x 50 rectangle (140,10)-(200,60) = 3000.00 mm²
@@ -293,7 +296,9 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await clickWorld(140, 60);
     await page.keyboard.press('Enter');
     await expect(page.locator('[data-measure-kind="area"]')).toHaveCount(1);
+    await expect(page.locator('[data-measure-kind="area"]').first().getByTestId('measure-callout-index')).toHaveText('M2');
     await expect(page.locator('[data-measure-kind="area"]').first()).toContainText('3000.00 mm²');
+    await expect(page.locator('[data-measure-kind="area"]').first()).toContainText('周长 220.00 mm');
 
     // M-03 Mode B: Manual self-intersecting bowtie polygon -> net area + 自交净面积 badge
     // Pause OSnap briefly so arbitrary interior vertices are picked cleanly (re-enabled before M-05)
@@ -321,8 +326,12 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await clickWorld(140, 60);
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(1);
     await expect(
+      page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-index'),
+    ).toHaveText('M4');
+    await expect(
       page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-primary'),
     ).toHaveText('90.00°');
+    await expect(page.locator('[data-measure-kind="angle"]').first()).toContainText('补角 90.00°');
     await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
 
     // M-06: Arc tool -> no bottom arc bar; step prompts live in MeasureToolSubPanel and live/committed metrics in on-canvas callout box
@@ -334,6 +343,9 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await clickWorld(180 + 30 * Math.SQRT1_2, 115 + 30 * Math.SQRT1_2);
     await expect(page.locator('[data-measure-kind="arc"]')).toHaveCount(1);
     await expect(page.locator('[data-measure-kind="arc"]').first()).toContainText('47.12 mm');
+    await expect(page.locator('[data-measure-kind="arc"]').first()).toContainText(
+      '半径 30.00 mm · 弦长 42.43 mm · 角度 90.00°',
+    );
 
     // 3-point directed major arc (> 180°): center (140, 130), R=20, P_start=(160,130), P_end=(140,150), P_on=(120,130) -> ~270°
     await clickWorld(160, 130);
@@ -344,31 +356,100 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.mouse.move(pOnScreen.sx, pOnScreen.sy);
     await expect(page.getByTestId('measure-draft-readout')).toBeVisible();
     const liveSecondaryText = (await page.getByTestId('measure-draft-secondary').textContent()) ?? '';
-    const liveAngleMatch = liveSecondaryText.match(/(\d+(?:\.\d+)?)°/);
+    expect(liveSecondaryText).toContain('半径');
+    expect(liveSecondaryText).toContain('弦长');
+    expect(liveSecondaryText).toContain('角度');
+    const liveAngleMatch = liveSecondaryText.match(/角度\s*(\d+(?:\.\d+)?)°/);
     expect(liveAngleMatch).not.toBeNull();
     expect(Number(liveAngleMatch![1])).toBeGreaterThan(265);
     expect(Number(liveAngleMatch![1])).toBeLessThan(275);
     await page.mouse.click(pOnScreen.sx, pOnScreen.sy);
     await expect(page.locator('[data-measure-kind="arc"]')).toHaveCount(2);
     const committedArcText = (await page.locator('[data-measure-kind="arc"]').nth(1).textContent()) ?? '';
-    const angleMatch = committedArcText.match(/(\d+(?:\.\d+)?)°/);
+    expect(committedArcText).toContain('半径');
+    expect(committedArcText).toContain('弦长');
+    const angleMatch = committedArcText.match(/角度\s*(\d+(?:\.\d+)?)°/);
     expect(angleMatch).not.toBeNull();
     expect(Number(angleMatch![1])).toBeGreaterThan(265);
     expect(Number(angleMatch![1])).toBeLessThan(275);
 
-    // M-05 exact endpoint coordinate callout at (120, 60)
+    // M-05 exact endpoint coordinate callout at (120, 60) with unified 图三 format (X ... mm · Y ... mm)
     await page.getByTestId('measure-mode-coordinate').click();
     await clickWorld(120, 60);
     await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(1);
+    await expect(
+      page.locator('[data-measure-kind="coordinate"]').first().getByTestId('measure-callout-index'),
+    ).toHaveText('M7');
     await expect(page.locator('[data-measure-kind="coordinate"]').first()).toContainText(
-      'X 120.00, Y 60.00 mm',
+      'X 120.00 mm · Y 60.00 mm',
     );
 
-    // Open right-hand Measurement Ledger panel via sub-panel switch and verify all 7 committed records (CSV export removed)
+    // Open right-hand Measurement Ledger panel via sub-panel switch and verify 2-column settings strip, per-row 空间 · 比例, and 1-metric-per-line layout
     await page.getByTestId('toggle-measure-ledger').check();
-    await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
+    const ledgerPanel = page.getByTestId('measure-ledger-panel');
+    await expect(ledgerPanel).toBeVisible();
     await expect(page.getByTestId('measure-ledger-count')).toHaveText('7');
     await expect(page.getByTestId('btn-measure-export-csv')).toHaveCount(0);
+    await expect(page.getByTestId('btn-measure-calibration')).toHaveCount(0);
+    await expect(page.getByTestId('measure-unit-equivalents')).toHaveCount(0);
+    await expect(page.getByTestId('measure-ledger-settings-strip')).toBeVisible();
+
+    const rowSpaceScaleBadges = ledgerPanel.getByTestId('measure-ledger-row-space-scale');
+    await expect(rowSpaceScaleBadges).toHaveCount(7);
+    await expect(rowSpaceScaleBadges.first()).toHaveText('模型空间 · 1:1');
+    await expect(rowSpaceScaleBadges.nth(6)).toHaveText('模型空间 · 1:1');
+
+    // Verify 1-metric-per-line breakdown (M1 length: 1 primary + 3 secondary lines; M7 coordinate: 2 primary lines, 0 secondary lines)
+    const ledgerRows = ledgerPanel.locator('ul li');
+    await expect(ledgerRows.first().getByTestId('measure-ledger-primary-line')).toHaveText([
+      '120.00 mm',
+    ]);
+    await expect(ledgerRows.first().getByTestId('measure-ledger-secondary-line')).toHaveText([
+      'ΔX 120.00 mm',
+      'ΔY 0.00 mm',
+      '角度 0.00°',
+    ]);
+    await expect(ledgerRows.nth(6).getByTestId('measure-ledger-primary-line')).toHaveText([
+      'X 120.00 mm',
+      'Y 60.00 mm',
+    ]);
+    await expect(ledgerRows.nth(6).getByTestId('measure-ledger-secondary-line')).toHaveCount(0);
+
+    // Decoupled 设置比例 disclosure toggle: keeps active tool highlight & hint, text/decimal input commits only on Enter/blur, scales same-space callouts & ledger rows while leaving angle invariant
+    const scaleToggle = page.getByTestId('measure-mode-scale');
+    await expect(scaleToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(scaleToggle).not.toHaveAttribute('role', 'radio');
+    await expect(scaleToggle).toContainText('设置比例');
+    await scaleToggle.click();
+    await expect(scaleToggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByTestId('measure-scale-drawer')).toBeVisible();
+    await expect(page.getByTestId('measure-mode-coordinate')).toHaveAttribute('aria-checked', 'true');
+    await expect(page.getByTestId('measure-hint-text')).toContainText('世界坐标系');
+
+    const scaleInput = page.getByTestId('measure-scale-input');
+    await expect(scaleInput).toHaveAttribute('type', 'text');
+    await expect(scaleInput).toHaveAttribute('inputmode', 'decimal');
+    // Typing without Enter/blur must NOT prematurely mutate readouts
+    await scaleInput.fill('150');
+    await expect(lengthCallout).toContainText('120.00 mm');
+    await expect(rowSpaceScaleBadges.first()).toHaveText('模型空间 · 1:1');
+    // Commit via Enter -> same-space length scales 150x, ledger updates to 模型空间 · 1:150, angle stays 90.00°!
+    await scaleInput.press('Enter');
+    await expect(lengthCallout).toContainText('18000.00 mm');
+    await expect(
+      page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-primary'),
+    ).toHaveText('90.00°');
+    await expect(rowSpaceScaleBadges.first()).toHaveText('模型空间 · 1:150');
+    await expect(rowSpaceScaleBadges.nth(6)).toHaveText('模型空间 · 1:150');
+    // Reset button restores 1:1 cleanly
+    const resetScaleBtn = page.getByTestId('btn-measure-scale-reset');
+    await expect(resetScaleBtn).toBeVisible();
+    await resetScaleBtn.click();
+    await expect(lengthCallout).toContainText('120.00 mm');
+    await expect(rowSpaceScaleBadges.first()).toHaveText('模型空间 · 1:1');
+    await expect(resetScaleBtn).toHaveCount(0);
+    await scaleToggle.click();
+    await expect(scaleToggle).toHaveAttribute('aria-expanded', 'false');
 
     // Drag first callout pill by (+40, -25) px and confirm offset updates without occluding
     const firstCallout = page.locator('[data-measure-kind="length"]').first();
@@ -417,10 +498,19 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.getByTestId('measure-ledger-close').click();
     await expect(page.getByTestId('measure-ledger-panel')).toHaveCount(0);
 
-    // Click committed length callout card in Measure mode -> floating delete capsule opens & deletes single item
+    // Click committed length callout card in Measure mode -> floating M1 | 长度 | 复制 | 删除 capsule opens
     await firstCallout.click();
     await expect(page.getByTestId('measure-selection-capsule')).toBeVisible();
+    await expect(page.getByTestId('measure-capsule-index')).toHaveText('M1');
     await expect(page.getByTestId('measure-capsule-label')).toHaveText('长度');
+    const capsuleCopyBtn = page.getByTestId('btn-measure-capsule-copy');
+    await expect(capsuleCopyBtn).toBeVisible();
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await capsuleCopyBtn.click();
+    await expect(capsuleCopyBtn).toContainText('已复制');
+    await expect
+      .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+      .toBe('M1 长度 120.00 mm（ΔX 120.00 mm · ΔY 0.00 mm · 角度 0.00°）');
     await page.getByTestId('btn-measure-capsule-delete').click();
     await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(0);
@@ -447,6 +537,24 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(1);
+
+    // ClearMeasurementsConfirmDialog guards btn-measure-clear-all: Cancel preserves records, Confirm clears all
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await page.getByTestId('toggle-measure-ledger').check();
+    await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
+    await expect(page.getByTestId('measure-ledger-count')).toHaveText('5');
+    await page.getByTestId('btn-measure-clear-all').click();
+    await expect(page.getByTestId('clear-measurements-dialog')).toBeVisible();
+    await page.getByTestId('btn-cancel-clear-measurements').click();
+    await expect(page.getByTestId('clear-measurements-dialog')).not.toBeVisible();
+    await expect(page.getByTestId('measure-ledger-count')).toHaveText('5');
+    await page.getByTestId('btn-measure-clear-all').click();
+    await expect(page.getByTestId('clear-measurements-dialog')).toBeVisible();
+    await page.getByTestId('btn-confirm-clear-measurements').click();
+    await expect(page.getByTestId('clear-measurements-dialog')).not.toBeVisible();
+    await expect(page.getByTestId('measure-ledger-count')).toHaveText('0');
+    await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });
@@ -519,30 +627,70 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(paperCallout).toContainText('200.00 mm');
     await expect(vpCallout).toContainText('5000.00 mm');
 
-    // 3b. Inline 1 : N input keeps the picked PaperSheet space as target (never retargets selected VP #1)
-    await expect(page.getByTestId('measure-scale-space-badge')).toContainText('图纸空间 1:1');
-    await page.getByTestId('measure-scale-input').fill('3');
+    // 3b. Inline 1 : N text/decimal input keeps the picked PaperSheet space as target, does NOT prematurely mutate on typing, and commits on Enter (isolating VP #1)
+    await expect(page.getByTestId('measure-scale-space-badge')).toContainText('图纸空间');
+    const paperScaleInput = page.getByTestId('measure-scale-input');
+    await expect(paperScaleInput).toHaveAttribute('type', 'text');
+    await expect(paperScaleInput).toHaveAttribute('inputmode', 'decimal');
+    await paperScaleInput.fill('3');
+    await expect(paperCallout).toContainText('200.00 mm');
+    await paperScaleInput.press('Enter');
     await expect(paperCallout).toContainText('300.00 mm');
     await expect(vpCallout).toContainText('5000.00 mm');
 
-    // 4. Precision 0..6 live update via right-hand MeasureLedgerPanel themed Popover Listbox
+    // 4. Precision 0..6 live update & per-row mixed-space badges (视口 #1 · 1:100 vs 图纸空间 · 1:3) in 2-column MeasureLedgerPanel
     await page.getByTestId('toggle-measure-ledger').check();
-    await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
+    const paperLedgerPanel = page.getByTestId('measure-ledger-panel');
+    await expect(paperLedgerPanel).toBeVisible();
+    await expect(paperLedgerPanel.getByTestId('measure-ledger-row-space-scale')).toHaveText([
+      '视口 #1 · 1:100',
+      '图纸空间 · 1:3',
+    ]);
     await page.getByTestId('measure-precision-select').click();
     await expect(page.getByTestId('measure-precision-listbox')).toBeVisible();
     await page.getByTestId('measure-precision-option-4').click();
     await expect(vpCallout).toContainText('5000.0000 mm');
 
-    // 5. Switch to Model layout and back to Paper layout via LayoutPanel -> session ledger persists!
+    // 5. Switch to Model layout, mutate Model scale to 1:150, then return to Paper layout -> strict cross-layout scale & ledger isolation!
     await page.getByTestId('btn-layout-switcher').click();
     await expect(page.getByTestId('layout-panel')).toBeVisible();
     await page.getByTestId('layout-option-Model').click();
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(0);
+
+    // Record a coordinate in Model space and calibrate Model to 1:150
+    await page.keyboard.press('Escape');
+    await page.getByTestId('measure-mode-coordinate').click();
+    const modelCanvasBox = (await page.getByTestId('cad-canvas').boundingBox())!;
+    await page.mouse.click(
+      modelCanvasBox.x + modelCanvasBox.width * 0.5,
+      modelCanvasBox.y + modelCanvasBox.height * 0.5,
+    );
+    await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(1);
+    const modelScaleToggle = page.getByTestId('measure-mode-scale');
+    if ((await modelScaleToggle.getAttribute('aria-expanded')) !== 'true') {
+      await modelScaleToggle.click();
+    }
+    const modelScaleInput = page.getByTestId('measure-scale-input');
+    await modelScaleInput.fill('150');
+    await modelScaleInput.press('Enter');
+    await expect(page.getByTestId('measure-ledger-row-space-scale').first()).toHaveText(
+      '模型空间 · 1:150',
+    );
+
+    // Return to Paper layout -> Paper VP #1 (5000.0000 mm, 视口 #1 · 1:100) and PaperSheet (300.0000 mm, 图纸空间 · 1:3) stay untouched!
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
     await page.getByTestId(`layout-option-${paperName}`).click();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(2);
+    await expect(vpCallout).toContainText('5000.0000 mm');
+    await expect(paperCallout).toContainText('300.0000 mm');
+    await expect(page.getByTestId('measure-ledger-row-space-scale')).toHaveText([
+      '视口 #1 · 1:100',
+      '图纸空间 · 1:3',
+    ]);
 
     expect(pageErrors).toEqual([]);
   });

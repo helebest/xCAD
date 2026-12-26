@@ -12,25 +12,24 @@ import {
   RiShapeLine,
 } from '@remixicon/vue';
 import type { MeasureToolKind } from '@xcad/sdk';
-import { computed, ref, watch, type Component } from 'vue';
+import { computed, nextTick, ref, watch, type Component } from 'vue';
 import { Button, IconButton } from './ui/button';
 import { Switch } from './ui/switch';
 
-type SubPanelGridItemId = 'length' | 'area' | 'coordinate' | 'arc' | 'angle' | 'scale';
+type MeasureRadioToolId = 'length' | 'area' | 'coordinate' | 'arc' | 'angle';
 
-interface SubPanelGridItem {
-  id: SubPanelGridItemId;
+interface MeasureRadioToolItem {
+  id: MeasureRadioToolId;
   label: string;
   icon: Component;
 }
 
-const GRID_ITEMS: readonly SubPanelGridItem[] = [
+const RADIO_TOOL_ITEMS: readonly MeasureRadioToolItem[] = [
   { id: 'length', label: '测量长度', icon: RiArrowLeftRightLine },
   { id: 'area', label: '测量面积', icon: RiShapeLine },
   { id: 'coordinate', label: '测量坐标', icon: RiCrosshair2Line },
   { id: 'arc', label: '测量弧长', icon: RiRoundedCorner },
   { id: 'angle', label: '测量角度', icon: RiCompasses2Line },
-  { id: 'scale', label: '设置比例', icon: RiPercentLine },
 ];
 
 const props = withDefaults(
@@ -69,6 +68,7 @@ function formatScaleFactorInput(factor: number): string {
   return Number(factor.toFixed(6)).toString();
 }
 
+const radioButtonRefs = ref<(HTMLButtonElement | null)[]>([]);
 const scaleInputText = ref<string>(formatScaleFactorInput(props.calibrationFactor));
 const scaleInputDirty = ref<boolean>(false);
 
@@ -86,8 +86,7 @@ watch(
   },
 );
 
-const activeGridId = computed<SubPanelGridItemId>(() => {
-  if (props.scaleDrawerOpen || props.twoPointCalActive) return 'scale';
+const activeRadioId = computed<MeasureRadioToolId>(() => {
   if (props.activeMode === 'polyline') return 'length';
   if (
     props.activeMode === 'length' ||
@@ -101,12 +100,13 @@ const activeGridId = computed<SubPanelGridItemId>(() => {
   return 'length';
 });
 
+const showScaleReset = computed<boolean>(
+  () => Number.isFinite(props.calibrationFactor) && Math.abs(props.calibrationFactor - 1) >= 1e-6,
+);
+
 const effectiveHint = computed<string>(() => {
   if (props.hintText && props.hintText.trim().length > 0) {
     return props.hintText;
-  }
-  if (props.scaleDrawerOpen) {
-    return '输入图纸比例（默认 1:1），或使用两点拾取校准';
   }
   switch (props.activeMode) {
     case 'area':
@@ -122,62 +122,84 @@ const effectiveHint = computed<string>(() => {
   }
 });
 
-function handleSelectGridItem(id: SubPanelGridItemId): void {
-  if (id === 'scale') {
-    emit('update:scaleDrawerOpen', !props.scaleDrawerOpen);
-    return;
-  }
+function setRadioButtonRef(index: number, el: unknown): void {
+  radioButtonRefs.value[index] = el instanceof HTMLButtonElement ? el : null;
+}
+
+function handleSelectTool(id: MeasureRadioToolId): void {
   if (props.scaleDrawerOpen) {
     emit('update:scaleDrawerOpen', false);
   }
   emit('update:activeMode', id);
 }
 
-function commitScaleInput(raw: string): void {
-  const parsed = Number(raw);
-  if (Number.isFinite(parsed) && parsed > 0) {
-    emit('update:calibrationFactor', parsed);
+function handleRadioKeydown(ev: KeyboardEvent, index: number): void {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  const total = RADIO_TOOL_ITEMS.length;
+  let nextIdx: number | null = null;
+  if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') {
+    nextIdx = (index + 1) % total;
+  } else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') {
+    nextIdx = (index - 1 + total) % total;
+  } else if (ev.key === 'Home') {
+    nextIdx = 0;
+  } else if (ev.key === 'End') {
+    nextIdx = total - 1;
   }
+  if (nextIdx === null) return;
+  ev.preventDefault();
+  const nextTool = RADIO_TOOL_ITEMS[nextIdx];
+  if (!nextTool) return;
+  handleSelectTool(nextTool.id);
+  void nextTick(() => {
+    radioButtonRefs.value[nextIdx]?.focus({ preventScroll: true });
+  });
+}
+
+function handleToggleScaleDrawer(): void {
+  emit('update:scaleDrawerOpen', !props.scaleDrawerOpen);
 }
 
 function handleScaleInput(ev: Event): void {
-  const val = (ev.target as HTMLInputElement).value;
-  scaleInputText.value = val;
+  scaleInputText.value = (ev.target as HTMLInputElement).value;
   scaleInputDirty.value = true;
-  commitScaleInput(val);
 }
 
-function handleScaleBlur(): void {
+function commitOrRevertScaleInput(): void {
   if (!scaleInputDirty.value) return;
-  const parsed = Number(scaleInputText.value);
+  const trimmed = scaleInputText.value.trim();
+  const parsed = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
   if (!Number.isFinite(parsed) || parsed <= 0) {
     scaleInputText.value = formatScaleFactorInput(props.calibrationFactor);
   } else {
-    commitScaleInput(scaleInputText.value);
+    scaleInputText.value = formatScaleFactorInput(parsed);
+    emit('update:calibrationFactor', parsed);
   }
   scaleInputDirty.value = false;
+}
+
+function handleScaleBlur(): void {
+  commitOrRevertScaleInput();
 }
 
 function handleScaleKeydown(ev: KeyboardEvent): void {
   if (ev.key === 'Enter') {
     ev.preventDefault();
-    if (scaleInputDirty.value) {
-      const parsed = Number(scaleInputText.value);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        scaleInputText.value = formatScaleFactorInput(props.calibrationFactor);
-      } else {
-        commitScaleInput(scaleInputText.value);
-      }
-      scaleInputDirty.value = false;
-    }
+    commitOrRevertScaleInput();
   }
+}
+
+function handleScaleReset(): void {
+  scaleInputDirty.value = false;
+  scaleInputText.value = '1';
+  emit('update:calibrationFactor', 1);
 }
 </script>
 
 <template>
   <aside
     v-if="open"
-    aria-label="测量工具子面板"
+    aria-labelledby="measure-subpanel-title"
     class="fixed left-[90px] top-[max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,calc(50dvh-218px)))] z-[26] w-[208px] max-h-[calc(100dvh-max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,160px))-72px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window max-[640px]:left-[78px] max-[640px]:top-[var(--xcad-topbar-offset,148px)] max-[640px]:w-[min(208px,calc(100vw-90px))] max-[640px]:max-h-[calc(100dvh-var(--xcad-topbar-offset,148px)-76px)]"
     data-testid="measure-tool-subpanel"
   >
@@ -185,7 +207,7 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
     <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border shrink-0">
       <div class="flex items-center gap-1.5 min-w-0">
         <RiRulerLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
-        <h2 class="m-0 text-section font-medium text-foreground truncate">测量</h2>
+        <h2 id="measure-subpanel-title" class="m-0 text-section font-medium text-foreground truncate">测量</h2>
       </div>
       <IconButton
         label="关闭测量面板"
@@ -196,26 +218,48 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
       </IconButton>
     </div>
 
-    <div class="flex flex-col gap-2.5 p-2.5 overflow-y-auto">
-      <!-- 1. 2x3 Measurement Tool Radiogroup -->
-      <div class="grid grid-cols-2 gap-1.5" role="radiogroup" aria-label="测量功能选择">
+    <div class="xcad-scroller flex flex-col gap-2.5 p-2.5 overflow-y-auto min-h-0 flex-1">
+      <!-- 1. 2x3 Grid: Pure 5-tool Radiogroup + 6th Scale Disclosure Toggle -->
+      <div class="grid grid-cols-2 gap-1.5">
+        <div role="radiogroup" aria-label="测量功能选择" class="contents">
+          <button
+            v-for="(item, idx) in RADIO_TOOL_ITEMS"
+            :key="item.id"
+            :ref="(el) => setRadioButtonRef(idx, el)"
+            type="button"
+            role="radio"
+            :aria-checked="activeRadioId === item.id ? 'true' : 'false'"
+            :tabindex="activeRadioId === item.id ? 0 : -1"
+            :data-testid="`measure-mode-${item.id}`"
+            class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-accent-border"
+            :class="
+              activeRadioId === item.id
+                ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
+                : 'border-border bg-surface-dim text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground'
+            "
+            @click="handleSelectTool(item.id)"
+            @keydown="handleRadioKeydown($event, idx)"
+          >
+            <component :is="item.icon" class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
+            <span class="whitespace-nowrap leading-tight">{{ item.label }}</span>
+          </button>
+        </div>
+
         <button
-          v-for="item in GRID_ITEMS"
-          :key="item.id"
           type="button"
-          role="radio"
-          :aria-checked="activeGridId === item.id ? 'true' : 'false'"
-          :data-testid="`measure-mode-${item.id}`"
+          :aria-expanded="scaleDrawerOpen ? 'true' : 'false'"
+          aria-controls="measure-scale-drawer"
+          data-testid="measure-mode-scale"
           class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-accent-border"
           :class="
-            activeGridId === item.id
-              ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
+            scaleDrawerOpen
+              ? 'border-outline bg-surface-container text-foreground font-medium'
               : 'border-border bg-surface-dim text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground'
           "
-          @click="handleSelectGridItem(item.id)"
+          @click="handleToggleScaleDrawer"
         >
-          <component :is="item.icon" class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
-          <span class="whitespace-nowrap leading-tight">{{ item.label }}</span>
+          <RiPercentLine class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
+          <span class="whitespace-nowrap leading-tight">设置比例</span>
         </button>
       </div>
 
@@ -236,6 +280,7 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
       <!-- 3. Collapsible Scale Calibration Drawer -->
       <div
         v-if="scaleDrawerOpen"
+        id="measure-scale-drawer"
         class="flex flex-col gap-2 pt-2 border-t border-border"
         data-testid="measure-scale-drawer"
       >
@@ -250,7 +295,7 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
           </span>
         </div>
 
-        <div class="flex items-center justify-between gap-2 min-w-0">
+        <div class="flex items-center justify-between gap-1.5 min-w-0">
           <span class="font-sans text-meta leading-none text-text-secondary shrink-0">比例</span>
           <label
             for="measure-scale-input"
@@ -262,9 +307,8 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
             <input
               id="measure-scale-input"
               :value="scaleInputText"
-              type="number"
-              min="0.0001"
-              step="any"
+              type="text"
+              inputmode="decimal"
               placeholder="1"
               aria-label="图纸测量比例分母"
               class="w-full min-w-0 flex-1 bg-transparent text-left font-sans text-control leading-none text-foreground tabular-nums focus:outline-none border-0 p-0"
@@ -274,6 +318,15 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
               @keydown="handleScaleKeydown"
             />
           </label>
+          <button
+            v-if="showScaleReset"
+            type="button"
+            data-testid="btn-measure-scale-reset"
+            class="shrink-0 h-7 px-1.5 rounded-sm border border-border bg-surface-dim font-sans text-meta leading-none text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
+            @click="handleScaleReset"
+          >
+            重置
+          </button>
         </div>
 
         <Button
@@ -289,25 +342,25 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
           <span>两点拾取校准</span>
         </Button>
       </div>
+    </div>
 
-      <!-- 4. Bottom Measurement Ledger Switch Row -->
-      <div class="flex items-center justify-between gap-2 border-t border-border pt-2">
-        <div class="flex items-center gap-1.5 min-w-0">
-          <RiListCheck2 class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
-          <span class="text-control leading-none text-foreground whitespace-nowrap">测量台账</span>
-          <span
-            class="font-sans text-control leading-none text-text-secondary tabular-nums shrink-0"
-            data-testid="measure-subpanel-ledger-count"
-          >{{ itemCount }}</span>
-        </div>
-        <Switch
-          :model-value="ledgerOpen"
-          tone="focus"
-          aria-label="显示或隐藏测量台账"
-          data-testid="toggle-measure-ledger"
-          @update:model-value="emit('update:ledgerOpen', $event)"
-        />
+    <!-- 4. Sticky Bottom Measurement Ledger Switch Row -->
+    <div class="flex items-center justify-between gap-2 px-3 py-2 border-t border-border shrink-0">
+      <div class="flex items-center gap-1.5 min-w-0">
+        <RiListCheck2 class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
+        <span class="text-control leading-none text-foreground whitespace-nowrap">测量台账</span>
+        <span
+          class="font-sans text-control leading-none text-text-secondary tabular-nums shrink-0"
+          data-testid="measure-subpanel-ledger-count"
+        >{{ itemCount }}</span>
       </div>
+      <Switch
+        :model-value="ledgerOpen"
+        tone="focus"
+        aria-label="显示或隐藏测量台账"
+        data-testid="toggle-measure-ledger"
+        @update:model-value="emit('update:ledgerOpen', $event)"
+      />
     </div>
   </aside>
 </template>

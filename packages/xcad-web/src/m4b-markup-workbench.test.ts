@@ -186,7 +186,6 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     const wrapper = mount(BookmarkPanel, {
       props: {
         open: true,
-        activeLayoutName: 'Model',
         canManageBookmarks: true,
         bookmarks: [
           {
