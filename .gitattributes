@@ -10,11 +10,12 @@ assets/fonts-open/**/OFL.txt text eol=lf
 assets/fonts-open/**/SHA256SUMS text eol=lf
 crates/xcad-vectorizer/src/cjk_metrics_table.rs text eol=lf
 
-# Enforce LF line endings for shell scripts, systemd units, Node ESM scripts, GitHub workflows, and Dockerfile
+# Enforce LF line endings for shell scripts, systemd units, Node ESM scripts, GitHub workflows, Nginx templates, and Dockerfile
 *.mjs text eol=lf
 *.sh text eol=lf
 *.service text eol=lf
 .github/workflows/*.yml text eol=lf
+deploy/nginx/*.example text eol=lf
 Dockerfile text eol=lf
 
 # Binary CAD, pack volume, XCF, SQLite, WASM, image, and font formats

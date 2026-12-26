@@ -153,6 +153,10 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(page.getByTestId('tool-zoom-window')).toHaveAttribute('aria-pressed', 'false');
     await expect(layerPanel).toHaveCount(0);
 
+    // Two-stage Escape: 1st Escape clears non-empty search text while keeping panel open; 2nd Escape closes panel
+    await page.keyboard.press('Escape');
+    await expect(searchInput).toHaveValue('');
+    await expect(searchPanel).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(searchPanel).toHaveCount(0);
 

@@ -696,15 +696,23 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(taskPs1).toContain('-WorkingDirectory $AppDir');
 
     const nginxConf = fs.readFileSync(path.join(REPO_ROOT, 'deploy/nginx/nginx-https.conf.example'), 'utf8');
+    expect(nginxConf).not.toContain('\r\n');
     expect(nginxConf).toContain('client_max_body_size 512m;');
     expect(nginxConf).toContain('/ws/v1/collab');
     expect(nginxConf).toContain('proxy_buffering off;');
-    expect(nginxConf).toContain('ECDHE-ECDSA-AES128-GCM-SHA256');
+    expect(nginxConf).toContain('proxy_request_buffering off;');
+    expect(nginxConf).toMatch(/^\s*ssl_protocols\s+TLSv1\.3;\s*$/m);
+    expect(nginxConf).toContain('X25519MLKEM768');
+    expect(nginxConf).toContain('TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256');
+    expect(nginxConf).not.toContain('ECDHE-ECDSA-AES128-GCM-SHA256');
     expect(nginxConf).not.toContain('HIGH:!aNULL:!MD5');
 
     const readmeDeploy = fs.readFileSync(path.join(REPO_ROOT, 'deploy/README-DEPLOY.md'), 'utf8');
     expect(readmeDeploy).toContain('xcad_meta.sqlite3');
     expect(readmeDeploy).toContain('openssl rand -hex 32');
+    expect(readmeDeploy).toContain('config/nginx-https.conf.example');
+    expect(readmeDeploy).toContain('TLS 1.3');
+    expect(readmeDeploy).toContain('X25519MLKEM768');
 
     const relModForTargets = await import(
       pathToFileURL(path.join(REPO_ROOT, 'scripts', 'package-release.mjs')).href
@@ -751,6 +759,84 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(fs.existsSync(path.join(stageDir, 'README-DEPLOY.md'))).toBe(true);
   });
 
+  it('enforces TLS 1.3-only with X25519MLKEM768 preference in both the shipped Nginx template and deployment guide snippet', () => {
+    const extractActiveDirectives = (conf: string): string[] =>
+      conf
+        .split(/\r?\n/)
+        .map((line) => line.replace(/#.*$/, '').trim())
+        .filter((line) => line.length > 0);
+
+    const assertHardenedTls13Nginx = (conf: string, label: string) => {
+      const active = extractActiveDirectives(conf);
+      const activeJoined = active.join('\n');
+
+      // Strictly TLS 1.3 only; no TLS 1.2 or older in any active directive
+      const protoLines = active.filter((line) => /^ssl_protocols\b/.test(line));
+      expect(protoLines, `${label}: expected exactly one ssl_protocols directive`).toHaveLength(1);
+      expect(protoLines[0], `${label}: ssl_protocols must be strictly TLSv1.3`).toMatch(
+        /^ssl_protocols\s+TLSv1\.3;$/,
+      );
+      expect(activeJoined, `${label}: active directives must not contain TLSv1.2 or legacy protocols`).not.toMatch(
+        /\b(?:SSLv[23]|TLSv1\.[012]|TLSv1(?!\.))\b/,
+      );
+
+      // No TLS <= 1.2 ssl_ciphers or classical-only cipher lists in active directives
+      expect(active.some((line) => /^ssl_ciphers\b/.test(line)), `${label}: omit TLS <= 1.2 ssl_ciphers`).toBe(false);
+      expect(activeJoined).not.toContain('ECDHE-ECDSA-AES128-GCM-SHA256');
+      expect(activeJoined).not.toContain('HIGH:!aNULL:!MD5');
+
+      // Explicit TLS 1.3 AEAD ciphersuites (exactly one anchored directive, no extra ciphers)
+      const ciphersuiteLines = active.filter((line) => /^ssl_conf_command\s+Ciphersuites\b/.test(line));
+      expect(ciphersuiteLines, `${label}: expected exactly one ssl_conf_command Ciphersuites`).toHaveLength(1);
+      expect(ciphersuiteLines[0]).toMatch(
+        /^ssl_conf_command\s+Ciphersuites\s+TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;$/,
+      );
+
+      // Hybrid post-quantum X25519MLKEM768 preferred first in its own OpenSSL 3.5 tuple,
+      // followed by the same classical fallback groups as xcad-server outbound TLS
+      const groupsLines = active.filter((line) => /^ssl_conf_command\s+Groups\b/.test(line));
+      expect(groupsLines, `${label}: expected exactly one ssl_conf_command Groups`).toHaveLength(1);
+      expect(groupsLines[0]).toMatch(
+        /^ssl_conf_command\s+Groups\s+"X25519MLKEM768\s*\/\s*X25519:secp256r1:secp384r1";$/,
+      );
+
+      // Streaming upload/response hygiene: avoid double disk buffering on large CAD uploads
+      expect(
+        active.some((line) => /^proxy_request_buffering\s+off;$/.test(line)),
+        `${label}: expected proxy_request_buffering off;`,
+      ).toBe(true);
+      expect(
+        active.some((line) => /^proxy_buffering\s+off;$/.test(line)),
+        `${label}: expected proxy_buffering off;`,
+      ).toBe(true);
+    };
+
+    const nginxTemplate = fs.readFileSync(path.join(REPO_ROOT, 'deploy/nginx/nginx-https.conf.example'), 'utf8');
+    assertHardenedTls13Nginx(nginxTemplate, 'deploy/nginx/nginx-https.conf.example');
+    expect(nginxTemplate).toMatch(/Nginx\s*>=\s*1\.19\.4/i);
+    expect(nginxTemplate).toMatch(/OpenSSL\s*>=\s*3\.5/i);
+    expect(nginxTemplate).toMatch(/TLS 1\.2-only clients will be refused/i);
+
+    const deployGuide = fs.readFileSync(path.join(REPO_ROOT, 'docs/xcad_deployment_guide.md'), 'utf8');
+    expect(deployGuide).not.toContain('TLS 1.2/1.3');
+    const sec61Start = deployGuide.indexOf('### 6.1');
+    const sec62Start = deployGuide.indexOf('### 6.2');
+    expect(sec61Start).toBeGreaterThan(-1);
+    expect(sec62Start).toBeGreaterThan(sec61Start);
+    const sec61 = deployGuide.slice(sec61Start, sec62Start);
+    const nginxFenceMatches = Array.from(sec61.matchAll(/```nginx\r?\n([\s\S]*?)```/g));
+    expect(nginxFenceMatches.length, 'Section 6.1 must contain at least one nginx config block').toBeGreaterThanOrEqual(
+      1,
+    );
+    for (const [idx, match] of nginxFenceMatches.entries()) {
+      assertHardenedTls13Nginx(match[1], `docs/xcad_deployment_guide.md Section 6.1 block #${idx + 1}`);
+    }
+    expect(sec61).toContain('OpenSSL `>= 3.5`');
+    expect(sec61).toContain('Nginx `>= 1.19.4`');
+    expect(sec61).toContain('CNSA 1.0');
+    expect(sec61).toContain('`ssl_protocols TLSv1.2 TLSv1.3;`');
+  });
+
   it('registers release npm scripts, .gitignore entry, and push:false CI Docker/release smoke job', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     expect(pkg.scripts['release:version']).toBe('node scripts/bump-version.mjs');
@@ -765,6 +851,7 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(gitattributes).toContain('*.mjs text eol=lf');
     expect(gitattributes).toContain('*.sh text eol=lf');
     expect(gitattributes).toContain('*.service text eol=lf');
+    expect(gitattributes).toContain('deploy/nginx/*.example text eol=lf');
     expect(gitattributes).toContain('Dockerfile text eol=lf');
 
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');

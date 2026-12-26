@@ -10,7 +10,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
 import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
-import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
+import ClearMeasurementsConfirmDialog from './components/ClearMeasurementsConfirmDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
 import MeasureSelectionCapsule from './components/MeasureSelectionCapsule.vue';
@@ -265,7 +265,7 @@ describe('M3c MeasureOverlay & MeasureCanvasOverlay (TDD Cycle 1)', () => {
   });
 });
 
-describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () => {
+describe('M3c MeasureToolSubPanel & ClearMeasurementsConfirmDialog (TDD Cycle 2)', () => {
   it('switches Stitch 2x3 measurement modes without length/angle sub-mode toggles, scale drawer, close button, and ledger switch', async () => {
     const wrapper = mount(MeasureToolSubPanel, {
       props: {
@@ -324,43 +324,27 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
     expect(wrapper.emitted('collapse')).toBeTruthy();
   });
 
-  it('supports space-scoped preset/custom calibration, 2-point reference calibration, and INSUNITS override (omitting duplicate precision selector)', async () => {
-    const wrapper = mount(MeasureCalibrationDialog, {
+  it('supports native ClearMeasurementsConfirmDialog cancel and confirm flows', async () => {
+    const wrapper = mount(ClearMeasurementsConfirmDialog, {
       props: {
         open: true,
-        activeSpace: VP_1_100_TILTED,
-        calibrationFactor: 1,
-        sourceUnitOverride: null,
-        detectedInsUnits: 4,
-        twoPointRawLength: 50,
+        layoutName: 'Layout1',
+        measurementCount: 4,
       },
     });
 
-    expect(wrapper.get('#measure-calibration-title').text().trim()).toBe('比例校准与源单位');
-    expect(wrapper.find('[data-testid="cal-precision-select"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="cal-active-space"]').text()).toContain('视口 #2 (1:100)');
-    expect(wrapper.get('[data-testid="cal-raw-distance"]').text()).toContain('50');
+    expect(wrapper.get('#clear-measurements-dialog-title').text().trim()).toBe(
+      '清空当前布局全部测量记录',
+    );
+    expect(wrapper.get('[data-testid="clear-measurements-dialog"]').text()).toContain('Layout1');
+    expect(wrapper.get('[data-testid="clear-measurements-dialog"]').text()).toContain('4');
 
-    await wrapper.get('[data-testid="cal-preset-select"]').setValue('1:100');
-    expect(wrapper.emitted('applyPreset')?.[0]).toEqual(['1:100']);
+    await wrapper.get('[data-testid="btn-cancel-clear-measurements"]').trigger('click');
+    expect(wrapper.emitted('cancel')).toHaveLength(1);
 
-    await wrapper.get('[data-testid="cal-factor-input"]').setValue('2.5');
-    await wrapper.get('[data-testid="btn-cal-apply-factor"]').trigger('click');
-    expect(wrapper.emitted('applyFactor')?.[0]).toEqual([2.5]);
-
-    await wrapper.get('[data-testid="btn-cal-pick-two-points"]').trigger('click');
-    expect(wrapper.emitted('startTwoPointPick')).toBeTruthy();
-
-    await wrapper.get('[data-testid="cal-real-length-input"]').setValue('1000');
-    await wrapper.get('[data-testid="cal-real-unit-select"]').setValue('mm');
-    await wrapper.get('[data-testid="btn-cal-apply-two-point"]').trigger('click');
-    expect(wrapper.emitted('applyTwoPointCalibration')?.[0]).toEqual([1000, 'mm']);
-
-    await wrapper.get('[data-testid="cal-source-unit-select"]').setValue('21');
-    expect(wrapper.emitted('update:sourceUnitOverride')?.[0]).toEqual([21]);
-
-    await wrapper.get('[data-testid="btn-cal-reset"]').trigger('click');
-    expect(wrapper.emitted('resetCalibration')).toBeTruthy();
+    await wrapper.get('[data-testid="btn-confirm-clear-measurements"]').trigger('click');
+    expect(wrapper.emitted('confirm')).toHaveLength(1);
+    wrapper.unmount();
   });
 });
 
@@ -478,20 +462,20 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     await nextTick();
     expect(measureBtn.attributes('aria-pressed')).toBe('true');
 
-    // Toggle ledger ON -> open calibration dialog -> M shortcut must be shielded while modal dialog is open
+    // Toggle ledger ON -> open modal print dialog -> M shortcut must be shielded while modal dialog is open
     await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
     await nextTick();
     expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
+    await wrapper.get('[data-testid="btn-export-print"]').trigger('click');
     await nextTick();
-    expect(wrapper.find('[data-testid="measure-calibration-dialog"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="print-export-dialog"]').exists()).toBe(true);
     const mInModal = new KeyboardEvent('keydown', { key: 'm', cancelable: true });
     window.dispatchEvent(mInModal);
     await nextTick();
     expect(measureBtn.attributes('aria-pressed')).toBe('true');
 
-    // Close calibration dialog
-    await wrapper.get('[data-testid="measure-calibration-close"]').trigger('click');
+    // Close print dialog
+    await wrapper.get('[data-testid="print-export-dialog"]').trigger('close');
     await nextTick();
 
     // Opening LayerPanel replaces right MeasureLedgerPanel while keeping left MeasureToolSubPanel; closing LayerPanel restores MeasureLedgerPanel
@@ -574,31 +558,7 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     expect(moveAfterDash?.args[0]).toBeCloseTo(vScreen[0], 3);
     expect(moveAfterDash?.args[1]).toBeCloseTo(vScreen[1], 3);
 
-    // 2. MeasureCalibrationDialog space selector + preset sync
-    const paperSpace: MeasureSpaceDescriptor = {
-      kind: 'paper',
-      spaceCode: 0,
-      viewportId: 0,
-      viewportScale: 1,
-      linearScale: 1,
-      isTilted3dProjection: false,
-    };
-    const dlg = mount(MeasureCalibrationDialog, {
-      props: {
-        open: true,
-        activeSpace: paperSpace,
-        availableSpaces: [paperSpace, VP_1_100_TILTED],
-        calibrationFactor: 1,
-        calibrationPresetLabel: '1:1',
-        sourceUnitOverride: null,
-      },
-    });
-    expect(dlg.find('[data-testid="cal-space-select"]').exists()).toBe(true);
-    await dlg.get('[data-testid="cal-space-select"]').setValue('vp:2');
-    expect(dlg.emitted('selectSpace')?.[0]?.[0]).toEqual(VP_1_100_TILTED);
-    dlg.unmount();
-
-    // 3. Pressing Escape while MeasureCalibrationDialog is open does NOT exit measurement mode
+    // 2. Pressing Escape while a native modal dialog (PrintExportDialog) is open does NOT exit measurement mode
     const client = createStubClient();
     const app = mount(App, {
       props: { client, initialView: 'workbench' },
@@ -607,9 +567,7 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     await openStubDrawingInApp(app);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
     await nextTick();
-    await app.get('[data-testid="toggle-measure-ledger"]').setValue(true);
-    await nextTick();
-    await app.get('[data-testid="btn-measure-calibration"]').trigger('click');
+    await app.get('[data-testid="btn-export-print"]').trigger('click');
     await nextTick();
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();

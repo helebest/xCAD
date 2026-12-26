@@ -76,7 +76,7 @@ Set-Location D:\xcad\xcad-v<version>-windows-x86_64
    - **独立工作台直连企业 IAM（内置 OAuth2 / OIDC）**：填写 `XCAD_SSO_AUTH_URL`、`XCAD_SSO_TOKEN_URL`、`XCAD_SSO_CLIENT_ID`、`XCAD_SSO_CLIENT_SECRET` 及 `XCAD_SSO_GROUP_CLAIM` / `XCAD_SSO_CAPABILITY_MAP`；
    - **外部 SSO 桥接**：填写 `XCAD_SSO_LOGIN_URL` 与可选 `XCAD_SSO_LOGOUT_URL`；
    - **业务系统集成（SDK / iframe / OpenAPI）**：配置 `XCAD_CORS_ALLOWED_ORIGINS`、`XCAD_EMBED_ALLOWED_ORIGINS`、`XCAD_OPENAPI_ALLOWED_HOSTS`；
-   - **前置 HTTPS 反向代理**：参考 `config/nginx-https.conf.example`，同时将外网域名写入 `.env` 的 `XCAD_ALLOWED_HOSTS` 与 `XCAD_PUBLIC_ORIGIN`。
+   - **前置 HTTPS 反向代理**：参考 `config/nginx-https.conf.example`（默认仅启用 **TLS 1.3** 并优先抗量子混合密钥交换 `X25519MLKEM768`，拒绝仅支持 TLS 1.2 的客户端；需 Nginx `>= 1.19.4`、`http2 on;` 需 `>= 1.25.1` 且链接 OpenSSL `>= 3.5`），同时将外网域名写入 `.env` 的 `XCAD_ALLOWED_HOSTS` 与 `XCAD_PUBLIC_ORIGIN`。
 3. 重启服务生效。
 
 ---

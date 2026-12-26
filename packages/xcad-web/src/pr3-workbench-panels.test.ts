@@ -82,8 +82,11 @@ function makeLengthMeasurement(mmLength: number): EvaluatedMeasurement {
     sourceMmPerUnit: 1,
     primaryValue: mmLength,
     primaryFormatted: `${mmLength.toFixed(2)} mm`,
-    secondaryFormatted: `ΔX ${mmLength.toFixed(2)} · ΔY 0.00`,
-    spaceBadge: '模型空间',
+    primaryLines: [`${mmLength.toFixed(2)} mm`],
+    secondaryFormatted: `ΔX ${mmLength.toFixed(2)} mm · ΔY 0.00 mm · 角度 0.00°`,
+    secondaryLines: [`ΔX ${mmLength.toFixed(2)} mm`, 'ΔY 0.00 mm', '角度 0.00°'],
+    spaceBadge: 'Model',
+    spaceScaleBadge: '模型空间 · 1:1',
     isTilted3dProjection: false,
     values: {
       length: mmLength,
@@ -168,8 +171,11 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         sourceMmPerUnit: 1,
         primaryValue: 1_000_000,
         primaryFormatted: '1000000.00 mm²',
+        primaryLines: ['1000000.00 mm²'],
         secondaryFormatted: '周长 4000.00 mm',
-        spaceBadge: '模型空间',
+        secondaryLines: ['周长 4000.00 mm'],
+        spaceBadge: 'Model',
+        spaceScaleBadge: '模型空间 · 1:1',
         isTilted3dProjection: false,
         values: { area: 1_000_000, perimeter: 4000 },
       };
@@ -300,15 +306,16 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: {
           open: true,
           displayUnit: 'mm',
-          calibrationFactor: 1,
           precision: 2,
           items: [item],
           selectedId: 'm-1',
         },
       });
       expect(ledger.find('[data-testid="measure-ledger-item-m-1"]').exists()).toBe(true);
-      await ledger.get('[data-testid="btn-measure-calibration"]').trigger('click');
-      expect(ledger.emitted('openCalibration')).toHaveLength(1);
+      expect(ledger.get('[data-testid="measure-ledger-row-space-scale"]').text().trim()).toBe(
+        '模型空间 · 1:1',
+      );
+      expect(ledger.find('[data-testid="btn-measure-calibration"]').exists()).toBe(false);
       ledger.unmount();
     });
   });
@@ -449,7 +456,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: {
           open: true,
           query: '电梯',
-          caseSensitive: false,
           loadingIndex: false,
           searching: false,
           indexError: null,
@@ -584,9 +590,12 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         calibrationFactor: 1,
         sourceMmPerUnit: 1,
         primaryValue: 120,
-        primaryFormatted: 'X 120.00000, Y 60.00000 mm',
+        primaryFormatted: 'X 120.00000 mm · Y 60.00000 mm',
+        primaryLines: ['X 120.00000 mm', 'Y 60.00000 mm'],
         secondaryFormatted: '',
-        spaceBadge: '模型空间',
+        secondaryLines: [],
+        spaceBadge: 'VP #2 (1:1) · 3D Projected',
+        spaceScaleBadge: '视口 #2 · 1:1',
         isTilted3dProjection: true,
         values: { x: 120, y: 60 },
       };
@@ -628,8 +637,11 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         sourceMmPerUnit: 1,
         primaryValue: 5000,
         primaryFormatted: '5000.00 mm²',
+        primaryLines: ['5000.00 mm²'],
         secondaryFormatted: '周长 482.84 mm',
-        spaceBadge: '模型空间',
+        secondaryLines: ['周长 482.84 mm'],
+        spaceBadge: 'Model',
+        spaceScaleBadge: '模型空间 · 1:1',
         isTilted3dProjection: false,
         values: { area: 5000, perimeter: 482.84 },
       };
@@ -638,7 +650,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: {
           open: true,
           displayUnit: 'mm',
-          calibrationFactor: 1,
           precision: 5,
           items: [coordItem, selfIntersectingArea],
           selectedId: 'm-coord',

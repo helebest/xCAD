@@ -914,6 +914,10 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     expect(Math.round(searchBox.x)).toBe(90);
     expect(Math.abs(Math.round(searchBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
 
+    // Two-stage Escape: 1st Escape clears non-empty search text while keeping panel open; 2nd Escape closes panel
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('search-input')).toHaveValue('');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('text-search-panel')).toHaveCount(0);
     await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');

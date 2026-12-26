@@ -52,7 +52,7 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
       // Idle empty query with active drawing removes verbose hint, omits ScrollArea, and removes input bottom border
       expect(wrapper.text()).not.toContain('输入关键字即时检索中英文标注与说明');
       expect(wrapper.find('.xcad-scroller').exists()).toBe(false);
-      const inputRow = input.element.parentElement!;
+      const inputRow = input.element.closest('.px-3.py-2')!;
       expect(inputRow.className).not.toContain('border-b');
 
       // Keyboard Enter / Shift+Enter / Escape still emit nextResult / prevResult / close
@@ -72,7 +72,6 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
         props: {
           open: true,
           query: '楼梯间',
-          caseSensitive: false,
           loadingIndex: false,
           searching: false,
           indexError: null,
@@ -84,7 +83,7 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
       });
 
       // Body divider and scroll area return when results exist
-      const inputRow = wrapper.get('[data-testid="search-input"]').element.parentElement!;
+      const inputRow = wrapper.get('[data-testid="search-input"]').element.closest('.px-3.py-2')!;
       expect(inputRow.className).toContain('border-b');
       expect(wrapper.find('.xcad-scroller').exists()).toBe(true);
       expect(wrapper.find('[data-testid="search-results-list"]').exists()).toBe(true);
@@ -151,7 +150,7 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
       expect(headerLeft.querySelectorAll('span').length).toBe(0);
       const headerIcon = headerLeft.querySelector('svg');
       expect(headerIcon).not.toBeNull();
-      expect(headerIcon!.getAttribute('class')).toContain('text-foreground');
+      expect(headerIcon!.getAttribute('class')).toContain('text-focus-accent');
 
       // Input placeholder & create button copy/icon cleanup
       const input = wrapper.get('[data-testid="bookmark-title-input"]');
@@ -185,7 +184,6 @@ describe('Workbench Panels Impeccable Distill & Typeset', () => {
         props: {
           open: true,
           bookmarks: [bm],
-          activeLayoutName: 'Model',
         },
       });
 

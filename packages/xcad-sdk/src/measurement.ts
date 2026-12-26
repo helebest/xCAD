@@ -180,8 +180,11 @@ export interface EvaluatedMeasurement {
   sourceMmPerUnit: number;
   primaryValue: number;
   primaryFormatted: string;
+  primaryLines: readonly string[];
   secondaryFormatted: string;
+  secondaryLines: readonly string[];
   spaceBadge: string;
+  spaceScaleBadge: string;
   isTilted3dProjection: boolean;
   /** Live scaled numeric breakdown fields matching `record.kind`. */
   values: {
@@ -302,6 +305,84 @@ function formatSpaceBadge(space: MeasureSpaceDescriptor): string {
       : `${(1 / denom).toFixed(2)}:1`;
   const suffix = space.isTilted3dProjection ? ' · 3D Projected' : '';
   return `VP #${space.viewportId} (${ratioStr})${suffix}`;
+}
+
+function isPresetLabelConsistent(label: string, factor: number): boolean {
+  const known = CALIBRATION_PRESET_FACTORS[label];
+  if (known !== undefined) {
+    return Math.abs(known - factor) < 1e-4 * Math.max(1, factor);
+  }
+  const m = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(label);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) return false;
+  return Math.abs(b / a - factor) < 1e-4 * Math.max(1, factor);
+}
+
+/** Formats a linear calibration factor (`k_cal`) as `1:1`, `1:N`, `N:1`, or `×k.kk`. */
+export function formatCalibrationScaleBadge(
+  factor: number,
+  presetLabel?: string | null,
+): string {
+  if (!Number.isFinite(factor) || factor <= 0 || Math.abs(factor - 1) < 1e-6) {
+    return '1:1';
+  }
+  const trimmed = presetLabel?.trim();
+  if (trimmed && isPresetLabelConsistent(trimmed, factor)) {
+    return trimmed;
+  }
+  if (factor >= 1 && Math.abs(factor - Math.round(factor)) < 1e-4) {
+    return `1:${Math.round(factor)}`;
+  }
+  if (factor < 1 && Math.abs(1 / factor - Math.round(1 / factor)) < 1e-4) {
+    return `${Math.round(1 / factor)}:1`;
+  }
+  if (factor < 0.01) {
+    return `×${Number(factor.toPrecision(2))}`;
+  }
+  return `×${factor.toFixed(2)}`;
+}
+
+/** Formats the unified read-only `空间 · 比例` badge for ledger record headers. */
+export function formatEvaluatedSpaceScaleBadge(
+  space: MeasureSpaceDescriptor,
+  calibrationFactor = 1,
+  presetLabel?: string | null,
+): string {
+  if (space.kind === 'model') {
+    return `模型空间 · ${formatCalibrationScaleBadge(calibrationFactor, presetLabel)}`;
+  }
+  if (space.kind === 'paper') {
+    return `图纸空间 · ${formatCalibrationScaleBadge(calibrationFactor, presetLabel)}`;
+  }
+  const cal = Number.isFinite(calibrationFactor) && calibrationFactor > 0 ? calibrationFactor : 1;
+  const baseScale =
+    Number.isFinite(space.viewportScale) && Math.abs(space.viewportScale) > 1e-12
+      ? Math.abs(space.viewportScale)
+      : 1;
+  const effectiveLinearDenom = cal / baseScale;
+  return `视口 #${space.viewportId} · ${formatCalibrationScaleBadge(effectiveLinearDenom)}`;
+}
+
+const MEASURE_KIND_ZH: Readonly<Record<MeasureToolKind, string>> = {
+  length: '长度',
+  polyline: '连续',
+  area: '面积',
+  angle: '角度',
+  coordinate: '坐标',
+  arc: '弧长',
+};
+
+/** Formats complete clipboard copy text for an evaluated measurement (`M# <kind> <primary>（<secondary>）`). */
+export function formatMeasurementCopyText(
+  item: EvaluatedMeasurement,
+  index1Based?: number,
+): string {
+  const indexPrefix = index1Based && index1Based > 0 ? `M${index1Based} ` : '';
+  const kindZh = MEASURE_KIND_ZH[item.record.kind];
+  const base = `${indexPrefix}${kindZh} ${item.primaryFormatted}`;
+  return item.secondaryFormatted ? `${base}（${item.secondaryFormatted}）` : base;
 }
 
 function clampPrecision(precision: number): number {
@@ -558,6 +639,7 @@ export class MeasurementSessionStore {
     const areaScale = linScale * linScale;
     const fmt = (v: number) => v.toFixed(precision);
     const spaceBadge = formatSpaceBadge(item.space);
+    const spaceScaleBadge = formatEvaluatedSpaceScaleBadge(item.space, kCal, cal.presetLabel);
     const isTilted3dProjection =
       item.space.kind === 'viewport' && item.space.isTilted3dProjection;
 
@@ -566,6 +648,12 @@ export class MeasurementSessionStore {
         const length = item.rawLength * linScale;
         const dx = item.rawDx * linScale;
         const dy = item.rawDy * linScale;
+        const primaryFormatted = `${fmt(length)} ${unit}`;
+        const secondaryLines = [
+          `ΔX ${fmt(dx)} ${unit}`,
+          `ΔY ${fmt(dy)} ${unit}`,
+          `角度 ${item.angleDeg.toFixed(precision)}°`,
+        ];
         return {
           record: item,
           unit,
@@ -574,9 +662,12 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: length,
-          primaryFormatted: `${fmt(length)} ${unit}`,
-          secondaryFormatted: `ΔX ${fmt(dx)} · ΔY ${fmt(dy)} · ${item.angleDeg.toFixed(precision)}°`,
+          primaryFormatted,
+          primaryLines: [primaryFormatted],
+          secondaryFormatted: secondaryLines.join(' · '),
+          secondaryLines,
           spaceBadge,
+          spaceScaleBadge,
           isTilted3dProjection,
           values: { length, dx, dy, angleDeg: item.angleDeg },
         };
@@ -584,13 +675,22 @@ export class MeasurementSessionStore {
       case 'polyline': {
         const total = item.rawTotalLength * linScale;
         const segmentLengths = item.rawSegmentLengths.map((s) => s * linScale);
-        const segPreview =
-          segmentLengths.length <= 6
-            ? segmentLengths.map((s) => fmt(s)).join(' + ')
-            : `${segmentLengths
-                .slice(0, 4)
-                .map((s) => fmt(s))
-                .join(' + ')} + ...`;
+        const primaryFormatted = `${fmt(total)} ${unit}`;
+        const countLine = `共 ${segmentLengths.length} 段`;
+        let secondaryFormatted = countLine;
+        let secondaryLines: string[] = [countLine];
+        if (segmentLengths.length > 0) {
+          const segJoin =
+            segmentLengths.length <= 6
+              ? segmentLengths.map((s) => fmt(s)).join(' + ')
+              : `${segmentLengths
+                  .slice(0, 4)
+                  .map((s) => fmt(s))
+                  .join(' + ')} + ...`;
+          const segPreview = `${segJoin} ${unit}`;
+          secondaryFormatted = `${countLine} · ${segPreview}`;
+          secondaryLines = [countLine, segPreview];
+        }
         return {
           record: item,
           unit,
@@ -599,12 +699,12 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: total,
-          primaryFormatted: `${fmt(total)} ${unit}`,
-          secondaryFormatted:
-            segmentLengths.length > 0
-              ? `${segmentLengths.length} segments (${segPreview} ${unit})`
-              : '0 segments',
+          primaryFormatted,
+          primaryLines: [primaryFormatted],
+          secondaryFormatted,
+          secondaryLines,
           spaceBadge,
+          spaceScaleBadge,
           isTilted3dProjection,
           values: { length: total, segmentLengths },
         };
@@ -612,6 +712,8 @@ export class MeasurementSessionStore {
       case 'area': {
         const area = item.rawArea * areaScale;
         const perimeter = item.rawPerimeter * linScale;
+        const primaryFormatted = `${fmt(area)} ${areaUnit}`;
+        const perimLine = `周长 ${fmt(perimeter)} ${unit}`;
         return {
           record: item,
           unit,
@@ -620,15 +722,22 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: area,
-          primaryFormatted: `${fmt(area)} ${areaUnit}`,
-          secondaryFormatted: `P ${fmt(perimeter)} ${unit}`,
+          primaryFormatted,
+          primaryLines: [primaryFormatted],
+          secondaryFormatted: perimLine,
+          secondaryLines: [perimLine],
           spaceBadge,
+          spaceScaleBadge,
           isTilted3dProjection,
           values: { area, perimeter },
         };
       }
       case 'angle': {
         const isParallelLines = item.mode === 'two-line' && item.isParallel;
+        const primaryFormatted = isParallelLines
+          ? `${(0).toFixed(precision)}°（平行）`
+          : `${item.angleDeg.toFixed(precision)}°`;
+        const suppLine = `补角 ${item.supplementaryDeg.toFixed(precision)}°`;
         return {
           record: item,
           unit,
@@ -637,11 +746,12 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: item.angleDeg,
-          primaryFormatted: isParallelLines
-            ? `${(0).toFixed(precision)}° (Parallel)`
-            : `${item.angleDeg.toFixed(precision)}°`,
-          secondaryFormatted: `Supp ${item.supplementaryDeg.toFixed(precision)}°`,
+          primaryFormatted,
+          primaryLines: [primaryFormatted],
+          secondaryFormatted: suppLine,
+          secondaryLines: [suppLine],
           spaceBadge,
+          spaceScaleBadge,
           isTilted3dProjection,
           values: { angleDeg: item.angleDeg, supplementaryDeg: item.supplementaryDeg },
         };
@@ -649,6 +759,8 @@ export class MeasurementSessionStore {
       case 'coordinate': {
         const x = item.rawX * linScale;
         const y = item.rawY * linScale;
+        const xLine = `X ${fmt(x)} ${unit}`;
+        const yLine = `Y ${fmt(y)} ${unit}`;
         return {
           record: item,
           unit,
@@ -657,9 +769,12 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: x,
-          primaryFormatted: `X ${fmt(x)}, Y ${fmt(y)} ${unit}`,
-          secondaryFormatted: spaceBadge,
+          primaryFormatted: `${xLine} · ${yLine}`,
+          primaryLines: [xLine, yLine],
+          secondaryFormatted: '',
+          secondaryLines: [],
           spaceBadge,
+          spaceScaleBadge,
           isTilted3dProjection,
           values: { x, y },
         };
@@ -668,6 +783,18 @@ export class MeasurementSessionStore {
         const arcLength = item.rawArcLength * linScale;
         const radius = item.rawRadius * linScale;
         const chordLength = item.rawChordLength * linScale;
+        const primaryFormatted = `${fmt(arcLength)} ${unit}`;
+        const hasRadius = Number.isFinite(radius) && radius > 0;
+        const secondaryLines = hasRadius
+          ? [
+              `半径 ${fmt(radius)} ${unit}`,
+              `弦长 ${fmt(chordLength)} ${unit}`,
+              `角度 ${item.centralAngleDeg.toFixed(precision)}°`,
+            ]
+          : [
+              `弦长 ${fmt(chordLength)} ${unit}`,
+              `角度 ${item.centralAngleDeg.toFixed(precision)}°`,
+            ];
         return {
           record: item,
           unit,
@@ -676,9 +803,12 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: arcLength,
-          primaryFormatted: `${fmt(arcLength)} ${unit}`,
-          secondaryFormatted: `R ${fmt(radius)} · C ${fmt(chordLength)} · ${item.centralAngleDeg.toFixed(precision)}°`,
+          primaryFormatted,
+          primaryLines: [primaryFormatted],
+          secondaryFormatted: secondaryLines.join(' · '),
+          secondaryLines,
           spaceBadge,
+          spaceScaleBadge,
           isTilted3dProjection,
           values: {
             arcLength,
