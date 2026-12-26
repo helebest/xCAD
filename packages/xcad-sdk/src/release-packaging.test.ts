@@ -700,6 +700,7 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(nginxConf).toContain('client_max_body_size 512m;');
     expect(nginxConf).toContain('/ws/v1/collab');
     expect(nginxConf).toContain('proxy_buffering off;');
+    expect(nginxConf).toContain('proxy_request_buffering off;');
     expect(nginxConf).toMatch(/^\s*ssl_protocols\s+TLSv1\.3;\s*$/m);
     expect(nginxConf).toContain('X25519MLKEM768');
     expect(nginxConf).toContain('TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256');
@@ -798,6 +799,16 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
       expect(groupsLines[0]).toMatch(
         /^ssl_conf_command\s+Groups\s+"X25519MLKEM768\s*\/\s*X25519:secp256r1:secp384r1";$/,
       );
+
+      // Streaming upload/response hygiene: avoid double disk buffering on large CAD uploads
+      expect(
+        active.some((line) => /^proxy_request_buffering\s+off;$/.test(line)),
+        `${label}: expected proxy_request_buffering off;`,
+      ).toBe(true);
+      expect(
+        active.some((line) => /^proxy_buffering\s+off;$/.test(line)),
+        `${label}: expected proxy_buffering off;`,
+      ).toBe(true);
     };
 
     const nginxTemplate = fs.readFileSync(path.join(REPO_ROOT, 'deploy/nginx/nginx-https.conf.example'), 'utf8');

@@ -740,8 +740,9 @@ server {
     ssl_session_cache   shared:SSL:10m;
     ssl_session_timeout 10m;
 
-    # 支持超大型 DWG / 图纸包上传（按企业实际需求调整）
+    # 支持超大型 DWG / 图纸包上传（按企业实际需求调整）；关闭请求体落盘缓冲避免与后端二次磁盘 I/O
     client_max_body_size 512m;
+    proxy_request_buffering off;
     proxy_read_timeout 300s;
     proxy_send_timeout 300s;
 
