@@ -18,7 +18,7 @@ flowchart LR
   HostERP["业务系统前端 (erp.example.com / XCadSDK.js)"]
   HostBackend["业务系统后端 (OpenAPI / Webhook)"]
   IAM["企业 IAM / SSO (iam.example.com)"]
-  Nginx["可选外部 Nginx (HTTPS TLS 1.2/1.3 终止)"]
+  Nginx["可选外部 Nginx (HTTPS TLS 1.3 + X25519MLKEM768 终止)"]
 
   subgraph Runtime["客户服务器 (裸机正式包 /opt/xcad 或 Docker 容器 :8090)"]
     Server["xcad-server 单二进制 (All-in-One)"]
@@ -703,7 +703,7 @@ XCAD_SSO_LOGOUT_URL=https://erp.example.com/sso/logout
 
 ### 6.1 外部 Nginx HTTPS 反向代理参考配置
 
-生产对外发布强烈建议在 `xcad-server` 前置 Nginx 终止 TLS 1.2/1.3，同时将 `xcad-server` 的 `XCAD_ADDR` 绑定至回环 `127.0.0.1:8090`（Docker 场景映射为 `127.0.0.1:8090:8090`），并在 `.env` 中配置 `XCAD_PUBLIC_ORIGIN=https://cad.example.com`。
+生产对外发布强烈建议在 `xcad-server` 前置 Nginx 终止 HTTPS（默认**仅允许 TLS 1.3** 并优先协商抗量子混合密钥交换 `X25519MLKEM768`，与 `xcad-server` 后端 Webhook / SSO 出站 TLS 策略保持一致），同时将 `xcad-server` 的 `XCAD_ADDR` 绑定至回环 `127.0.0.1:8090`（Docker 场景映射为 `127.0.0.1:8090:8090`），并在 `.env` 中配置 `XCAD_PUBLIC_ORIGIN=https://cad.example.com`。
 
 随包模板位于 `config/nginx-https.conf.example`：
 
@@ -711,6 +711,11 @@ XCAD_SSO_LOGOUT_URL=https://erp.example.com/sso/logout
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
+}
+
+upstream xcad_backend {
+    server 127.0.0.1:8090;
+    keepalive 32;
 }
 
 server {
@@ -724,24 +729,25 @@ server {
     http2 on;
     server_name cad.example.com;
 
-    ssl_certificate     /etc/nginx/ssl/cad.example.com.fullchain.pem;
-    ssl_certificate_key /etc/nginx/ssl/cad.example.com.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
-    ssl_prefer_server_ciphers on;
+    ssl_certificate     /etc/nginx/certs/cad.example.com.fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/cad.example.com.key;
+
+    # 仅允许 TLS 1.3（已禁用 TLS 1.2）；优先抗量子混合密钥交换 X25519MLKEM768
+    # 需 Nginx >= 1.19.4（http2 on; 需 >= 1.25.1，旧版 1.19.4–1.25.0 可改用 listen 443 ssl http2;）且链接 OpenSSL >= 3.5
+    ssl_protocols       TLSv1.3;
+    ssl_conf_command    Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;
+    ssl_conf_command    Groups "X25519MLKEM768 / X25519:secp256r1:secp384r1";
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 10m;
 
     # 支持超大型 DWG / 图纸包上传（按企业实际需求调整）
     client_max_body_size 512m;
-
-    # XCF1 流式首屏与渐进瓦片输出：关闭缓冲以获得最低首帧延迟
-    proxy_buffering off;
-    proxy_request_buffering off;
     proxy_read_timeout 300s;
     proxy_send_timeout 300s;
 
     # 协同批注 WebSocket 长连接升级
     location /ws/v1/collab {
-        proxy_pass http://127.0.0.1:8090;
+        proxy_pass http://xcad_backend;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -749,20 +755,29 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
         proxy_read_timeout 3600s;
     }
 
-    # 主工作台、OpenAPI、REST 与 XCadSDK.js 静态托管
+    # 主工作台、OpenAPI、REST 与 XCadSDK.js 静态托管（关闭缓冲以获得最低 XCF1 首屏延迟）
     location / {
-        proxy_pass http://127.0.0.1:8090;
+        proxy_pass http://xcad_backend;
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
     }
 }
 ```
+
+> [!IMPORTANT]
+> **入站 TLS 1.3 + 抗量子混合密钥交换要求与遗留例外边界**
+> - **版本要求**：上述配置依赖 `ssl_conf_command`（需 **Nginx `>= 1.19.4`**；`http2 on;` 需 **Nginx `>= 1.25.1`**，若为 `1.19.4–1.25.0` 可改回 `listen 443 ssl http2;`）以及 **OpenSSL `>= 3.5`**（提供 `X25519MLKEM768` 与 `/` 分组元组语法，使服务端在客户端仅预测古典 `X25519` KeyShare 时也能通过 HelloRetryRequest 升级至抗量子混合密钥交换）。上线前可通过 `nginx -V` 与 `openssl list -tls1_3 -tls-groups` 确认。
+> - **默认拒绝 TLS 1.2**：默认模板刻意移除仅作用于 TLS 1.2 及以下的 `ssl_ciphers` 并仅启用 `TLSv1.3`，**仅支持 TLS 1.2 的客户端将被直接拒绝**（返回 `protocol_version` 告警），防止降级与“先截获后解密（Harvest Now, Decrypt Later）”攻击窃取敏感工程图纸会话。
+> - **仅限审批的遗留例外（默认关闭）**：若极少数受限内网老旧客户端短期内无法升级至 TLS 1.3，**切勿修改默认生产模板**；仅可在独立隔离的过渡域名或代理实例上作为经安全审批且有下线期限的显式例外（opt-in），将 TLS 1.2 严格收敛至 **CNSA 1.0** 算法基线——仅允许 P-384（`secp384r1`）ECDHE 与 AES-256-GCM（配置 `ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;`、`ssl_prefer_server_ciphers on;` 并将 `Groups` 收敛为 `"X25519MLKEM768 / secp384r1"`），待老旧终端升级后立即恢复纯 TLS 1.3。
 
 ### 6.2 `XCAD_DATA_DIR` 数据热备与恢复
 

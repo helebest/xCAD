@@ -1,5 +1,17 @@
 # Optional External Nginx HTTPS Reverse Proxy Configuration for xCAD
 # Place under /etc/nginx/conf.d/xcad.conf and replace cad.example.com and certificate paths.
+#
+# Inbound TLS Policy (aligned with xcad-server outbound webhook & OIDC SSO TLS policy):
+# - Enforces TLS 1.3 only; TLS 1.2-only clients will be refused (protocol_version alert).
+# - Prefers hybrid post-quantum X25519MLKEM768 key exchange in its own OpenSSL 3.5 group
+#   tuple (triggers HelloRetryRequest to upgrade PQ-capable clients), with classical
+#   fallback X25519:secp256r1:secp384r1.
+# - Requirements: Nginx >= 1.19.4 (Nginx >= 1.25.1 for "http2 on;"; on Nginx 1.19.4-1.25.0
+#   use "listen 443 ssl http2;" instead) built with OpenSSL >= 3.5 (required for
+#   X25519MLKEM768 and tuple syntax). Verify via "nginx -V" and
+#   "openssl list -tls1_3 -tls-groups".
+# - If an isolated legacy environment requires an audited opt-in CNSA 1.0 exception, see
+#   docs/xcad_deployment_guide.md (Section 6.1); TLS 1.2 is never enabled by default.
 
 map $http_upgrade $connection_upgrade {
     default upgrade;
@@ -18,13 +30,17 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name cad.example.com;
 
     ssl_certificate     /etc/nginx/certs/cad.example.com.fullchain.pem;
     ssl_certificate_key /etc/nginx/certs/cad.example.com.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+
+    # TLS 1.3 only (ssl_ciphers only applies to TLS <= 1.2 and is intentionally omitted)
+    ssl_protocols       TLSv1.3;
+    ssl_conf_command    Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;
+    ssl_conf_command    Groups "X25519MLKEM768 / X25519:secp256r1:secp384r1";
     ssl_session_cache   shared:SSL:10m;
     ssl_session_timeout 10m;
 
@@ -44,6 +60,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;
+        proxy_read_timeout 3600s;
     }
 
     # Main Workbench, Embedded SDK (/statics/XCadSDK.js), REST & XCF1 Streaming APIs
