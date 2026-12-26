@@ -700,10 +700,11 @@ function compareVersionTuples(a, b) {
   return (a.patch ?? 0) - (b.patch ?? 0);
 }
 
-export function verifyLinuxElfGlibcCeiling(
+export function inspectLinuxElfBinary(
   elfBuf,
   {
     target = null,
+    requireStatic = false,
     maxMajor = LINUX_GLIBC_CEILING.major,
     maxMinor = LINUX_GLIBC_CEILING.minor,
   } = {},
@@ -712,6 +713,8 @@ export function verifyLinuxElfGlibcCeiling(
   if (!Buffer.isBuffer(elfBuf) || elfBuf.length < 64) {
     return {
       ok: false,
+      isStatic: false,
+      hasInterp: false,
       machine: null,
       needed: [],
       runpaths: [],
@@ -731,6 +734,8 @@ export function verifyLinuxElfGlibcCeiling(
   ) {
     return {
       ok: false,
+      isStatic: false,
+      hasInterp: false,
       machine: null,
       needed: [],
       runpaths: [],
@@ -771,6 +776,7 @@ export function verifyLinuxElfGlibcCeiling(
   // Helper to translate virtual address -> file offset via PT_LOAD segments when section headers are absent
   const loadSegments = [];
   let ptDynamic = null;
+  let hasInterp = false;
   if (phoff > 0 && phentsize >= 56 && phnum > 0 && phoff + phnum * phentsize <= elfBuf.length) {
     for (let i = 0; i < phnum; i += 1) {
       const base = phoff + i * phentsize;
@@ -782,6 +788,8 @@ export function verifyLinuxElfGlibcCeiling(
         loadSegments.push({ pOffset, pVaddr, pFilesz });
       } else if (pType === 2) {
         ptDynamic = { offset: pOffset, size: pFilesz };
+      } else if (pType === 3) {
+        hasInterp = true; // PT_INTERP dynamic loader requested
       }
     }
   }
@@ -926,8 +934,27 @@ export function verifyLinuxElfGlibcCeiling(
     );
   }
 
+  const isStatic = !hasInterp && needed.length === 0 && glibcVersions.length === 0;
+  if (requireStatic && !isStatic) {
+    if (hasInterp) {
+      errors.push('Linux binary requests a dynamic linker (PT_INTERP), expected pure-static musl ELF');
+    }
+    if (needed.length > 0) {
+      errors.push(
+        `Linux binary has dynamic DT_NEEDED dependencies [${needed.join(', ')}], expected 0 for pure-static musl ELF`,
+      );
+    }
+    if (glibcVersions.length > 0) {
+      errors.push(
+        `Linux binary references GLIBC symbol versions [${glibcVersions.join(', ')}], expected 0 for pure-static musl ELF`,
+      );
+    }
+  }
+
   return {
     ok: errors.length === 0,
+    isStatic,
+    hasInterp,
     machine,
     needed,
     runpaths,
@@ -935,6 +962,10 @@ export function verifyLinuxElfGlibcCeiling(
     maxGlibc,
     errors,
   };
+}
+
+export function verifyLinuxElfGlibcCeiling(elfBuf, opts = {}) {
+  return inspectLinuxElfBinary(elfBuf, { ...opts, requireStatic: false });
 }
 
 export function parseGlibcVersionOutput(outputText) {
@@ -997,6 +1028,12 @@ export function resolveLinuxBuildStrategy({
     return 'docker';
   }
 
+  // Whenever Docker is available on a glibc Linux host, prefer the Alpine static musl builder
+  // so release archives ship zero-dependency static Linux binaries (0 DT_NEEDED, 0 glibc).
+  if (hasDocker && hostGlibc) {
+    return 'docker';
+  }
+
   const hostExceedsBaseline =
     !hostGlibc ||
     hostGlibc.major > LINUX_GLIBC_CEILING.major ||
@@ -1006,7 +1043,7 @@ export function resolveLinuxBuildStrategy({
     if (!hasDocker) {
       const detected = hostGlibc ? `${hostGlibc.major}.${hostGlibc.minor}` : 'unknown';
       throw new Error(
-        `Host glibc (${detected}) exceeds baseline GLIBC_${LINUX_GLIBC_CEILING.major}.${LINUX_GLIBC_CEILING.minor} and docker CLI is unavailable to run the almalinux:8 glibc 2.28 builder.`,
+        `Host glibc (${detected}) exceeds baseline GLIBC_${LINUX_GLIBC_CEILING.major}.${LINUX_GLIBC_CEILING.minor} and docker CLI is unavailable to run the static musl Alpine builder.`,
       );
     }
     return 'docker';
@@ -1140,7 +1177,7 @@ function buildLinuxBinaryViaDocker(repoRoot, target, gitSha, tempExportRoot) {
   }
   const destDir = path.join(tempExportRoot, target);
   fs.mkdirSync(destDir, { recursive: true });
-  console.log(`[package-release] Exporting ${target} (${spec.dockerPlatform}) via docker buildx (glibc 2.28 server-builder)...`);
+  console.log(`[package-release] Exporting ${target} (${spec.dockerPlatform}) via docker buildx (static musl Alpine server-builder)...`);
   execFileSync(
     'docker',
     [
@@ -1318,14 +1355,17 @@ async function main() {
           const exported = buildLinuxBinaryViaDocker(repoRoot, target, gitCtx.gitSha, tempWorkDir);
           binaryPath = exported.binaryPath;
         }
-        const abiCheck = verifyLinuxElfGlibcCeiling(fs.readFileSync(binaryPath), { target });
+        const abiCheck = inspectLinuxElfBinary(fs.readFileSync(binaryPath), {
+          target,
+          requireStatic: strategy === 'docker',
+        });
         if (!abiCheck.ok) {
           throw new Error(
             `Linux binary portability gate FAILED for ${target}:\n  - ${abiCheck.errors.join('\n  - ')}`,
           );
         }
         console.log(
-          `[package-release] Verified ${target} ELF64 ABI: max GLIBC=${abiCheck.maxGlibc ?? 'none'} (<= ${LINUX_GLIBC_CEILING.major}.${LINUX_GLIBC_CEILING.minor}), DT_NEEDED=[${abiCheck.needed.join(', ')}]`,
+          `[package-release] Verified ${target} ELF64 ABI: static=${abiCheck.isStatic}, max GLIBC=${abiCheck.maxGlibc ?? 'none'}, DT_NEEDED=[${abiCheck.needed.join(', ')}]`,
         );
       } else if (target === hostTarget) {
         binaryPath = buildHostServerBinary(repoRoot, gitCtx.gitSha);

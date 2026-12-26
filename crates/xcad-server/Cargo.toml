@@ -30,6 +30,9 @@ xcad-vectorizer = { path = "../xcad-vectorizer" }
 xxhash-rust.workspace = true
 zstd.workspace = true
 
+[target.'cfg(all(target_env = "musl", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+mimalloc.workspace = true
+
 [dev-dependencies]
 http-body-util.workspace = true
 proptest.workspace = true

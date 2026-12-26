@@ -47,6 +47,7 @@ const COPYLEFT_TERMS_RE =
 // Dynamically assembled hygiene probes so repository source remains free of disallowed literals.
 export const FORBIDDEN_BINARY_PROBES = Object.freeze([
   { id: 'legacy-gpl-cad', pattern: ['Libre', 'DWG'].join(''), ignoreCase: true },
+  { id: 'legacy-wasi-runtime', pattern: ['wasm', 'time'].join(''), ignoreCase: true },
   { id: 'legacy-aec-symbol', pattern: ['Standard', 'Oda'].join(''), ignoreCase: true },
   { id: 'legacy-crc-label', pattern: ['ODA', ' ', 'CRC'].join(''), ignoreCase: true },
   { id: 'legacy-aec-module', pattern: ['standard', '_', 'oda'].join(''), ignoreCase: true },
@@ -192,7 +193,9 @@ function isCandidateLicenseFile(fileName) {
   return true;
 }
 
-function readLicenseTextsFromDir(dirPath, { includeOneLevelSubdirs = false } = {}) {
+const SKIP_SUBDIR_NAMES = new Set(['target', 'tests', 'test', 'benches', 'bench', 'examples', 'node_modules', '.git']);
+
+function readLicenseTextsFromDir(dirPath, { maxSubdirDepth = 0 } = {}) {
   if (!dirPath || !fs.existsSync(dirPath)) return [];
   const results = [];
   const seenNormalized = new Set();
@@ -216,43 +219,39 @@ function readLicenseTextsFromDir(dirPath, { includeOneLevelSubdirs = false } = {
     results.push({ file: relLabel, text });
   };
 
-  let entries;
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
-      compareCodepoint(a.name, b.name),
-    );
-  } catch {
-    return results;
-  }
-
-  for (const entry of entries) {
-    if (entry.isFile() && isCandidateLicenseFile(entry.name)) {
-      tryReadFile(path.join(dirPath, entry.name), entry.name);
+  const walk = (absDir, relPrefix, depth) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+        compareCodepoint(a.name, b.name),
+      );
+    } catch {
+      return;
     }
-  }
 
-  if (includeOneLevelSubdirs) {
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') {
-        continue;
-      }
-      const subDir = path.join(dirPath, entry.name);
-      let subEntries;
-      try {
-        subEntries = fs.readdirSync(subDir, { withFileTypes: true }).sort((a, b) =>
-          compareCodepoint(a.name, b.name),
-        );
-      } catch {
-        continue;
-      }
-      for (const sub of subEntries) {
-        if (sub.isFile() && isCandidateLicenseFile(sub.name)) {
-          tryReadFile(path.join(subDir, sub.name), `${entry.name}/${sub.name}`);
-        }
+      if (entry.isFile() && isCandidateLicenseFile(entry.name)) {
+        const relLabel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        tryReadFile(path.join(absDir, entry.name), relLabel);
       }
     }
-  }
 
+    if (depth < maxSubdirDepth) {
+      for (const entry of entries) {
+        if (
+          !entry.isDirectory() ||
+          entry.name.startsWith('.') ||
+          SKIP_SUBDIR_NAMES.has(entry.name.toLowerCase())
+        ) {
+          continue;
+        }
+        const nextPrefix = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        walk(path.join(absDir, entry.name), nextPrefix, depth + 1);
+      }
+    }
+  };
+
+  walk(dirPath, '', 0);
   return results;
 }
 
@@ -350,8 +349,9 @@ export function collectProductionCargoDependencies(
     const rawLicense = pkg.license ?? (pkg.license_file ? `SEE LICENSE IN ${pkg.license_file}` : '');
     const electedLicense = normalizeElectedLicense(rawLicense);
     const isCompound = /\bAND\b/i.test(rawLicense);
+    const isNativeSysCrate = pkg.name.endsWith('-sys');
     const licenseTexts = readLicenseTextsFromDir(manifestDir, {
-      includeOneLevelSubdirs: isCompound,
+      maxSubdirDepth: isNativeSysCrate || isCompound ? 4 : 0,
     });
 
     const node = nodeById.get(id);
@@ -505,7 +505,7 @@ export function collectProductionNpmDependencies(
       if (!visitedByKey.has(key)) {
         const rawLicense = formatNpmLicense(depPkg);
         const electedLicense = normalizeElectedLicense(rawLicense);
-        const licenseTexts = readLicenseTextsFromDir(depDir, { includeOneLevelSubdirs: false });
+        const licenseTexts = readLicenseTextsFromDir(depDir, { maxSubdirDepth: 0 });
         const bomRef = encodeNpmPurl(depPkg.name, depPkg.version);
         const authorStr = formatNpmAuthor(depPkg.author);
         visitedByKey.set(key, {
@@ -963,7 +963,7 @@ function findRemixIconDependency(repoRoot, npmDeps = null) {
       repository: formatNpmRepo(pkg.repository) ?? 'https://github.com/Remix-Design/remixicon.git',
       homepage: typeof pkg.homepage === 'string' ? pkg.homepage : 'https://remixicon.com',
       manifestDir: remixDir,
-      licenseTexts: readLicenseTextsFromDir(remixDir, { includeOneLevelSubdirs: false }),
+      licenseTexts: readLicenseTextsFromDir(remixDir, { maxSubdirDepth: 0 }),
       dependsOn: [],
       isDirect: true,
     };

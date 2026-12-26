@@ -1108,27 +1108,65 @@ describe('Linux bare-metal ELF64 GLIBC <= 2.28 ceiling and Docker baseline routi
     ).toThrow(/glibc.*2\.28|docker/i);
   });
 
-  it('wires almalinux:8 glibc 2.28 server-builder in Dockerfile and enforces almalinux:8 runtime smoke in CI and release workflows', () => {
+  it('validates pure-static musl ELF64 binaries (0 DT_NEEDED, 0 GLIBC_*) and rejects dynamic binaries when requireStatic is enabled', async () => {
+    const mod = await import(pathToFileURL(path.join(REPO_ROOT, 'scripts', 'package-release.mjs')).href);
+
+    const staticX64 = buildSyntheticElf64({
+      machine: 62,
+      needed: [],
+      glibcVersions: [],
+    });
+    const okStatic = mod.inspectLinuxElfBinary(staticX64, { target: 'linux-x64', requireStatic: true });
+    expect(okStatic.ok).toBe(true);
+    expect(okStatic.isStatic).toBe(true);
+    expect(okStatic.needed).toEqual([]);
+    expect(okStatic.glibcVersions).toEqual([]);
+
+    const dynX64 = buildSyntheticElf64({
+      machine: 62,
+      needed: ['libc.so.6'],
+      glibcVersions: ['GLIBC_2.28'],
+    });
+    const rejectedDyn = mod.inspectLinuxElfBinary(dynX64, { target: 'linux-x64', requireStatic: true });
+    expect(rejectedDyn.ok).toBe(false);
+    expect(rejectedDyn.isStatic).toBe(false);
+    expect(rejectedDyn.errors.some((e: string) => /DT_NEEDED|static musl/i.test(e))).toBe(true);
+
+    // Even on a glibc 2.28 host, having Docker available prefers the static musl Alpine builder
+    expect(
+      mod.resolveLinuxBuildStrategy({
+        target: 'linux-x64',
+        hostTarget: 'linux-x64',
+        hostGlibc: { major: 2, minor: 28 },
+        hasDocker: true,
+      }),
+    ).toBe('docker');
+  });
+
+  it('wires alpine:3.21 static musl server-builder and FROM scratch zero-GPL runtime in Dockerfile with CI/release compliance gates', () => {
     const dockerfile = fs.readFileSync(path.join(REPO_ROOT, 'Dockerfile'), 'utf8');
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
     const releaseYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/release.yml'), 'utf8');
 
-    expect(dockerfile).toContain('FROM almalinux:8 AS server-builder');
-    expect(dockerfile).toContain('gcc-toolset-13');
+    expect(dockerfile).toContain('FROM alpine:3.21 AS server-builder');
+    expect(dockerfile).toContain('target-feature=+crt-static');
     expect(dockerfile).toContain('FROM scratch AS server-binary-export');
     expect(dockerfile).toContain('FROM scratch AS binary-export');
-    expect(dockerfile).toContain('FROM debian:bookworm-slim AS runtime');
+    expect(dockerfile).toContain('FROM scratch AS runtime');
+    expect(dockerfile).not.toContain('FROM debian:bookworm-slim AS runtime');
 
-    // release.yml must set up Docker Buildx BEFORE package-release.mjs so Ubuntu 24.04 runners export from almalinux:8
+    // release.yml must set up Docker Buildx BEFORE package-release.mjs so Ubuntu runners export static musl binaries
     const buildxIdx = releaseYml.indexOf('docker/setup-buildx-action@v3');
     const pkgRelIdx = releaseYml.indexOf('node scripts/package-release.mjs --target host --require-tag');
     expect(buildxIdx).toBeGreaterThan(-1);
     expect(pkgRelIdx).toBeGreaterThan(-1);
     expect(buildxIdx).toBeLessThan(pkgRelIdx);
 
-    // Both ci.yml and release.yml must smoke-test the packaged bare-metal Linux binary inside almalinux:8 (glibc 2.28)
+    // Both ci.yml and release.yml must smoke-test the packaged bare-metal Linux binary inside almalinux:8 and run verify-commercial-compliance.mjs
     expect(ciYml).toContain('almalinux:8');
     expect(releaseYml).toContain('almalinux:8');
+    expect(ciYml).toContain('verify-commercial-compliance.mjs');
+    expect(releaseYml).toContain('verify-commercial-compliance.mjs');
   });
 });
 
