@@ -13,6 +13,7 @@ import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { detectGitContext, verifyVersionParity } from './bump-version.mjs';
+import { generateThirdPartyComplianceArtifacts } from './generate-third-party-notices.mjs';
 import { createTarGzArchive, normalizeLfText, updateSha256Sums } from './package-release.mjs';
 
 const VALID_ARCHES = new Set(['amd64', 'arm64']);
@@ -83,6 +84,8 @@ export function stageDockerOfflineBundle({
   gitSha = 'unknown',
   gitTag = null,
   imageTarGzPath,
+  noticesPath = null,
+  sbomPath = null,
   outStageDir,
 }) {
   if (!VALID_ARCHES.has(arch)) {
@@ -142,9 +145,37 @@ export function stageDockerOfflineBundle({
     path.join(outStageDir, 'deploy.ps1'),
   );
 
-  // 5. License, README-DEPLOY.md, and BUILD_INFO.json
+  // 5. License, third-party notices, SBOM, README-DEPLOY.md, and BUILD_INFO.json
   const licenseRaw = fs.readFileSync(path.join(repoRoot, 'LICENSE'), 'utf8');
   fs.writeFileSync(path.join(outStageDir, 'LICENSE'), normalizeLfText(licenseRaw), 'utf8');
+
+  const resolvedNotices =
+    noticesPath ??
+    (fs.existsSync(path.join(repoRoot, 'THIRD_PARTY_NOTICES.txt'))
+      ? path.join(repoRoot, 'THIRD_PARTY_NOTICES.txt')
+      : null);
+  if (resolvedNotices && fs.existsSync(resolvedNotices)) {
+    const noticesRaw = fs.readFileSync(resolvedNotices, 'utf8');
+    fs.writeFileSync(
+      path.join(outStageDir, 'THIRD_PARTY_NOTICES.txt'),
+      normalizeLfText(noticesRaw),
+      'utf8',
+    );
+  }
+
+  const resolvedSbom =
+    sbomPath ??
+    (fs.existsSync(path.join(repoRoot, 'SBOM.cdx.json'))
+      ? path.join(repoRoot, 'SBOM.cdx.json')
+      : null);
+  if (resolvedSbom && fs.existsSync(resolvedSbom)) {
+    const sbomRaw = fs.readFileSync(resolvedSbom, 'utf8');
+    fs.writeFileSync(
+      path.join(outStageDir, 'SBOM.cdx.json'),
+      normalizeLfText(sbomRaw),
+      'utf8',
+    );
+  }
 
   const readmeRaw = fs.readFileSync(path.join(repoRoot, 'deploy', 'README-DEPLOY.md'), 'utf8');
   fs.writeFileSync(
@@ -242,6 +273,14 @@ async function main() {
   const producedArchives = [];
 
   try {
+    console.log(
+      '[package-docker-offline] Generating THIRD_PARTY_NOTICES.txt and CycloneDX 1.5 SBOM.cdx.json...',
+    );
+    const compliance = generateThirdPartyComplianceArtifacts({
+      repoRoot,
+      outDir: path.join(tempWorkDir, 'legal'),
+    });
+
     for (const arch of arches) {
       const imageTag = formatDockerImageTag(version, arch);
       const rawImageTar = path.join(tempWorkDir, `xcad-v${version}-${arch}.tar`);
@@ -279,6 +318,8 @@ async function main() {
         gitSha: gitCtx.gitSha,
         gitTag: gitCtx.gitTag,
         imageTarGzPath: imageTarGz,
+        noticesPath: compliance.noticesPath,
+        sbomPath: compliance.sbomPath,
         outStageDir: stageDir,
       });
 

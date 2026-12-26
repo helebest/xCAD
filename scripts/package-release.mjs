@@ -13,6 +13,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { detectGitContext, verifyVersionParity } from './bump-version.mjs';
+import {
+  generateThirdPartyComplianceArtifacts,
+  scanBufferForForbiddenTokens,
+} from './generate-third-party-notices.mjs';
 
 export const PRECOMPRESS_EXTS = new Set(['.js', '.mjs', '.css', '.wasm', '.svg', '.json']);
 const LF_NORMALIZE_EXTS = new Set(['.sh', '.service']);
@@ -159,6 +163,9 @@ export function stageReleaseBundle({
   binaryPath,
   webDistDir,
   sdkUmdPath,
+  sdkLegalPath = null,
+  noticesPath = null,
+  sbomPath = null,
   outStageDir,
 }) {
   const spec = TARGET_SPECS[target];
@@ -178,12 +185,34 @@ export function stageReleaseBundle({
     fs.chmodSync(stagedBinary, 0o755);
   }
 
-  // 2. web-dist + statics/XCadSDK.js + level-9 .gz sidecars
+  // 2. web-dist + statics/XCadSDK.js (+ XCadSDK.js.LEGAL.txt) + level-9 .gz sidecars
+  const isLinux = spec.os === 'linux';
   const stagedWebDist = path.join(outStageDir, 'web-dist');
   copyDirRecursive(webDistDir, stagedWebDist, { forceLfExts: new Set() });
   const stagedSdk = path.join(stagedWebDist, 'statics', 'XCadSDK.js');
   fs.mkdirSync(path.dirname(stagedSdk), { recursive: true });
   fs.copyFileSync(sdkUmdPath, stagedSdk);
+  const resolvedSdkLegal =
+    sdkLegalPath ?? path.join(path.dirname(sdkUmdPath), 'XCadSDK.js.LEGAL.txt');
+  if (resolvedSdkLegal && fs.existsSync(resolvedSdkLegal)) {
+    copyFileNormalized(
+      resolvedSdkLegal,
+      path.join(stagedWebDist, 'statics', 'XCadSDK.js.LEGAL.txt'),
+      isLinux,
+    );
+  }
+  const resolvedNotices =
+    noticesPath ??
+    (fs.existsSync(path.join(repoRoot, 'THIRD_PARTY_NOTICES.txt'))
+      ? path.join(repoRoot, 'THIRD_PARTY_NOTICES.txt')
+      : null);
+  if (resolvedNotices && fs.existsSync(resolvedNotices)) {
+    copyFileNormalized(
+      resolvedNotices,
+      path.join(stagedWebDist, 'THIRD_PARTY_NOTICES.txt'),
+      isLinux,
+    );
+  }
   const precompressedFiles = precompressStaticAssets(stagedWebDist);
 
   // 3. Open-source fonts, hatch patterns, and license metadata
@@ -193,7 +222,6 @@ export function stageReleaseBundle({
   }
 
   // 4. Config templates
-  const isLinux = spec.os === 'linux';
   const configDir = path.join(outStageDir, 'config');
   fs.mkdirSync(configDir, { recursive: true });
   copyFileNormalized(path.join(repoRoot, '.env.example'), path.join(configDir, '.env.example'), isLinux);
@@ -235,8 +263,23 @@ export function stageReleaseBundle({
   fs.mkdirSync(path.join(outStageDir, 'data'), { recursive: true });
   fs.mkdirSync(path.join(outStageDir, 'logs'), { recursive: true });
 
-  // 7. License, deploy guide, and BUILD_INFO.json
+  // 7. License, third-party notices, SBOM, deploy guide, and BUILD_INFO.json
   copyFileNormalized(path.join(repoRoot, 'LICENSE'), path.join(outStageDir, 'LICENSE'), isLinux);
+  if (resolvedNotices && fs.existsSync(resolvedNotices)) {
+    copyFileNormalized(
+      resolvedNotices,
+      path.join(outStageDir, 'THIRD_PARTY_NOTICES.txt'),
+      isLinux,
+    );
+  }
+  const resolvedSbom =
+    sbomPath ??
+    (fs.existsSync(path.join(repoRoot, 'SBOM.cdx.json'))
+      ? path.join(repoRoot, 'SBOM.cdx.json')
+      : null);
+  if (resolvedSbom && fs.existsSync(resolvedSbom)) {
+    copyFileNormalized(resolvedSbom, path.join(outStageDir, 'SBOM.cdx.json'), isLinux);
+  }
   copyFileNormalized(
     path.join(repoRoot, 'deploy', 'README-DEPLOY.md'),
     path.join(outStageDir, 'README-DEPLOY.md'),
@@ -1209,14 +1252,30 @@ async function main() {
 
   const webDistDir = path.join(repoRoot, 'packages', 'xcad-web', 'dist');
   const sdkUmdPath = path.join(repoRoot, 'packages', 'xcad-sdk', 'dist', 'umd', 'XCadSDK.js');
+  const sdkLegalPath = path.join(
+    repoRoot,
+    'packages',
+    'xcad-sdk',
+    'dist',
+    'umd',
+    'XCadSDK.js.LEGAL.txt',
+  );
   for (const required of [
     path.join(webDistDir, 'index.html'),
     path.join(webDistDir, 'assets', 'OFL.txt'),
     sdkUmdPath,
+    sdkLegalPath,
   ]) {
     if (!fs.existsSync(required)) {
       throw new Error(`Missing required frontend build output: ${required}. Run without --skip-frontend.`);
     }
+  }
+
+  const sdkHygiene = scanBufferForForbiddenTokens(fs.readFileSync(sdkUmdPath), 'XCadSDK.js');
+  if (!sdkHygiene.ok) {
+    throw new Error(
+      `Standalone SDK hygiene gate FAILED: ${sdkHygiene.matches.map((m) => `${m.id} (${m.count})`).join(', ')}`,
+    );
   }
 
   const outDir = path.resolve(repoRoot, opts.outDir);
@@ -1225,6 +1284,13 @@ async function main() {
   const producedArchives = [];
 
   try {
+    console.log('[package-release] Generating THIRD_PARTY_NOTICES.txt and CycloneDX 1.5 SBOM.cdx.json...');
+    const compliance = generateThirdPartyComplianceArtifacts({
+      repoRoot,
+      outDir: path.join(tempWorkDir, 'legal'),
+      sdkLegalOutPath: path.join(tempWorkDir, 'legal', 'XCadSDK.js.LEGAL.txt'),
+    });
+
     let hostTarget = null;
     try {
       hostTarget = resolveHostTarget();
@@ -1269,6 +1335,16 @@ async function main() {
         );
       }
 
+      const binHygiene = scanBufferForForbiddenTokens(
+        fs.readFileSync(binaryPath),
+        `${target}/${spec.binaryName}`,
+      );
+      if (!binHygiene.ok) {
+        throw new Error(
+          `Server binary hygiene gate FAILED for ${target}: ${binHygiene.matches.map((m) => `${m.id} (${m.count})`).join(', ')}`,
+        );
+      }
+
       const bundleName = bundleNameForTarget(version, target);
       const stageDir = path.join(tempWorkDir, 'stage', bundleName);
       stageReleaseBundle({
@@ -1280,6 +1356,9 @@ async function main() {
         binaryPath,
         webDistDir,
         sdkUmdPath,
+        sdkLegalPath,
+        noticesPath: compliance.noticesPath,
+        sbomPath: compliance.sbomPath,
         outStageDir: stageDir,
       });
 

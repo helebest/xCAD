@@ -65,7 +65,7 @@ RUN corepack enable
 
 WORKDIR /src
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY LICENSE package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY packages/xcad-wasm-worker/package.json ./packages/xcad-wasm-worker/package.json
 COPY packages/xcad-sdk/package.json ./packages/xcad-sdk/package.json
 COPY packages/xcad-web/package.json ./packages/xcad-web/package.json
@@ -77,11 +77,15 @@ COPY packages ./packages
 COPY scripts ./scripts
 COPY assets ./assets
 
-RUN pnpm build:wasm \
+RUN cargo fetch --locked \
+    && pnpm build:wasm \
     && pnpm -r build \
+    && node scripts/generate-third-party-notices.mjs --out-dir /out/legal \
     && mkdir -p /out/web-dist/statics \
     && cp -R packages/xcad-web/dist/. /out/web-dist/ \
     && cp packages/xcad-sdk/dist/umd/XCadSDK.js /out/web-dist/statics/XCadSDK.js \
+    && cp packages/xcad-sdk/dist/umd/XCadSDK.js.LEGAL.txt /out/web-dist/statics/XCadSDK.js.LEGAL.txt \
+    && cp /out/legal/THIRD_PARTY_NOTICES.txt /out/web-dist/THIRD_PARTY_NOTICES.txt \
     && node -e '\
       const fs = require("node:fs"); \
       const path = require("node:path"); \
@@ -152,6 +156,7 @@ FROM scratch AS binary-export
 
 COPY --from=server-builder /out/xcad-server /xcad-server
 COPY --from=web-wasm-builder /out/web-dist /web-dist
+COPY --from=web-wasm-builder /out/legal /legal
 
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal non-root production runtime image
@@ -170,6 +175,8 @@ WORKDIR /app
 
 COPY --from=server-builder --chown=10001:10001 /out/xcad-server /app/xcad-server
 COPY --from=web-wasm-builder --chown=10001:10001 /out/web-dist /app/web-dist
+COPY --from=web-wasm-builder --chown=10001:10001 /out/legal/THIRD_PARTY_NOTICES.txt /app/THIRD_PARTY_NOTICES.txt
+COPY --from=web-wasm-builder --chown=10001:10001 /out/legal/SBOM.cdx.json /app/SBOM.cdx.json
 COPY --chown=10001:10001 assets /app/assets
 COPY --chown=10001:10001 LICENSE /app/LICENSE
 

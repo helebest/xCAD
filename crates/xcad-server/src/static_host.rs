@@ -27,13 +27,19 @@ struct CachedSdkBundle {
 }
 
 static SDK_BUNDLE_CACHE: OnceLock<Mutex<Option<CachedSdkBundle>>> = OnceLock::new();
+static SDK_LEGAL_CACHE: OnceLock<Mutex<Option<CachedSdkBundle>>> = OnceLock::new();
+static THIRD_PARTY_NOTICES_CACHE: OnceLock<Mutex<Option<CachedSdkBundle>>> = OnceLock::new();
 
-fn load_cached_sdk_bundle(path: PathBuf) -> Option<CachedSdkBundle> {
+fn load_cached_asset(
+    slot: &OnceLock<Mutex<Option<CachedSdkBundle>>>,
+    etag_prefix: &str,
+    path: PathBuf,
+) -> Option<CachedSdkBundle> {
     let meta = std::fs::metadata(&path).ok()?;
     let modified = meta.modified().ok();
     let len = meta.len();
 
-    let cache = SDK_BUNDLE_CACHE.get_or_init(|| Mutex::new(None));
+    let cache = slot.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some(entry) = guard.as_ref() {
             if entry.path == path && entry.modified == modified && entry.len == len {
@@ -44,8 +50,8 @@ fn load_cached_sdk_bundle(path: PathBuf) -> Option<CachedSdkBundle> {
 
     let raw = std::fs::read(&path).ok()?;
     let hash = xxh3_64(&raw);
-    let raw_etag = format!("\"xcad-sdk-{hash:016x}\"");
-    let gzip_etag = format!("\"xcad-sdk-{hash:016x}-gzip\"");
+    let raw_etag = format!("\"{etag_prefix}-{hash:016x}\"");
+    let gzip_etag = format!("\"{etag_prefix}-{hash:016x}-gzip\"");
     let gzip_bytes = {
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
         if enc.write_all(&raw).is_ok() {
@@ -68,6 +74,119 @@ fn load_cached_sdk_bundle(path: PathBuf) -> Option<CachedSdkBundle> {
         *guard = Some(bundle.clone());
     }
     Some(bundle)
+}
+
+fn load_cached_sdk_bundle(path: PathBuf) -> Option<CachedSdkBundle> {
+    load_cached_asset(&SDK_BUNDLE_CACHE, "xcad-sdk", path)
+}
+
+/// Resolves the companion `XCadSDK.js.LEGAL.txt` path in priority order:
+/// 1. When explicit `XCAD_SDK_UMD_PATH` is configured, strictly resolve its paired
+///    `<XCAD_SDK_UMD_PATH>.LEGAL.txt` sibling (returning `None` if absent to avoid mismatched notices)
+/// 2. `<static_dir>/statics/XCadSDK.js.LEGAL.txt`
+/// 3. `<cwd>/packages/xcad-sdk/dist/umd/XCadSDK.js.LEGAL.txt`
+/// 4. `<exe_dir>/web-dist/statics/XCadSDK.js.LEGAL.txt` / `<exe_dir>/statics/...` / `<exe_dir>/../web-dist/statics/...`
+#[must_use]
+pub fn resolve_sdk_legal_path_with_exe(
+    explicit_sdk_path: Option<&Path>,
+    static_root: Option<&Path>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(sdk_p) = explicit_sdk_path {
+        let mut os = sdk_p.as_os_str().to_os_string();
+        os.push(".LEGAL.txt");
+        let companion = PathBuf::from(os);
+        return companion.is_file().then_some(companion);
+    }
+    if let Some(root) = static_root {
+        let candidate = root.join("statics").join("XCadSDK.js.LEGAL.txt");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let workspace_candidate = cwd
+        .join("packages")
+        .join("xcad-sdk")
+        .join("dist")
+        .join("umd")
+        .join("XCadSDK.js.LEGAL.txt");
+    if workspace_candidate.is_file() {
+        return Some(workspace_candidate);
+    }
+    if let Some(ed) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let exe_web_dist = ed
+            .join("web-dist")
+            .join("statics")
+            .join("XCadSDK.js.LEGAL.txt");
+        if exe_web_dist.is_file() {
+            return Some(exe_web_dist);
+        }
+        let exe_direct = ed.join("statics").join("XCadSDK.js.LEGAL.txt");
+        if exe_direct.is_file() {
+            return Some(exe_direct);
+        }
+        if let Some(parent) = ed.parent() {
+            let parent_web_dist = parent
+                .join("web-dist")
+                .join("statics")
+                .join("XCadSDK.js.LEGAL.txt");
+            if parent_web_dist.is_file() {
+                return Some(parent_web_dist);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `THIRD_PARTY_NOTICES.txt` in priority order:
+/// 1. `<static_dir>/THIRD_PARTY_NOTICES.txt`
+/// 2. `<static_dir>/../THIRD_PARTY_NOTICES.txt` (matches `/app/web-dist` -> `/app/` and release `<pkg>/web-dist` -> `<pkg>/`)
+/// 3. `<exe_dir>/THIRD_PARTY_NOTICES.txt` / `<exe_dir>/web-dist/THIRD_PARTY_NOTICES.txt` / `<exe_dir>/../THIRD_PARTY_NOTICES.txt`
+/// 4. `<cwd>/THIRD_PARTY_NOTICES.txt` / `<cwd>/web-dist/THIRD_PARTY_NOTICES.txt`
+#[must_use]
+pub fn resolve_third_party_notices_path_with_exe(
+    static_root: Option<&Path>,
+    cwd: &Path,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(root) = static_root {
+        let direct = root.join("THIRD_PARTY_NOTICES.txt");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Some(parent) = root.parent() {
+            let sibling = parent.join("THIRD_PARTY_NOTICES.txt");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(ed) = exe_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let exe_direct = ed.join("THIRD_PARTY_NOTICES.txt");
+        if exe_direct.is_file() {
+            return Some(exe_direct);
+        }
+        let exe_web_dist = ed.join("web-dist").join("THIRD_PARTY_NOTICES.txt");
+        if exe_web_dist.is_file() {
+            return Some(exe_web_dist);
+        }
+        if let Some(parent) = ed.parent() {
+            let parent_direct = parent.join("THIRD_PARTY_NOTICES.txt");
+            if parent_direct.is_file() {
+                return Some(parent_direct);
+            }
+        }
+    }
+    let cwd_direct = cwd.join("THIRD_PARTY_NOTICES.txt");
+    if cwd_direct.is_file() {
+        return Some(cwd_direct);
+    }
+    let cwd_web_dist = cwd.join("web-dist").join("THIRD_PARTY_NOTICES.txt");
+    if cwd_web_dist.is_file() {
+        return Some(cwd_web_dist);
+    }
+    None
 }
 
 /// Resolves the standalone single-file `XCadSDK.js` UMD bundle path in priority order:
@@ -180,6 +299,59 @@ fn etag_matches_if_none_match(headers: &HeaderMap, quoted_etag: &str) -> bool {
     })
 }
 
+fn respond_with_cached_asset(
+    bundle: CachedSdkBundle,
+    content_type: &'static str,
+    is_head: bool,
+    headers: &HeaderMap,
+) -> Response {
+    let use_gzip = accepts_gzip(headers);
+
+    // RFC 9110 §8.8.3.3: distinct strong ETags for identity vs gzip representations.
+    let (encoded_gzip, quoted_etag, payload) = match (use_gzip, bundle.gzip_bytes) {
+        (true, Some(gz)) => (true, bundle.gzip_etag.as_str(), gz),
+        _ => (false, bundle.raw_etag.as_str(), bundle.raw_bytes),
+    };
+
+    if etag_matches_if_none_match(headers, quoted_etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(v) = HeaderValue::from_str(quoted_etag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300"),
+        );
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp.headers_mut()
+            .insert(CORP_HEADER, HeaderValue::from_static("cross-origin"));
+        return resp;
+    }
+
+    let content_len = payload.len();
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(payload)
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::VARY, "Accept-Encoding")
+        .header(CORP_HEADER, "cross-origin")
+        .header(header::CONTENT_LENGTH, content_len.to_string())
+        .header(header::ETAG, quoted_etag);
+    if encoded_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 /// Serves `GET` / `HEAD` `/statics/XCadSDK.js` for cross-origin `<script>` embedding.
 ///
 /// Exempt from `Authorization: Bearer` even in `XCAD_AUTH_MODE=bearer` because browser `<script>`
@@ -194,7 +366,6 @@ pub(crate) async fn serve_standalone_sdk_handler(
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let is_head = method == Method::HEAD;
-    let use_gzip = accepts_gzip(&headers);
     let explicit_sdk = state.sdk_umd_path.clone();
     let static_root = state.static_root.clone();
 
@@ -223,52 +394,94 @@ pub(crate) async fn serve_standalone_sdk_handler(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    // RFC 9110 §8.8.3.3: distinct strong ETags for identity vs gzip representations.
-    let (encoded_gzip, quoted_etag, payload) = match (use_gzip, bundle.gzip_bytes) {
-        (true, Some(gz)) => (true, bundle.gzip_etag.as_str(), gz),
-        _ => (false, bundle.raw_etag.as_str(), bundle.raw_bytes),
-    };
+    respond_with_cached_asset(
+        bundle,
+        "application/javascript; charset=utf-8",
+        is_head,
+        &headers,
+    )
+}
 
-    if etag_matches_if_none_match(&headers, quoted_etag) {
-        let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        if let Ok(v) = HeaderValue::from_str(quoted_etag) {
-            resp.headers_mut().insert(header::ETAG, v);
-        }
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=300"),
-        );
-        resp.headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        resp.headers_mut()
-            .insert(CORP_HEADER, HeaderValue::from_static("cross-origin"));
-        return resp;
+/// Serves public read-only `GET` / `HEAD` `/statics/XCadSDK.js.LEGAL.txt` (unauthenticated even
+/// in `XCAD_AUTH_MODE=bearer`, with wildcard CORS and `Cross-Origin-Resource-Policy: cross-origin`).
+pub(crate) async fn serve_standalone_sdk_legal_handler(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
+    let is_head = method == Method::HEAD;
+    let explicit_sdk = state.sdk_umd_path.clone();
+    let static_root = state.static_root.clone();
 
-    let content_len = payload.len();
-    let body = if is_head {
-        Body::empty()
-    } else {
-        Body::from(payload)
-    };
-
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
+    let resolved_bundle = tokio::task::spawn_blocking(move || -> Option<CachedSdkBundle> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let has_explicit_sdk = explicit_sdk.is_some();
+        let path = resolve_sdk_legal_path_with_exe(
+            explicit_sdk.as_deref().map(PathBuf::as_path),
+            static_root.as_deref().map(PathBuf::as_path),
+            &cwd,
+            exe_dir.as_deref(),
         )
-        .header(header::CACHE_CONTROL, "public, max-age=300")
-        .header(header::VARY, "Accept-Encoding")
-        .header(CORP_HEADER, "cross-origin")
-        .header(header::CONTENT_LENGTH, content_len.to_string())
-        .header(header::ETAG, quoted_etag);
-    if encoded_gzip {
-        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        .or_else(|| {
+            if has_explicit_sdk {
+                return None;
+            }
+            let manifest_workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+            resolve_sdk_legal_path_with_exe(None, None, &manifest_workspace, None)
+        })?;
+        load_cached_asset(&SDK_LEGAL_CACHE, "xcad-sdk-legal", path)
+    })
+    .await;
+
+    let bundle = match resolved_bundle {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    respond_with_cached_asset(bundle, "text/plain; charset=utf-8", is_head, &headers)
+}
+
+/// Serves public read-only `GET` / `HEAD` `/THIRD_PARTY_NOTICES.txt` (unauthenticated even in
+/// `XCAD_AUTH_MODE=bearer`, with wildcard CORS and `Cross-Origin-Resource-Policy: cross-origin`).
+pub(crate) async fn serve_third_party_notices_handler(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    builder
-        .body(body)
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let is_head = method == Method::HEAD;
+    let static_root = state.static_root.clone();
+
+    let resolved_bundle = tokio::task::spawn_blocking(move || -> Option<CachedSdkBundle> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let path = resolve_third_party_notices_path_with_exe(
+            static_root.as_deref().map(PathBuf::as_path),
+            &cwd,
+            exe_dir.as_deref(),
+        )?;
+        load_cached_asset(&THIRD_PARTY_NOTICES_CACHE, "xcad-notices", path)
+    })
+    .await;
+
+    let bundle = match resolved_bundle {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    respond_with_cached_asset(bundle, "text/plain; charset=utf-8", is_head, &headers)
 }
 
 /// Resolves the static frontend directory from `XCAD_STATIC_DIR` (if set and non-empty),

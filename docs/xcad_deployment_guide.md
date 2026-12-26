@@ -71,9 +71,11 @@ xcad-v<ver>-<os>-<arch>/
 ├── xcad-server (Windows 为 xcad-server.exe)   # 单文件原生服务端（内置 --healthcheck / --version）
 ├── web-dist/                                  # @xcad/web 生产构建静态包
 │   ├── index.html
+│   ├── THIRD_PARTY_NOTICES.txt                # 公开只读第三方开源归属与许可证全文
 │   ├── assets/                                # JS/CSS/WASM/字体切片、OFL.txt 与离线 .gz 预压缩旁路
 │   └── statics/
-│       └── XCadSDK.js                         # 零依赖嵌入式单文件 UMD SDK (< 220 KiB gzip)
+│       ├── XCadSDK.js                         # 零依赖嵌入式单文件 UMD SDK (< 220 KiB gzip，含版权声明 Banner)
+│       └── XCadSDK.js.LEGAL.txt               # 单文件 SDK 伴随开源归属清单（@remixicon/vue + xcad-core WASM）
 ├── assets/
 │   ├── LICENSES.json                          # 开源资产许可证元数据
 │   ├── fonts-open/                            # xcad-simplex.shx + OFL.txt + README.md（可放入自有合规字体）
@@ -88,6 +90,8 @@ xcad-v<ver>-<os>-<arch>/
 ├── data/                                      # 默认 SQLite WAL 与 64 MiB Pack 分卷目录
 ├── logs/                                      # 默认日志输出目录
 ├── LICENSE                                    # xCAD 专有版权保留声明（All Rights Reserved）
+├── THIRD_PARTY_NOTICES.txt                    # 全量生产依赖（Rust + Web + 开源资产）许可证与版权声明汇总
+├── SBOM.cdx.json                              # CycloneDX 1.5 软件物料清单（信创与企业供应链审查标准格式）
 ├── BUILD_INFO.json                            # 版本号、Git Tag/Commit SHA、目标平台与构建时间
 └── README-DEPLOY.md                           # 随包离线部署速查说明
 ```
@@ -109,7 +113,9 @@ xcad-docker-v<ver>-<arch>/
 ├── deploy.sh                                  # Linux 一键 docker load + 初始化 .env + up + 探活
 ├── deploy.ps1                                 # Windows 一键 docker load + 初始化 .env + up + 探活
 ├── BUILD_INFO.json                            # 镜像版本、架构与 Git SHA 溯源清单
-├── LICENSE
+├── LICENSE                                    # xCAD 专有版权保留声明（All Rights Reserved）
+├── THIRD_PARTY_NOTICES.txt                    # 全量生产依赖开源归属与许可证全文
+├── SBOM.cdx.json                              # CycloneDX 1.5 软件物料清单
 └── README-DEPLOY.md
 ```
 

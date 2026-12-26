@@ -392,12 +392,45 @@ jobs:
             "http://127.0.0.1:18090${JS_PATH}"
           grep -iq '^content-encoding:[[:space:]]*gzip' /tmp/js.headers
 
-          # 3. Standalone UMD SDK (/statics/XCadSDK.js)
-          curl -fsS -D /tmp/sdk.headers -o /dev/null \
+          # 3. Standalone UMD SDK (/statics/XCadSDK.js), legal banner, and public compliance endpoints
+          curl -fsS -D /tmp/sdk.headers -o /tmp/sdk.js.gz \
             -H "Host: 10.20.30.40:18090" \
             -H "Accept-Encoding: gzip" \
             http://127.0.0.1:18090/statics/XCadSDK.js
           grep -iq '^content-encoding:[[:space:]]*gzip' /tmp/sdk.headers
+          curl -fsS -H "Host: 10.20.30.40:18090" -o /tmp/sdk.js \
+            http://127.0.0.1:18090/statics/XCadSDK.js
+          curl -fsS -H "Host: 10.20.30.40:18090" -o /tmp/sdk.legal.txt \
+            http://127.0.0.1:18090/statics/XCadSDK.js.LEGAL.txt
+          curl -fsS -H "Host: 10.20.30.40:18090" -o /tmp/notices.txt \
+            http://127.0.0.1:18090/THIRD_PARTY_NOTICES.txt
+          docker exec xcad-smoke test -s /app/THIRD_PARTY_NOTICES.txt
+          docker exec xcad-smoke test -s /app/SBOM.cdx.json
+          docker exec xcad-smoke cat /app/SBOM.cdx.json > /tmp/container-sbom.cdx.json
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { readProprietaryCopyrightLine } from "./scripts/check-licenses.mjs";
+            import { scanBufferForForbiddenTokens } from "./scripts/generate-third-party-notices.mjs";
+            const copyright = readProprietaryCopyrightLine(process.cwd());
+            const sdk = fs.readFileSync("/tmp/sdk.js", "utf8");
+            if (!sdk.startsWith(`/*! xCAD SDK | ${copyright} | Third-party notices: XCadSDK.js.LEGAL.txt */`)) {
+              throw new Error("Container XCadSDK.js missing SSOT legal banner");
+            }
+            const sdkScan = scanBufferForForbiddenTokens(Buffer.from(sdk, "utf8"), "container/XCadSDK.js");
+            if (!sdkScan.ok) throw new Error("Container XCadSDK.js failed hygiene scan: " + JSON.stringify(sdkScan.matches));
+            const legal = fs.readFileSync("/tmp/sdk.legal.txt", "utf8");
+            if (!legal.includes(copyright) || !legal.includes("@remixicon/vue") || !legal.includes("Apache License")) {
+              throw new Error("Container XCadSDK.js.LEGAL.txt missing expected attribution");
+            }
+            const notices = fs.readFileSync("/tmp/notices.txt", "utf8");
+            if (!notices.includes(copyright) || !notices.includes("aws-lc-sys") || !notices.includes("@remixicon/vue")) {
+              throw new Error("Container THIRD_PARTY_NOTICES.txt missing expected attribution");
+            }
+            const sbom = JSON.parse(fs.readFileSync("/tmp/container-sbom.cdx.json", "utf8"));
+            if (sbom.bomFormat !== "CycloneDX" || sbom.specVersion !== "1.5" || !Array.isArray(sbom.components) || sbom.components.length < 100) {
+              throw new Error("Container SBOM.cdx.json invalid CycloneDX 1.5 structure");
+            }
+          '
 
           # 4. Non-loopback literal IP Host allowed on /api/v1/drawings; unknown domain blocked (403)
           DRAWINGS_CODE="$(curl -sS -o /dev/null -w "%{http_code}" \
@@ -547,6 +580,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cargo fetch --locked
           node scripts/package-release.mjs --target host
           (cd dist-release && sha256sum -c SHA256SUMS.txt)
 
@@ -556,9 +590,39 @@ jobs:
           tar -xzf "${ARCHIVE}" -C /tmp/xcad-pkg-smoke
           PKG_DIR="$(find /tmp/xcad-pkg-smoke -mindepth 1 -maxdepth 1 -type d | head -n1)"
 
-          # Verify executable mode bits preserved by pure-Node USTAR writer
+          # Verify executable mode bits preserved by pure-Node USTAR writer & compliance deliverables
           test -x "${PKG_DIR}/xcad-server"
           test -x "${PKG_DIR}/scripts/start.sh"
+          test -s "${PKG_DIR}/LICENSE"
+          test -s "${PKG_DIR}/THIRD_PARTY_NOTICES.txt"
+          test -s "${PKG_DIR}/SBOM.cdx.json"
+          test -s "${PKG_DIR}/web-dist/THIRD_PARTY_NOTICES.txt"
+          test -s "${PKG_DIR}/web-dist/statics/XCadSDK.js.LEGAL.txt"
+
+          PKG_DIR="${PKG_DIR}" node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import { readProprietaryCopyrightLine } from "./scripts/check-licenses.mjs";
+            import { scanBufferForForbiddenTokens } from "./scripts/generate-third-party-notices.mjs";
+            const pkgDir = process.env.PKG_DIR;
+            const copyright = readProprietaryCopyrightLine(process.cwd());
+            const binScan = scanBufferForForbiddenTokens(fs.readFileSync(path.join(pkgDir, "xcad-server")), "release/xcad-server");
+            if (!binScan.ok) throw new Error("Binary hygiene FAILED: " + JSON.stringify(binScan.matches));
+            const sdkBuf = fs.readFileSync(path.join(pkgDir, "web-dist/statics/XCadSDK.js"));
+            const sdkScan = scanBufferForForbiddenTokens(sdkBuf, "release/XCadSDK.js");
+            if (!sdkScan.ok) throw new Error("SDK hygiene FAILED: " + JSON.stringify(sdkScan.matches));
+            if (!sdkBuf.toString("utf8").startsWith(`/*! xCAD SDK | ${copyright} | Third-party notices: XCadSDK.js.LEGAL.txt */`)) {
+              throw new Error("Release XCadSDK.js missing SSOT legal banner");
+            }
+            const notices = fs.readFileSync(path.join(pkgDir, "THIRD_PARTY_NOTICES.txt"), "utf8");
+            if (!notices.includes(copyright) || !notices.includes("aws-lc-sys") || !notices.includes("BoringSSL") || !notices.includes("@remixicon/vue")) {
+              throw new Error("Release THIRD_PARTY_NOTICES.txt missing expected attribution");
+            }
+            const sbom = JSON.parse(fs.readFileSync(path.join(pkgDir, "SBOM.cdx.json"), "utf8"));
+            if (sbom.bomFormat !== "CycloneDX" || sbom.specVersion !== "1.5" || sbom.metadata?.component?.copyright !== copyright) {
+              throw new Error("Release SBOM.cdx.json invalid CycloneDX 1.5 metadata");
+            }
+          '
 
           # Run completely detached from source tree with cwd=/tmp
           (
@@ -587,6 +651,10 @@ jobs:
 
             curl -fsS http://127.0.0.1:18091/ >/dev/null
             curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
+            curl -fsS -o /tmp/xcad-pkg-smoke/sdk.legal.txt http://127.0.0.1:18091/statics/XCadSDK.js.LEGAL.txt
+            grep -q '@remixicon/vue' /tmp/xcad-pkg-smoke/sdk.legal.txt
+            curl -fsS -o /tmp/xcad-pkg-smoke/notices.txt http://127.0.0.1:18091/THIRD_PARTY_NOTICES.txt
+            grep -q 'aws-lc-sys' /tmp/xcad-pkg-smoke/notices.txt
           )
 
           # Verify bare-metal Linux binary runs natively inside genuine glibc 2.28 (AlmaLinux 8)
@@ -615,6 +683,10 @@ jobs:
             fi
             curl -fsS http://127.0.0.1:18093/ >/dev/null
             curl -fsS http://127.0.0.1:18093/statics/XCadSDK.js >/dev/null
+            curl -fsS -o /tmp/xcad-el8-sdk.legal.txt http://127.0.0.1:18093/statics/XCadSDK.js.LEGAL.txt
+            grep -q '@remixicon/vue' /tmp/xcad-el8-sdk.legal.txt
+            curl -fsS -o /tmp/xcad-el8-notices.txt http://127.0.0.1:18093/THIRD_PARTY_NOTICES.txt
+            grep -q 'aws-lc-sys' /tmp/xcad-el8-notices.txt
           '
 
           # Verify all 4 (2x2: Host/Docker x xcad-server/mock-host) real container + DWG conversion & .xcf stream topologies

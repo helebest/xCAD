@@ -1758,7 +1758,12 @@ fn is_public_wildcard_cors_route(
 ) -> bool {
     matches!(
         path,
-        "/healthz" | "/api/v1/health" | "/statics/XCadSDK.js" | "/openapi/v1/openapi.json"
+        "/healthz"
+            | "/api/v1/health"
+            | "/statics/XCadSDK.js"
+            | "/statics/XCadSDK.js.LEGAL.txt"
+            | "/THIRD_PARTY_NOTICES.txt"
+            | "/openapi/v1/openapi.json"
     ) || (matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
         && is_capability_signed_artifact_request(state, path, query))
 }
@@ -4883,6 +4888,16 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
             "/statics/XCadSDK.js",
             get(static_host::serve_standalone_sdk_handler)
                 .head(static_host::serve_standalone_sdk_handler),
+        )
+        .route(
+            "/statics/XCadSDK.js.LEGAL.txt",
+            get(static_host::serve_standalone_sdk_legal_handler)
+                .head(static_host::serve_standalone_sdk_legal_handler),
+        )
+        .route(
+            "/THIRD_PARTY_NOTICES.txt",
+            get(static_host::serve_third_party_notices_handler)
+                .head(static_host::serve_third_party_notices_handler),
         );
     let router = openapi::mount_openapi_routes(router);
     let router = if state.static_root.is_some() {
