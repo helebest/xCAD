@@ -23,11 +23,11 @@ pub const XCAD_SCHEMA_VERSION: i64 = 2;
 /// `1e-4`/`1e-6` local text height floors, unified `STYLE.fixed_height` C1->C2->C3 inheritance
 /// across DXF/DWG/ProxyGraphics/vectorizer, `MTEXT` `\A1`/`\A2` inline vertical alignment,
 /// micro-scale `\p` auto-unit disambiguation, and relative local tolerances for `Aligned`/`Fit`,
-/// tabs, and decorations; `11`: full 54-class standard ODA AEC/MEP parametric
+/// tabs, and decorations; `11`: full 54-class standard AEC/MEP parametric
 /// coverage adding G1 Standalone Arch (9), G1 Dual-Mode MEP (6), G2 Shared-Kernel Derived (12)
 /// including `CircleWall`/`PolyWall` opening cutouts, and G3 Non-Graphical Shells (7 ->
 /// `EmptyBySpec`, zero extents pollution); `10`: 54-class `StandardAecClassKind` registry,
-/// `$O(k)` `has_drawable_proxy_graphics` hybrid fast-path gate, non-obfuscated standard ODA
+/// `$O(k)` `has_drawable_proxy_graphics` hybrid fast-path gate, non-obfuscated standard AEC
 /// 3-stream zero-remainder kernel + Core 20 Arch/MEP parametric decoders, and multi-port
 /// sub-reader `PipeFitting` support; `9`: pure-Rust `OLE2FRAME` `[MS-CFB]`/`[MS-WMF]`/
 /// `[MS-EMF]`/`"WMFC"`/DIB-to-BMP offline rendering engine, `XCF1` Bit-7 `LITERAL_COLOR`

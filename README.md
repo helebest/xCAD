@@ -6,7 +6,7 @@
 
 - **100 MB 大图秒级渐进流式加载（`XCF v1`）**：独创自适应双级流式容器协议——常规图纸单流直出秒开；超大图纸（百万图元 / 100 MB DWG）后端优先提取 `LOD0` 主干概览包 `< 300 ms` 下发亮屏，随后按二维 Hilbert 空间瓦片渐进流式补齐细节。
 - **Rust 高性能原生后端 + 同源前端 WASM 引擎**：
-  - 服务端采用 **Rust (`Axum` + `Tokio` + `Wasmtime` AOT 沙箱 + `Rayon`)**，零 GC 停顿承载 DWG/DXF/DWF 与专业建筑/工业实体解析、高密填充防爆裁剪及 `64 MiB` Pack 分卷并发直读直写；
+  - 服务端采用 **Rust (`Axum` + `Tokio` + 纯 Rust 原生解析沙箱 + `Rayon`)**，零 GC 停顿承载 DWG/DXF 与专业建筑/工业实体解析、高密填充防爆裁剪及 `64 MiB` Pack 分卷并发直读直写；
   - 核心几何与空间索引库 `xcad-core` 同源编译为后端原生库与 **`< 150 KB` 前端 WebAssembly Worker**，实现百万图元 **`< 0.05 ms`** 七级解析对象捕捉（OSnap）。
 - **WebGL2 (`#version 300 es`) 硬件保序与真矢量渲染**：基于 `DEPTH24_STENCIL8` 24 位硬件深度实现精确 `DRAWORDER` 与 **`0.00 ms` 零重传图层显隐切换**，支持 GPU 实例化物理线宽（LWT）、千万米级大地坐标双精度防抖动、多视口 Stencil 裁剪及跨比例/旋转双 FBO 叠图对比。
 - **全流程工程审图与开放集成闭环**：支持多图纸页签与宫格总览切换、8 类双精度真尺度测量、16 类夹点可编辑批注、跨版本实体漂移自动检测、批注安全写回 CAD 图纸（R2000 `.dwg` 回读自检 + 标准 `.dxf`）、图框自动识别批量打印、轻量 RBAC 与带有效期分享链接，以及三期 2D/3D 双引擎扩展架构。
@@ -88,10 +88,14 @@ docker compose up -d --build
 
 ## 文档导航
 
+- **系统总体架构总纲**：[ARCHITECTURE.md](ARCHITECTURE.md)
 - **远程私有化部署与 Docker 运维指南**：[docs/xcad_deployment_guide.md](docs/xcad_deployment_guide.md)
-- **业务功能需求基线**：[docs/CAD读图与批注软件功能需求文档.docx](docs/CAD读图与批注软件功能需求文档.docx)
-- **系统总体架构与三期工程规范**：[docs/xcad_architecture_and_roadmap.md](docs/xcad_architecture_and_roadmap.md)
 - **外部系统集成规范**：[docs/xcad_external_integration_spec.md](docs/xcad_external_integration_spec.md)
 - **Vue 3 + Java Spring Boot 3 接入指南**：[docs/xcad_vue_java_integration_guide.md](docs/xcad_vue_java_integration_guide.md)
 - **工作区开发与验证完成定义（DoD）**：[AGENTS.md](AGENTS.md)
 - **原创知识产权与开源合规准则**：[.agents/rules/clean_room_guides.md](.agents/rules/clean_room_guides.md)
+
+## 版权与第三方商标声明
+
+- **版权声明**：本软件受专有版权保护，保留一切权利，详见根目录 [LICENSE](LICENSE)。
+- **第三方商标指称性声明**：本文档及软件中提及的 `AutoCAD`、`DWG`、`DXF`、`Windows`、`macOS`、`Linux`、`Docker`、`Nginx`、`Keycloak`、银河麒麟（`Kylin`）、统信（`UOS`）、`openEuler` 等名称或标识，均为其各自权利人的注册商标或商标，仅用于客观说明文件格式兼容性与运行环境适配（指称性合理使用），不代表与相关商标权人存在任何从属、赞助或官方背书关系。

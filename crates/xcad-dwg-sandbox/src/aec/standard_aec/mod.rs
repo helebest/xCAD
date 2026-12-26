@@ -1,4 +1,4 @@
-//! Standard non-obfuscated ODA parametric AEC/MEP engine (full 54-class coverage:
+//! Standard non-obfuscated DWG parametric AEC/MEP engine (full 54-class coverage:
 //! Core 20 + G1 15 + G2 12 + G3 7 + 3-stream zero-remainder telemetry).
 
 #![forbid(unsafe_code)]
@@ -12,9 +12,9 @@ pub mod ext_g2_derived;
 pub mod ext_g3_shells;
 
 pub use base::{
-    StandardArchObjectBase, StandardColumnBase, StandardComposeStairBase, StandardCurve2d,
-    StandardCurveVertex, StandardDecodeOutcome, StandardEntityBase, StandardOdaBitWriter,
-    StandardOdaReader, StandardOpeningBase, StandardPipeBase, StandardPipeConnector,
+    StandardAecBitWriter, StandardAecReader, StandardArchObjectBase, StandardColumnBase,
+    StandardComposeStairBase, StandardCurve2d, StandardCurveVertex, StandardDecodeOutcome,
+    StandardEntityBase, StandardOpeningBase, StandardPipeBase, StandardPipeConnector,
     StandardPipeEntityBase, StandardPipeEquipmentBase, StandardPipeFlangeBase,
     StandardPipeNodeBase, StandardPipeSysBase, StandardPropValue, StandardPropertyMap,
     StandardReaderSnapshot, StandardStairBase, StandardStreamRemainders, StandardSymbBase,
@@ -31,7 +31,7 @@ use crate::aec::bitstream::AecError;
 use crate::aec::class_registry::StandardAecClassKind;
 use crate::ir::{CadCustomEntity, CadDocument, CadEntityCommon};
 
-/// Unified dispatch output from [`StandardOdaEngine::decode`], paired with 3-stream remainder
+/// Unified dispatch output from [`StandardAecEngine::decode`], paired with 3-stream remainder
 /// telemetry for verification and corpus auditing.
 #[derive(Clone, Debug)]
 pub enum StandardEngineItem {
@@ -47,10 +47,10 @@ pub struct StandardEngineDecodeResult {
 }
 
 /// Stateless parametric decoder dispatcher for registered [`StandardAecClassKind`] entities.
-pub struct StandardOdaEngine;
+pub struct StandardAecEngine;
 
-impl StandardOdaEngine {
-    /// Decodes a single [`CadCustomEntity`] of class `kind` from its non-obfuscated standard ODA
+impl StandardAecEngine {
+    /// Decodes a single [`CadCustomEntity`] of class `kind` from its non-obfuscated standard AEC
     /// bitstream, returning the parsed domain item along with 3-stream remainder counters.
     pub fn decode(
         kind: StandardAecClassKind,
@@ -66,7 +66,7 @@ impl StandardOdaEngine {
                 remainders: StandardStreamRemainders::default(),
             });
         }
-        let mut r = StandardOdaReader::from_custom_entity(custom, &doc.header.codepage);
+        let mut r = StandardAecReader::from_custom_entity(custom, &doc.header.codepage);
         let item = match kind {
             // Core 13 Architectural classes
             StandardAecClassKind::Arrow => {
@@ -312,7 +312,7 @@ mod tests {
         out
     }
 
-    fn write_column_base(w: &mut StandardOdaBitWriter, mat_name: &str) {
+    fn write_column_base(w: &mut StandardAecBitWriter, mat_name: &str) {
         w.write_entity_base(1, None, 100.0, 0.0);
         w.write_rc(3); // ver = 3 (includes mat_name1, mat_name2)
         w.write_bd(3000.0);
@@ -326,7 +326,7 @@ mod tests {
         w.write_t("");
     }
 
-    fn write_wall_base(w: &mut StandardOdaBitWriter, left_w: f64, right_w: f64) {
+    fn write_wall_base(w: &mut StandardAecBitWriter, left_w: f64, right_w: f64) {
         write_column_base(w, "CONCRETE");
         w.write_rc(0); // wb_ver = 0
         w.write_bl(0); // wall_type
@@ -339,7 +339,7 @@ mod tests {
         w.write_id_array(&[]);
     }
 
-    fn write_duct_base(w: &mut StandardOdaBitWriter, width: f64, height: f64) {
+    fn write_duct_base(w: &mut StandardAecBitWriter, width: f64, height: f64) {
         w.write_rc(0);
         w.write_bl(0);
         w.write_bd(width);
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn property_map_decodes_all_value_types_and_enforces_depth_limit() {
-        let mut w = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w = StandardAecBitWriter::new(33, "ANSI_1252");
         w.write_sbl(12);
         w.write_t("k_bool");
         w.write_sbs(0);
@@ -408,7 +408,7 @@ mod tests {
         w.write_rl(0xDEAD_BEEF);
 
         let custom = w.finish("PROP_TEST", Vec::new());
-        let mut r = StandardOdaReader::from_custom_entity(&custom, "ANSI_1252");
+        let mut r = StandardAecReader::from_custom_entity(&custom, "ANSI_1252");
         let pm = StandardPropertyMap::read(&mut r).expect("PropertyMap must decode");
         assert!(r.remainders().is_zero_bit_remainder());
         assert_eq!(r.remainders().handles_left, 0);
@@ -422,7 +422,7 @@ mod tests {
         );
 
         // Depth > MAX_PROP_DEPTH must fail cleanly with RecursionLimit.
-        let mut deep = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut deep = StandardAecBitWriter::new(33, "ANSI_1252");
         for _ in 0..10 {
             deep.write_sbl(1);
             deep.write_t("n");
@@ -430,7 +430,7 @@ mod tests {
         }
         deep.write_sbl(0);
         let deep_custom = deep.finish("DEEP", Vec::new());
-        let mut dr = StandardOdaReader::from_custom_entity(&deep_custom, "ANSI_1252");
+        let mut dr = StandardAecReader::from_custom_entity(&deep_custom, "ANSI_1252");
         assert_eq!(
             StandardPropertyMap::read(&mut dr),
             Err(AecError::RecursionLimit)
@@ -443,7 +443,7 @@ mod tests {
         let common = CadEntityCommon::default();
 
         // 1. Arrow (non-empty + 0-vertex EmptyBySpec guard)
-        let mut w_arrow_empty = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_arrow_empty = StandardAecBitWriter::new(33, "ANSI_1252");
         w_arrow_empty.write_symb_base(100.0, 0);
         w_arrow_empty.write_rc(0);
         w_arrow_empty.write_t("");
@@ -455,7 +455,7 @@ mod tests {
         w_arrow_empty.write_rc(0);
         w_arrow_empty.write_rc(0);
         w_arrow_empty.write_bd(0.3);
-        let res_empty_arrow = StandardOdaEngine::decode(
+        let res_empty_arrow = StandardAecEngine::decode(
             StandardAecClassKind::Arrow,
             &w_arrow_empty.finish(
                 StandardAecClassKind::Arrow.canonical_std_dxf_name(),
@@ -473,7 +473,7 @@ mod tests {
             ))
         ));
 
-        let mut w_arrow = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_arrow = StandardAecBitWriter::new(33, "ANSI_1252");
         w_arrow.write_symb_base(100.0, 0);
         w_arrow.write_rc(0);
         w_arrow.write_t("UP");
@@ -485,7 +485,7 @@ mod tests {
         w_arrow.write_rc(0);
         w_arrow.write_rc(0);
         w_arrow.write_bd(0.3);
-        let res_arrow = StandardOdaEngine::decode(
+        let res_arrow = StandardAecEngine::decode(
             StandardAecClassKind::Arrow,
             &w_arrow.finish(
                 StandardAecClassKind::Arrow.canonical_std_dxf_name(),
@@ -503,7 +503,7 @@ mod tests {
         ));
 
         // 2. Wall (R2018 with has_string_stream = true via CONCRETE material)
-        let mut w_wall = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_wall = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_wall, 120.0, 120.0);
         w_wall.write_rc(0);
         w_wall.write_3bd([0.0, 0.0, 0.0]);
@@ -511,7 +511,7 @@ mod tests {
         w_wall.write_bd(0.0);
         let mut wall_common = common.clone();
         wall_common.handle = 0x101;
-        let res_wall = StandardOdaEngine::decode(
+        let res_wall = StandardAecEngine::decode(
             StandardAecClassKind::Wall,
             &w_wall.finish(
                 StandardAecClassKind::Wall.canonical_std_dxf_name(),
@@ -524,7 +524,7 @@ mod tests {
         assert!(res_wall.remainders.is_zero_bit_remainder());
 
         // 3. Opening (clips hosted wall 0x101)
-        let mut w_op = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_op = StandardAecBitWriter::new(33, "ANSI_1252");
         w_op.write_entity_base(0, None, 100.0, 0.0);
         w_op.write_rc(0);
         w_op.write_bl(0);
@@ -556,7 +556,7 @@ mod tests {
         w_op.write_bd(0.0);
         w_op.write_src(0);
         w_op.write_bd(0.0);
-        let res_op = StandardOdaEngine::decode(
+        let res_op = StandardAecEngine::decode(
             StandardAecClassKind::Opening,
             &w_op.finish(
                 StandardAecClassKind::Opening.canonical_std_dxf_name(),
@@ -580,7 +580,7 @@ mod tests {
         }
 
         // 4. Column (has_string_stream == false in R2018 when ver == 0!)
-        let mut w_col = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_col = StandardAecBitWriter::new(33, "ANSI_1252");
         w_col.write_entity_base(0, None, 100.0, 0.0);
         w_col.write_rc(0); // ColumnBase ver = 0 -> NO strings!
         w_col.write_bd(3000.0);
@@ -610,7 +610,7 @@ mod tests {
         );
         assert!(!col_custom.has_string_stream);
         let res_col =
-            StandardOdaEngine::decode(StandardAecClassKind::Column, &col_custom, &common, &doc)
+            StandardAecEngine::decode(StandardAecClassKind::Column, &col_custom, &common, &doc)
                 .unwrap();
         assert!(res_col.remainders.is_zero_bit_remainder());
         assert!(matches!(
@@ -620,7 +620,7 @@ mod tests {
         ));
 
         // 5. AxisLabel
-        let mut w_ax = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ax = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ax.write_symb_base(100.0, 0);
         w_ax.write_rc(0);
         w_ax.write_curve2d(false, &[([0.0, 0.0, 0.0], 0.0), ([0.0, 5000.0, 0.0], 0.0)]);
@@ -638,7 +638,7 @@ mod tests {
         w_ax.write_bd(2.0);
         w_ax.write_bd(4.0);
         w_ax.write_b(false);
-        let res_ax = StandardOdaEngine::decode(
+        let res_ax = StandardAecEngine::decode(
             StandardAecClassKind::AxisLabel,
             &w_ax.finish(
                 StandardAecClassKind::AxisLabel.canonical_std_dxf_name(),
@@ -651,7 +651,7 @@ mod tests {
         assert!(res_ax.remainders.is_zero_bit_remainder());
 
         // 6. SymbElevation
-        let mut w_el = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_el = StandardAecBitWriter::new(33, "ANSI_1252");
         w_el.write_symb_base(100.0, 0);
         w_el.write_rc(0);
         w_el.write_rc(0);
@@ -665,7 +665,7 @@ mod tests {
         w_el.write_rc(0);
         w_el.write_t("");
         w_el.write_3bd([0.0, 0.0, 0.0]);
-        let res_el = StandardOdaEngine::decode(
+        let res_el = StandardAecEngine::decode(
             StandardAecClassKind::SymbElevation,
             &w_el.finish(
                 StandardAecClassKind::SymbElevation.canonical_std_dxf_name(),
@@ -678,7 +678,7 @@ mod tests {
         assert!(res_el.remainders.is_zero_bit_remainder());
 
         // 7. Text (with ^U/^D super/subscript)
-        let mut w_txt = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_txt = StandardAecBitWriter::new(33, "ANSI_1252");
         w_txt.write_entity_base(0, None, 100.0, 0.0);
         w_txt.write_rc(0);
         w_txt.write_t("H^U2^UO^D1^D");
@@ -690,7 +690,7 @@ mod tests {
         w_txt.write_3bd([100.0, 100.0, 0.0]);
         w_txt.write_3bd([0.0, 0.0, 0.0]);
         w_txt.write_h(0);
-        let res_txt = StandardOdaEngine::decode(
+        let res_txt = StandardAecEngine::decode(
             StandardAecClassKind::Text,
             &w_txt.finish(
                 StandardAecClassKind::Text.canonical_std_dxf_name(),
@@ -703,7 +703,7 @@ mod tests {
         assert!(res_txt.remainders.is_zero_bit_remainder());
 
         // 8. MText (exact line_gap_mm)
-        let mut w_mt = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_mt = StandardAecBitWriter::new(33, "ANSI_1252");
         w_mt.write_entity_base(0, None, 100.0, 0.0);
         w_mt.write_rc(0);
         w_mt.write_t("Line1\\PLine2");
@@ -720,7 +720,7 @@ mod tests {
         w_mt.write_bd(2.0);
         w_mt.write_rc(0);
         w_mt.write_t("");
-        let res_mt = StandardOdaEngine::decode(
+        let res_mt = StandardAecEngine::decode(
             StandardAecClassKind::MText,
             &w_mt.finish(
                 StandardAecClassKind::MText.canonical_std_dxf_name(),
@@ -740,7 +740,7 @@ mod tests {
         ));
 
         // 9. MultiLeader
-        let mut w_ml = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ml = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ml.write_symb_base(100.0, 0);
         w_ml.write_rc(1);
         w_ml.write_3bd([2000.0, 2000.0, 0.0]);
@@ -758,7 +758,7 @@ mod tests {
         w_ml.write_b(false);
         w_ml.write_bd(0.0);
         w_ml.write_bd(0.0);
-        let res_ml = StandardOdaEngine::decode(
+        let res_ml = StandardAecEngine::decode(
             StandardAecClassKind::MultiLeader,
             &w_ml.finish(
                 StandardAecClassKind::MultiLeader.canonical_std_dxf_name(),
@@ -771,7 +771,7 @@ mod tests {
         assert!(res_ml.remainders.is_zero_bit_remainder());
 
         // 10. Dimension
-        let mut w_dim = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_dim = StandardAecBitWriter::new(33, "ANSI_1252");
         w_dim.write_entity_base(0, None, 100.0, 0.0);
         w_dim.write_rc(0);
         w_dim.write_3bd([0.0, 0.0, 0.0]);
@@ -790,7 +790,7 @@ mod tests {
         w_dim.write_sbl(1);
         w_dim.write_bs(0);
         w_dim.write_t("3600_OVR");
-        let res_dim = StandardOdaEngine::decode(
+        let res_dim = StandardAecEngine::decode(
             StandardAecClassKind::Dimension,
             &w_dim.finish(
                 StandardAecClassKind::Dimension.canonical_std_dxf_name(),
@@ -803,7 +803,7 @@ mod tests {
         assert!(res_dim.remainders.is_zero_bit_remainder());
 
         // 11. Sheet (v=1 with grow_dir=1 bottom-up)
-        let mut w_sh = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_sh = StandardAecBitWriter::new(33, "ANSI_1252");
         w_sh.write_entity_base(0, None, 100.0, 0.0);
         w_sh.write_rc(1); // v=1 -> trailing extra_u32
         w_sh.write_rc(1);
@@ -857,7 +857,7 @@ mod tests {
             w_sh.write_t(cell_txt);
         }
         w_sh.write_bl(1); // grow_dir = bottom-up
-        let res_sh = StandardOdaEngine::decode(
+        let res_sh = StandardAecEngine::decode(
             StandardAecClassKind::Sheet,
             &w_sh.finish(
                 StandardAecClassKind::Sheet.canonical_std_dxf_name(),
@@ -870,7 +870,7 @@ mod tests {
         assert!(res_sh.remainders.is_zero_bit_remainder());
 
         // 12. Space (polymorphic ver=2 + shoelace area in m^2)
-        let mut w_sp = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_sp = StandardAecBitWriter::new(33, "ANSI_1252");
         w_sp.write_entity_base(2, Some(0), 100.0, 0.0);
         w_sp.write_rc(0);
         w_sp.write_3bd([2000.0, 1500.0, 0.0]);
@@ -902,7 +902,7 @@ mod tests {
         w_sp.write_rc(0);
         w_sp.write_t("");
         w_sp.write_bs(0);
-        let res_sp = StandardOdaEngine::decode(
+        let res_sp = StandardAecEngine::decode(
             StandardAecClassKind::Space,
             &w_sp.finish(
                 StandardAecClassKind::Space.canonical_std_dxf_name(),
@@ -926,7 +926,7 @@ mod tests {
         }
 
         // 13. DrawingName
-        let mut w_dn = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_dn = StandardAecBitWriter::new(33, "ANSI_1252");
         w_dn.write_symb_base(100.0, 0);
         w_dn.write_rc(0);
         w_dn.write_3bd([5000.0, 500.0, 0.0]);
@@ -938,7 +938,7 @@ mod tests {
         w_dn.write_b(true);
         w_dn.write_rc(1);
         w_dn.write_h(0);
-        let res_dn = StandardOdaEngine::decode(
+        let res_dn = StandardAecEngine::decode(
             StandardAecClassKind::DrawingName,
             &w_dn.finish(
                 StandardAecClassKind::DrawingName.canonical_std_dxf_name(),
@@ -957,7 +957,7 @@ mod tests {
         let common = CadEntityCommon::default();
 
         // 14. PlumbingFitting (with vertical riser branch)
-        let mut w_pf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pf = StandardAecBitWriter::new(33, "ANSI_1252");
         w_pf.write_pipe_node_base(3, 100.0, [1000.0, 1000.0, 0.0]);
         w_pf.write_rc(1);
         w_pf.write_bd(0.0);
@@ -981,7 +981,7 @@ mod tests {
         w_pf.write_t("J");
         w_pf.write_h(0);
         w_pf.write_b(false);
-        let res_pf = StandardOdaEngine::decode(
+        let res_pf = StandardAecEngine::decode(
             StandardAecClassKind::PlumbingFitting,
             &w_pf.finish(
                 StandardAecClassKind::PlumbingFitting.canonical_std_dxf_name(),
@@ -995,7 +995,7 @@ mod tests {
 
         // 15. PlumbingPipe (imp=0 horizontal, imp=1 riser circle, imp=2 270-deg arc)
         for imp in [0, 1, 2] {
-            let mut w_pp = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_pp = StandardAecBitWriter::new(33, "ANSI_1252");
             w_pp.write_pipe_base(imp, 100.0, [0.0, 0.0, 1.0]);
             w_pp.write_rc(0);
             w_pp.write_t("J");
@@ -1034,7 +1034,7 @@ mod tests {
                     w_pp.write_src(0);
                 }
             }
-            let res_pp = StandardOdaEngine::decode(
+            let res_pp = StandardAecEngine::decode(
                 StandardAecClassKind::PlumbingPipe,
                 &w_pp.finish(
                     StandardAecClassKind::PlumbingPipe.canonical_std_dxf_name(),
@@ -1052,7 +1052,7 @@ mod tests {
 
         // 16. HvacDuct (imp=0 straight, imp=1 GB/T 50114 riser, imp=2 multi-seg)
         for imp in [0, 1, 2] {
-            let mut w_hd = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_hd = StandardAecBitWriter::new(33, "ANSI_1252");
             w_hd.write_pipe_base(imp, 100.0, [1.0, 0.0, 0.0]);
             write_duct_base(&mut w_hd, 800.0, 500.0);
             match imp {
@@ -1080,7 +1080,7 @@ mod tests {
                     );
                 }
             }
-            let res_hd = StandardOdaEngine::decode(
+            let res_hd = StandardAecEngine::decode(
                 StandardAecClassKind::HvacDuct,
                 &w_hd.finish(
                     StandardAecClassKind::HvacDuct.canonical_std_dxf_name(),
@@ -1098,7 +1098,7 @@ mod tests {
 
         // 17. HvacDuctFitting (normal + zero-size degenerate Unhandled guard)
         let build_df = |center: [f64; 3], w: f64, h: f64, arm: f64| {
-            let mut w_df = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_df = StandardAecBitWriter::new(33, "ANSI_1252");
             w_df.write_pipe_node_base(0, 100.0, center);
             w_df.write_rc(0);
             w_df.write_t("SA");
@@ -1131,7 +1131,7 @@ mod tests {
                 Vec::new(),
             )
         };
-        let res_df_ok = StandardOdaEngine::decode(
+        let res_df_ok = StandardAecEngine::decode(
             StandardAecClassKind::HvacDuctFitting,
             &build_df([3000.0, 3000.0, 0.0], 600.0, 400.0, 300.0),
             &common,
@@ -1145,7 +1145,7 @@ mod tests {
                 _
             )))
         ));
-        let res_df_zero = StandardOdaEngine::decode(
+        let res_df_zero = StandardAecEngine::decode(
             StandardAecClassKind::HvacDuctFitting,
             &build_df([0.0, 0.0, 0.0], 0.0, 0.0, 0.0),
             &common,
@@ -1159,7 +1159,7 @@ mod tests {
         ));
 
         // 18. HvacDuctFlange (vertical concentric + horizontal bar)
-        let mut w_fl = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_fl = StandardAecBitWriter::new(33, "ANSI_1252");
         w_fl.write_pipe_sys_base(0, 100.0, [1.0, 0.0, 0.0]);
         w_fl.write_rc(0);
         w_fl.write_rc(0);
@@ -1176,7 +1176,7 @@ mod tests {
         w_fl.write_bd(500.0);
         w_fl.write_t("FL");
         w_fl.write_bl(0);
-        let res_fl = StandardOdaEngine::decode(
+        let res_fl = StandardAecEngine::decode(
             StandardAecClassKind::HvacDuctFlange,
             &w_fl.finish(
                 StandardAecClassKind::HvacDuctFlange.canonical_std_dxf_name(),
@@ -1189,7 +1189,7 @@ mod tests {
         assert!(res_fl.remainders.is_zero_bit_remainder());
 
         // 19. HvacPipeFitting (imp == 8 VRF branch equilateral triangle + 2 stubs)
-        let mut w_vrf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_vrf = StandardAecBitWriter::new(33, "ANSI_1252");
         w_vrf.write_pipe_node_base(8, 100.0, [5000.0, 5000.0, 0.0]);
         w_vrf.write_rc(0);
         w_vrf.write_t("VRF");
@@ -1222,7 +1222,7 @@ mod tests {
         w_vrf.write_b(false);
         w_vrf.write_bl(0);
         w_vrf.write_bd(0.0);
-        let res_vrf = StandardOdaEngine::decode(
+        let res_vrf = StandardAecEngine::decode(
             StandardAecClassKind::HvacPipeFitting,
             &w_vrf.finish(
                 StandardAecClassKind::HvacPipeFitting.canonical_std_dxf_name(),
@@ -1240,7 +1240,7 @@ mod tests {
         ));
 
         // 20. HvacLabel (imp=0 duct callout)
-        let mut w_hl = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_hl = StandardAecBitWriter::new(33, "ANSI_1252");
         w_hl.write_entity_base(2, Some(0), 100.0, 0.0);
         w_hl.write_rc(0);
         w_hl.write_bl(1);
@@ -1274,7 +1274,7 @@ mod tests {
         w_hl.write_bl(0);
         w_hl.write_bd(0.0);
         w_hl.write_b(false);
-        let res_hl = StandardOdaEngine::decode(
+        let res_hl = StandardAecEngine::decode(
             StandardAecClassKind::HvacLabel,
             &w_hl.finish(
                 StandardAecClassKind::HvacLabel.canonical_std_dxf_name(),
@@ -1289,7 +1289,7 @@ mod tests {
 
     #[test]
     fn hybrid_gate_routes_drawable_proxy_vs_selection_marker_shell_and_force_parametric() {
-        let mut w_wall = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_wall = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_wall, 120.0, 120.0);
         w_wall.write_rc(0);
         w_wall.write_3bd([0.0, 0.0, 0.0]);
@@ -1356,14 +1356,14 @@ mod tests {
     #[test]
     fn symb_effective_scale_handles_relative_multiplier_and_absolute_scale() {
         let eval_scale = |ent_scale: f64, sym_scale: f64| -> f64 {
-            let mut w = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w = StandardAecBitWriter::new(33, "ANSI_1252");
             w.write_entity_base(1, None, ent_scale, 0.0);
             w.write_rc(0);
             w.write_bs(0);
             w.write_bd(sym_scale);
             w.write_h(0);
             let custom = w.finish("SYMB_TEST", Vec::new());
-            let mut r = StandardOdaReader::from_custom_entity(&custom, "ANSI_1252");
+            let mut r = StandardAecReader::from_custom_entity(&custom, "ANSI_1252");
             let sb = StandardSymbBase::read(&mut r).unwrap();
             assert!(r.remainders().is_zero_bit_remainder());
             sb.effective_scale()
@@ -1484,7 +1484,7 @@ mod tests {
         let common = CadEntityCommon::default();
 
         // 21. BlockInsert (uses raw scale_3d, never multiplied by EntityBase.scale; 0 handles -> EmptyBySpec)
-        let mut w_bi = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_bi = StandardAecBitWriter::new(33, "ANSI_1252");
         w_bi.write_entity_base(0, None, 100.0, 0.0);
         w_bi.write_rc(0);
         w_bi.write_bl(0);
@@ -1494,7 +1494,7 @@ mod tests {
         w_bi.write_3bd([2.0, 3.0, 1.0]);
         w_bi.write_bd(0.5);
         w_bi.write_3bd([0.0, 0.0, 1.0]);
-        let r_bi = StandardOdaEngine::decode(
+        let r_bi = StandardAecEngine::decode(
             StandardAecClassKind::BlockInsert,
             &w_bi.finish(
                 StandardAecClassKind::BlockInsert.canonical_std_dxf_name(),
@@ -1511,7 +1511,7 @@ mod tests {
                 if matches!(v[0].kind, CadEntityKind::Insert { scale, .. } if scale == [2.0, 3.0, 1.0])
         ));
 
-        let mut w_bi_empty = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_bi_empty = StandardAecBitWriter::new(33, "ANSI_1252");
         w_bi_empty.write_entity_base(0, None, 100.0, 0.0);
         w_bi_empty.write_rc(0);
         w_bi_empty.write_bl(0);
@@ -1521,7 +1521,7 @@ mod tests {
         w_bi_empty.write_3bd([1.0, 1.0, 1.0]);
         w_bi_empty.write_bd(0.0);
         w_bi_empty.write_3bd([0.0, 0.0, 1.0]);
-        let r_bi_e = StandardOdaEngine::decode(
+        let r_bi_e = StandardAecEngine::decode(
             StandardAecClassKind::BlockInsert,
             &w_bi_empty.finish(
                 StandardAecClassKind::BlockInsert.canonical_std_dxf_name(),
@@ -1540,7 +1540,7 @@ mod tests {
         ));
 
         // 22. DrawingIndex
-        let mut w_di = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_di = StandardAecBitWriter::new(33, "ANSI_1252");
         w_di.write_symb_base(100.0, 0);
         w_di.write_rc(2);
         w_di.write_3bd([1000.0, 1000.0, 0.0]);
@@ -1557,7 +1557,7 @@ mod tests {
         w_di.write_rc(0);
         w_di.write_b(true);
         w_di.write_3bd([1800.0, 1000.0, 0.0]);
-        let r_di = StandardOdaEngine::decode(
+        let r_di = StandardAecEngine::decode(
             StandardAecClassKind::DrawingIndex,
             &w_di.finish(
                 StandardAecClassKind::DrawingIndex.canonical_std_dxf_name(),
@@ -1571,7 +1571,7 @@ mod tests {
 
         // 23. RectStair (both floor_pos=0 and floor_pos=1 with 0x400 label gate)
         for floor_pos in [0u8, 1u8] {
-            let mut w_rs = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_rs = StandardAecBitWriter::new(33, "ANSI_1252");
             w_rs.write_entity_base(0, None, 100.0, 0.0);
             w_rs.write_rc(1); // ComposeStairBase c_ver = 1
             w_rs.write_bl(0x400);
@@ -1604,7 +1604,7 @@ mod tests {
             for _ in 0..6 {
                 w_rs.write_bd(0.0);
             }
-            let r_rs = StandardOdaEngine::decode(
+            let r_rs = StandardAecEngine::decode(
                 StandardAecClassKind::RectStair,
                 &w_rs.finish(
                     StandardAecClassKind::RectStair.canonical_std_dxf_name(),
@@ -1618,7 +1618,7 @@ mod tests {
         }
 
         // 24. CutLine
-        let mut w_cl = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_cl = StandardAecBitWriter::new(33, "ANSI_1252");
         w_cl.write_entity_base(0, None, 100.0, 0.0);
         w_cl.write_rc(1);
         w_cl.write_curve2d(false, &[([0.0, 0.0, 0.0], 0.0), ([3000.0, 0.0, 0.0], 0.0)]);
@@ -1629,7 +1629,7 @@ mod tests {
         w_cl.write_b(false);
         w_cl.write_src(2);
         w_cl.write_bd(1.0);
-        let r_cl = StandardOdaEngine::decode(
+        let r_cl = StandardAecEngine::decode(
             StandardAecClassKind::CutLine,
             &w_cl.finish(
                 StandardAecClassKind::CutLine.canonical_std_dxf_name(),
@@ -1642,7 +1642,7 @@ mod tests {
         assert!(r_cl.remainders.is_zero_bit_remainder());
 
         // 25. IndexPointer
-        let mut w_ip = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ip = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ip.write_symb_base(100.0, 0);
         w_ip.write_rc(0);
         w_ip.write_rc(0);
@@ -1659,7 +1659,7 @@ mod tests {
         w_ip.write_rc(1);
         w_ip.write_t("1");
         w_ip.write_t("A");
-        let r_ip = StandardOdaEngine::decode(
+        let r_ip = StandardAecEngine::decode(
             StandardAecClassKind::IndexPointer,
             &w_ip.finish(
                 StandardAecClassKind::IndexPointer.canonical_std_dxf_name(),
@@ -1672,7 +1672,7 @@ mod tests {
         assert!(r_ip.remainders.is_zero_bit_remainder());
 
         // 26. LineStair
-        let mut w_ls = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ls = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ls.write_entity_base(0, None, 100.0, 0.0);
         w_ls.write_rc(0);
         w_ls.write_bs(10);
@@ -1692,7 +1692,7 @@ mod tests {
         w_ls.write_3bd([0.0, 0.0, 0.0]);
         w_ls.write_bd(0.0);
         w_ls.write_bd(0.0);
-        let r_ls = StandardOdaEngine::decode(
+        let r_ls = StandardAecEngine::decode(
             StandardAecClassKind::LineStair,
             &w_ls.finish(
                 StandardAecClassKind::LineStair.canonical_std_dxf_name(),
@@ -1705,7 +1705,7 @@ mod tests {
         assert!(r_ls.remainders.is_zero_bit_remainder());
 
         // 27. SectionMark
-        let mut w_sm = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_sm = StandardAecBitWriter::new(33, "ANSI_1252");
         w_sm.write_symb_base(100.0, 0);
         w_sm.write_rc(1);
         w_sm.write_bd(std::f64::consts::FRAC_PI_2);
@@ -1721,7 +1721,7 @@ mod tests {
         w_sm.write_3bd([0.0, 0.0, 0.0]);
         w_sm.write_3bd([0.0, 0.0, 0.0]);
         w_sm.write_h(0);
-        let r_sm = StandardOdaEngine::decode(
+        let r_sm = StandardAecEngine::decode(
             StandardAecClassKind::SectionMark,
             &w_sm.finish(
                 StandardAecClassKind::SectionMark.canonical_std_dxf_name(),
@@ -1734,7 +1734,7 @@ mod tests {
         assert!(r_sm.remainders.is_zero_bit_remainder());
 
         // 28. PromptSymbol
-        let mut w_ps = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ps = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ps.write_symb_base(100.0, 0);
         w_ps.write_rc(1);
         w_ps.write_bd(8.0);
@@ -1744,7 +1744,7 @@ mod tests {
         w_ps.write_rc(0);
         w_ps.write_3bd([500.0, 500.0, 0.0]);
         w_ps.write_bl(1);
-        let r_ps = StandardOdaEngine::decode(
+        let r_ps = StandardAecEngine::decode(
             StandardAecClassKind::PromptSymbol,
             &w_ps.finish(
                 StandardAecClassKind::PromptSymbol.canonical_std_dxf_name(),
@@ -1757,7 +1757,7 @@ mod tests {
         assert!(r_ps.remainders.is_zero_bit_remainder());
 
         // 29. NorthThumb
-        let mut w_nt = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_nt = StandardAecBitWriter::new(33, "ANSI_1252");
         w_nt.write_symb_base(100.0, 0);
         w_nt.write_rc(1);
         w_nt.write_3bd([1000.0, 1000.0, 0.0]);
@@ -1766,7 +1766,7 @@ mod tests {
         w_nt.write_bd(14.0);
         w_nt.write_bd(std::f64::consts::FRAC_PI_2);
         w_nt.write_t("N");
-        let r_nt = StandardOdaEngine::decode(
+        let r_nt = StandardAecEngine::decode(
             StandardAecClassKind::NorthThumb,
             &w_nt.finish(
                 StandardAecClassKind::NorthThumb.canonical_std_dxf_name(),
@@ -1780,7 +1780,7 @@ mod tests {
 
         // 30. HvacDuctValve (block mode + parametric fallback)
         for h_body in [0x9001u64, 0u64] {
-            let mut w_dv = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_dv = StandardAecBitWriter::new(33, "ANSI_1252");
             w_dv.write_pipe_node_base(0, 100.0, [2000.0, 2000.0, 0.0]);
             w_dv.write_rc(5);
             w_dv.write_bd(800.0);
@@ -1800,7 +1800,7 @@ mod tests {
             w_dv.write_3bd([0.0, 500.0, 0.0]);
             w_dv.write_bd(3.5);
             w_dv.write_h(0);
-            let r_dv = StandardOdaEngine::decode(
+            let r_dv = StandardAecEngine::decode(
                 StandardAecClassKind::HvacDuctValve,
                 &w_dv.finish(
                     StandardAecClassKind::HvacDuctValve.canonical_std_dxf_name(),
@@ -1814,7 +1814,7 @@ mod tests {
         }
 
         // 31. HvacTerminal
-        let mut w_ht = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ht = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ht.write_pipe_node_base(0, 100.0, [3000.0, 3000.0, 0.0]);
         w_ht.write_rc(4);
         w_ht.write_sbl(0);
@@ -1840,7 +1840,7 @@ mod tests {
         w_ht.write_bd(3.0);
         w_ht.write_h(0);
         w_ht.write_3bd([0.0, 0.0, 0.0]);
-        let r_ht = StandardOdaEngine::decode(
+        let r_ht = StandardAecEngine::decode(
             StandardAecClassKind::HvacTerminal,
             &w_ht.finish(
                 StandardAecClassKind::HvacTerminal.canonical_std_dxf_name(),
@@ -1854,7 +1854,7 @@ mod tests {
 
         // 32. HvacWaterEquipment (all imp_type_id 0..=9 subtype tails!)
         for imp in 0..=9 {
-            let mut w_we = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_we = StandardAecBitWriter::new(33, "ANSI_1252");
             w_we.write_pipe_entity_base(imp, 100.0, [0.0, 0.0, 1.0]);
             w_we.write_rc(0);
             w_we.write_3bd([4000.0, 4000.0, 0.0]);
@@ -1932,7 +1932,7 @@ mod tests {
                     w_we.write_bd(0.0);
                 }
             }
-            let r_we = StandardOdaEngine::decode(
+            let r_we = StandardAecEngine::decode(
                 StandardAecClassKind::HvacWaterEquipment,
                 &w_we.finish(
                     StandardAecClassKind::HvacWaterEquipment.canonical_std_dxf_name(),
@@ -1949,7 +1949,7 @@ mod tests {
         }
 
         // 33. PlumbingEquipment
-        let mut w_pe = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pe = StandardAecBitWriter::new(33, "ANSI_1252");
         w_pe.write_pipe_entity_base(0, 100.0, [0.0, 0.0, 1.0]);
         w_pe.write_rc(0);
         w_pe.write_3bd([1500.0, 1500.0, 0.0]);
@@ -1968,7 +1968,7 @@ mod tests {
             w_pe.write_bd(0.0);
         }
         w_pe.write_src(0);
-        let r_pe = StandardOdaEngine::decode(
+        let r_pe = StandardAecEngine::decode(
             StandardAecClassKind::PlumbingEquipment,
             &w_pe.finish(
                 StandardAecClassKind::PlumbingEquipment.canonical_std_dxf_name(),
@@ -1981,7 +1981,7 @@ mod tests {
         assert!(r_pe.remainders.is_zero_bit_remainder());
 
         // 34. PlumbingValve
-        let mut w_pv = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pv = StandardAecBitWriter::new(33, "ANSI_1252");
         w_pv.write_pipe_node_base(0, 100.0, [2500.0, 2500.0, 0.0]);
         w_pv.write_rc(1);
         w_pv.write_t("GV");
@@ -2000,7 +2000,7 @@ mod tests {
         w_pv.write_h(0);
         w_pv.write_h(0);
         w_pv.write_3bd([1.0, 0.0, 0.0]);
-        let r_pv = StandardOdaEngine::decode(
+        let r_pv = StandardAecEngine::decode(
             StandardAecClassKind::PlumbingValve,
             &w_pv.finish(
                 StandardAecClassKind::PlumbingValve.canonical_std_dxf_name(),
@@ -2013,7 +2013,7 @@ mod tests {
         assert!(r_pv.remainders.is_zero_bit_remainder());
 
         // 35. HvacAxialFan
-        let mut w_af = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_af = StandardAecBitWriter::new(33, "ANSI_1252");
         w_af.write_pipe_node_base(0, 100.0, [3500.0, 3500.0, 0.0]);
         w_af.write_rc(1);
         w_af.write_h(0x9001);
@@ -2047,7 +2047,7 @@ mod tests {
         w_af.write_h(0);
         w_af.write_bd(0.0);
         w_af.write_sbl(0);
-        let r_af = StandardOdaEngine::decode(
+        let r_af = StandardAecEngine::decode(
             StandardAecClassKind::HvacAxialFan,
             &w_af.finish(
                 StandardAecClassKind::HvacAxialFan.canonical_std_dxf_name(),
@@ -2080,14 +2080,14 @@ mod tests {
         let common = CadEntityCommon::default();
 
         // 36. CircleWall (+ polar Opening cutout test)
-        let mut w_cw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_cw = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_cw, 120.0, 120.0);
         w_cw.write_rc(0);
         w_cw.write_3bd([2000.0, 2000.0, 0.0]);
         w_cw.write_bd(1500.0);
         let mut cw_common = common.clone();
         cw_common.handle = 0x5001;
-        let r_cw = StandardOdaEngine::decode(
+        let r_cw = StandardAecEngine::decode(
             StandardAecClassKind::CircleWall,
             &w_cw.finish(
                 StandardAecClassKind::CircleWall.canonical_std_dxf_name(),
@@ -2118,7 +2118,7 @@ mod tests {
         }
 
         // 37. PolyWall
-        let mut w_pw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pw = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_pw, 100.0, 100.0);
         w_pw.write_rc(0);
         w_pw.write_curve2d(
@@ -2129,7 +2129,7 @@ mod tests {
                 ([3000.0, 3000.0, 0.0], 0.0),
             ],
         );
-        let r_pw = StandardOdaEngine::decode(
+        let r_pw = StandardAecEngine::decode(
             StandardAecClassKind::PolyWall,
             &w_pw.finish(
                 StandardAecClassKind::PolyWall.canonical_std_dxf_name(),
@@ -2146,14 +2146,14 @@ mod tests {
             StandardAecClassKind::SectWall,
             StandardAecClassKind::SectSlab,
         ] {
-            let mut w_sw = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_sw = StandardAecBitWriter::new(33, "ANSI_1252");
             write_wall_base(&mut w_sw, 100.0, 100.0);
             w_sw.write_rc(0);
             w_sw.write_3bd([0.0, 0.0, 0.0]);
             w_sw.write_3bd([4000.0, 0.0, 0.0]);
             w_sw.write_bd(0.0);
             w_sw.write_rc(0); // s_ver
-            let r_sw = StandardOdaEngine::decode(
+            let r_sw = StandardAecEngine::decode(
                 kind,
                 &w_sw.finish(kind.canonical_std_dxf_name(), Vec::new()),
                 &common,
@@ -2164,7 +2164,7 @@ mod tests {
         }
 
         // 40. SectBeam
-        let mut w_sb = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_sb = StandardAecBitWriter::new(33, "ANSI_1252");
         write_column_base(&mut w_sb, "CONCRETE");
         w_sb.write_rc(0);
         w_sb.write_src(0);
@@ -2180,7 +2180,7 @@ mod tests {
         w_sb.write_sbl(0);
         w_sb.write_rc(0);
         w_sb.write_rc(0); // s_ver
-        let r_sb = StandardOdaEngine::decode(
+        let r_sb = StandardAecEngine::decode(
             StandardAecClassKind::SectBeam,
             &w_sb.finish(
                 StandardAecClassKind::SectBeam.canonical_std_dxf_name(),
@@ -2193,7 +2193,7 @@ mod tests {
         assert!(r_sb.remainders.is_zero_bit_remainder());
 
         // 41. ArcStair
-        let mut w_as = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_as = StandardAecBitWriter::new(33, "ANSI_1252");
         w_as.write_entity_base(0, None, 100.0, 0.0);
         w_as.write_rc(0);
         w_as.write_bs(8);
@@ -2213,7 +2213,7 @@ mod tests {
         w_as.write_bd(2200.0);
         w_as.write_bd(0.0);
         w_as.write_bd(std::f64::consts::PI);
-        let r_as = StandardOdaEngine::decode(
+        let r_as = StandardAecEngine::decode(
             StandardAecClassKind::ArcStair,
             &w_as.finish(
                 StandardAecClassKind::ArcStair.canonical_std_dxf_name(),
@@ -2226,7 +2226,7 @@ mod tests {
         assert!(r_as.remainders.is_zero_bit_remainder());
 
         // 42. CurveStair
-        let mut w_cs = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_cs = StandardAecBitWriter::new(33, "ANSI_1252");
         w_cs.write_entity_base(0, None, 100.0, 0.0);
         w_cs.write_rc(0);
         w_cs.write_bs(6);
@@ -2248,7 +2248,7 @@ mod tests {
         w_cs.write_3bd([3000.0, 1200.0, 0.0]);
         w_cs.write_bd(0.3);
         w_cs.write_bd(0.0);
-        let r_cs = StandardOdaEngine::decode(
+        let r_cs = StandardAecEngine::decode(
             StandardAecClassKind::CurveStair,
             &w_cs.finish(
                 StandardAecClassKind::CurveStair.canonical_std_dxf_name(),
@@ -2261,13 +2261,13 @@ mod tests {
         assert!(r_cs.remainders.is_zero_bit_remainder());
 
         // 43. LockedInsert (case-insensitive match -> identity Insert)
-        let mut w_li = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_li = StandardAecBitWriter::new(33, "ANSI_1252");
         w_li.write_entity_base(0, None, 100.0, 0.0);
         w_li.write_rc(0);
         w_li.write_sbl(1);
         w_li.write_t("locked_blk");
         w_li.write_t("k");
-        let r_li = StandardOdaEngine::decode(
+        let r_li = StandardAecEngine::decode(
             StandardAecClassKind::LockedInsert,
             &w_li.finish(
                 StandardAecClassKind::LockedInsert.canonical_std_dxf_name(),
@@ -2285,7 +2285,7 @@ mod tests {
         ));
 
         // 44..46. MepPipeFlange, HvacFlange, PlumbingPipeFlange
-        let write_flange_base = |w: &mut StandardOdaBitWriter| {
+        let write_flange_base = |w: &mut StandardAecBitWriter| {
             w.write_pipe_sys_base(0, 100.0, [0.0, 0.0, 1.0]);
             w.write_rc(0);
             w.write_rc(0);
@@ -2295,9 +2295,9 @@ mod tests {
             w.write_bd(30.0);
             w.write_src(0);
         };
-        let mut w_mf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_mf = StandardAecBitWriter::new(33, "ANSI_1252");
         write_flange_base(&mut w_mf);
-        assert!(StandardOdaEngine::decode(
+        assert!(StandardAecEngine::decode(
             StandardAecClassKind::MepPipeFlange,
             &w_mf.finish(
                 StandardAecClassKind::MepPipeFlange.canonical_std_dxf_name(),
@@ -2310,14 +2310,14 @@ mod tests {
         .remainders
         .is_zero_bit_remainder());
 
-        let mut w_hf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_hf = StandardAecBitWriter::new(33, "ANSI_1252");
         write_flange_base(&mut w_hf);
         w_hf.write_rc(0);
         w_hf.write_sbl(0);
         w_hf.write_bd(200.0);
         w_hf.write_bd(25.0);
         w_hf.write_t("FL");
-        assert!(StandardOdaEngine::decode(
+        assert!(StandardAecEngine::decode(
             StandardAecClassKind::HvacFlange,
             &w_hf.finish(
                 StandardAecClassKind::HvacFlange.canonical_std_dxf_name(),
@@ -2330,13 +2330,13 @@ mod tests {
         .remainders
         .is_zero_bit_remainder());
 
-        let mut w_pf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pf = StandardAecBitWriter::new(33, "ANSI_1252");
         write_flange_base(&mut w_pf);
         w_pf.write_rc(0);
         w_pf.write_bd(150.0);
         w_pf.write_src(0);
         w_pf.write_h(0);
-        assert!(StandardOdaEngine::decode(
+        assert!(StandardAecEngine::decode(
             StandardAecClassKind::PlumbingPipeFlange,
             &w_pf.finish(
                 StandardAecClassKind::PlumbingPipeFlange.canonical_std_dxf_name(),
@@ -2350,7 +2350,7 @@ mod tests {
         .is_zero_bit_remainder());
 
         // 47. HvacValve
-        let mut w_hv = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_hv = StandardAecBitWriter::new(33, "ANSI_1252");
         w_hv.write_pipe_node_base(0, 100.0, [2000.0, 2000.0, 0.0]);
         w_hv.write_rc(1);
         w_hv.write_h(0);
@@ -2366,7 +2366,7 @@ mod tests {
         w_hv.write_bd(0.0);
         w_hv.write_bd(0.0);
         w_hv.write_b(false);
-        assert!(StandardOdaEngine::decode(
+        assert!(StandardAecEngine::decode(
             StandardAecClassKind::HvacValve,
             &w_hv.finish(
                 StandardAecClassKind::HvacValve.canonical_std_dxf_name(),
@@ -2380,11 +2380,11 @@ mod tests {
         .is_zero_bit_remainder());
 
         // 48..54. All 7 G3 Non-Graphical Shells -> EmptyBySpec + exact 0 remainder!
-        let mut w_od = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_od = StandardAecBitWriter::new(33, "ANSI_1252");
         w_od.write_rc(1);
         w_od.write_empty_prop_map();
         w_od.write_bl(0);
-        let r_od = StandardOdaEngine::decode(
+        let r_od = StandardAecEngine::decode(
             StandardAecClassKind::ObjectDict,
             &w_od.finish(
                 StandardAecClassKind::ObjectDict.canonical_std_dxf_name(),
@@ -2402,7 +2402,7 @@ mod tests {
             ))
         ));
 
-        let mut w_sd = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_sd = StandardAecBitWriter::new(33, "ANSI_1252");
         w_sd.write_rc(0);
         w_sd.write_empty_prop_map();
         w_sd.write_rc(2);
@@ -2419,7 +2419,7 @@ mod tests {
         }
         w_sd.write_rc(0);
         w_sd.write_rc(0);
-        let r_sd = StandardOdaEngine::decode(
+        let r_sd = StandardAecEngine::decode(
             StandardAecClassKind::SettingDict,
             &w_sd.finish(
                 StandardAecClassKind::SettingDict.canonical_std_dxf_name(),
@@ -2437,7 +2437,7 @@ mod tests {
             ))
         ));
 
-        let mut w_md = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_md = StandardAecBitWriter::new(33, "ANSI_1252");
         w_md.write_rc(0);
         w_md.write_empty_prop_map();
         w_md.write_rc(0);
@@ -2453,7 +2453,7 @@ mod tests {
         w_md.write_h(0);
         w_md.write_rc(0);
         w_md.write_b(false);
-        let r_md = StandardOdaEngine::decode(
+        let r_md = StandardAecEngine::decode(
             StandardAecClassKind::MaterialDict,
             &w_md.finish(
                 StandardAecClassKind::MaterialDict.canonical_std_dxf_name(),
@@ -2471,7 +2471,7 @@ mod tests {
             ))
         ));
 
-        let mut w_fd = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_fd = StandardAecBitWriter::new(33, "ANSI_1252");
         w_fd.write_entity_base(0, None, 100.0, 0.0);
         w_fd.write_rc(0);
         w_fd.write_t("F1");
@@ -2484,7 +2484,7 @@ mod tests {
         w_fd.write_b(true);
         w_fd.write_3bd([1.0e7, 1.0e7, 0.0]);
         w_fd.write_3bd([1.001e7, 1.001e7, 0.0]);
-        let r_fd = StandardOdaEngine::decode(
+        let r_fd = StandardAecEngine::decode(
             StandardAecClassKind::FloorDef,
             &w_fd.finish(
                 StandardAecClassKind::FloorDef.canonical_std_dxf_name(),
@@ -2502,7 +2502,7 @@ mod tests {
             ))
         ));
 
-        let mut w_ag = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_ag = StandardAecBitWriter::new(33, "ANSI_1252");
         w_ag.write_pipe_base(0, 100.0, [0.0, 0.0, 1.0]);
         w_ag.write_rc(0);
         w_ag.write_bd(0.0);
@@ -2516,7 +2516,7 @@ mod tests {
         w_ag.write_bd(0.0);
         w_ag.write_sbl(0);
         w_ag.write_bd(0.0);
-        let r_ag = StandardOdaEngine::decode(
+        let r_ag = StandardAecEngine::decode(
             StandardAecClassKind::HvacAuxiliaryGraph,
             &w_ag.finish(
                 StandardAecClassKind::HvacAuxiliaryGraph.canonical_std_dxf_name(),
@@ -2534,12 +2534,12 @@ mod tests {
             ))
         ));
 
-        let mut w_peb = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_peb = StandardAecBitWriter::new(33, "ANSI_1252");
         w_peb.write_pipe_entity_base(0, 100.0, [0.0, 0.0, 1.0]);
         w_peb.write_rc(0);
         w_peb.write_3bd([0.0, 0.0, 0.0]);
         w_peb.write_sbl(0);
-        let r_peb = StandardOdaEngine::decode(
+        let r_peb = StandardAecEngine::decode(
             StandardAecClassKind::MepPipeEquipmentBase,
             &w_peb.finish(
                 StandardAecClassKind::MepPipeEquipmentBase.canonical_std_dxf_name(),
@@ -2557,9 +2557,9 @@ mod tests {
             ))
         ));
 
-        let mut w_pnb = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pnb = StandardAecBitWriter::new(33, "ANSI_1252");
         w_pnb.write_pipe_node_base(0, 100.0, [0.0, 0.0, 0.0]);
-        let r_pnb = StandardOdaEngine::decode(
+        let r_pnb = StandardAecEngine::decode(
             StandardAecClassKind::MepPipeNodeBase,
             &w_pnb.finish(
                 StandardAecClassKind::MepPipeNodeBase.canonical_std_dxf_name(),
@@ -2613,7 +2613,7 @@ mod tests {
         let common = CadEntityCommon::default();
 
         // 1. PolyWall hosted opening must NOT cut a phantom doorway into opposite parallel segment.
-        let mut w_pw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_pw = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_pw, 100.0, 100.0);
         w_pw.write_rc(0);
         w_pw.write_curve2d(
@@ -2627,7 +2627,7 @@ mod tests {
         );
         let mut pw_common = common.clone();
         pw_common.handle = 0x7100;
-        let r_pw = StandardOdaEngine::decode(
+        let r_pw = StandardAecEngine::decode(
             StandardAecClassKind::PolyWall,
             &w_pw.finish(
                 StandardAecClassKind::PolyWall.canonical_std_dxf_name(),
@@ -2667,7 +2667,7 @@ mod tests {
         //    and LockedInsert referencing an empty block must return EmptyBySpec.
         for bad_h in [0x901_u64, 0x902_u64] {
             // HvacDuctValve
-            let mut w_dv = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_dv = StandardAecBitWriter::new(33, "ANSI_1252");
             w_dv.write_pipe_node_base(0, 100.0, [1000.0, 1000.0, 0.0]);
             w_dv.write_rc(0);
             w_dv.write_bd(500.0);
@@ -2683,7 +2683,7 @@ mod tests {
             w_dv.write_bl(0);
             w_dv.write_t("SA");
             w_dv.write_b(true);
-            let r_dv = StandardOdaEngine::decode(
+            let r_dv = StandardAecEngine::decode(
                 StandardAecClassKind::HvacDuctValve,
                 &w_dv.finish(
                     StandardAecClassKind::HvacDuctValve.canonical_std_dxf_name(),
@@ -2708,7 +2708,7 @@ mod tests {
             );
 
             // HvacValve
-            let mut w_hv = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_hv = StandardAecBitWriter::new(33, "ANSI_1252");
             w_hv.write_pipe_node_base(0, 100.0, [2000.0, 2000.0, 0.0]);
             w_hv.write_rc(0);
             w_hv.write_h(bad_h);
@@ -2723,7 +2723,7 @@ mod tests {
             w_hv.write_bd(0.0);
             w_hv.write_bd(0.0);
             w_hv.write_bd(0.0);
-            let r_hv = StandardOdaEngine::decode(
+            let r_hv = StandardAecEngine::decode(
                 StandardAecClassKind::HvacValve,
                 &w_hv.finish(
                     StandardAecClassKind::HvacValve.canonical_std_dxf_name(),
@@ -2746,13 +2746,13 @@ mod tests {
         }
 
         // LockedInsert pointing to EMPTY_MEP_BLK -> EmptyBySpec
-        let mut w_li = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_li = StandardAecBitWriter::new(33, "ANSI_1252");
         w_li.write_entity_base(0, None, 100.0, 0.0);
         w_li.write_rc(0);
         w_li.write_sbl(1);
         w_li.write_t("empty_mep_blk");
         w_li.write_t("");
-        let r_li = StandardOdaEngine::decode(
+        let r_li = StandardAecEngine::decode(
             StandardAecClassKind::LockedInsert,
             &w_li.finish(
                 StandardAecClassKind::LockedInsert.canonical_std_dxf_name(),
@@ -2771,7 +2771,7 @@ mod tests {
 
         // 3. 1D symbol block must NOT explode scale to 6,000,000x, and small valid dims (> 1.0) are preserved.
         let build_term = |w_mm: f64, h_mm: f64, blk_h: u64| {
-            let mut w_ht = StandardOdaBitWriter::new(33, "ANSI_1252");
+            let mut w_ht = StandardAecBitWriter::new(33, "ANSI_1252");
             w_ht.write_pipe_node_base(0, 100.0, [500.0, 500.0, 0.0]);
             w_ht.write_rc(0);
             w_ht.write_sbl(0);
@@ -2796,7 +2796,7 @@ mod tests {
                 Vec::new(),
             )
         };
-        let r_1d = StandardOdaEngine::decode(
+        let r_1d = StandardAecEngine::decode(
             StandardAecClassKind::HvacTerminal,
             &build_term(600.0, 600.0, 0x903),
             &common,
@@ -2821,7 +2821,7 @@ mod tests {
             other => panic!("expected Insert, got {other:?}"),
         }
 
-        let r_small = StandardOdaEngine::decode(
+        let r_small = StandardAecEngine::decode(
             StandardAecClassKind::HvacTerminal,
             &build_term(60.0, 40.0, 0),
             &common,
@@ -2860,7 +2860,7 @@ mod tests {
         }
 
         // 4. RectStair bottom-floor negative-slope diagonal cut (x_top < x_bot) preserves clipped treads.
-        let mut w_rs = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_rs = StandardAecBitWriter::new(33, "ANSI_1252");
         w_rs.write_entity_base(0, None, 100.0, 0.0);
         w_rs.write_rc(1); // ComposeStairBase c_ver = 1
         w_rs.write_bl(0);
@@ -2893,7 +2893,7 @@ mod tests {
         for _ in 0..6 {
             w_rs.write_bd(0.0);
         }
-        let r_rs = StandardOdaEngine::decode(
+        let r_rs = StandardAecEngine::decode(
             StandardAecClassKind::RectStair,
             &w_rs.finish(
                 StandardAecClassKind::RectStair.canonical_std_dxf_name(),
@@ -2934,7 +2934,7 @@ mod tests {
         }
 
         // 5a. CircleWall with opening at 90 deg must NOT emit artificial seam jambs at 0 / TAU.
-        let cw = crate::aec::standard_oda::ext_g2_derived::StandardCircleWallDescriptor {
+        let cw = crate::aec::standard_aec::ext_g2_derived::StandardCircleWallDescriptor {
             handle: 0x7200,
             common: common.clone(),
             center: [2000.0, 2000.0, 0.0],
@@ -2978,13 +2978,13 @@ mod tests {
         );
 
         // 5b. validate_aec_dim rejects out-of-range wall widths on CircleWall and PolyWall.
-        let mut w_bad_cw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_bad_cw = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_bad_cw, 1.0e12, 120.0);
         w_bad_cw.write_rc(0);
         w_bad_cw.write_3bd([0.0, 0.0, 0.0]);
         w_bad_cw.write_bd(1500.0);
         assert!(
-            StandardOdaEngine::decode(
+            StandardAecEngine::decode(
                 StandardAecClassKind::CircleWall,
                 &w_bad_cw.finish(
                     StandardAecClassKind::CircleWall.canonical_std_dxf_name(),
@@ -2997,12 +2997,12 @@ mod tests {
             "CircleWall must reject out-of-range left_w"
         );
 
-        let mut w_bad_pw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w_bad_pw = StandardAecBitWriter::new(33, "ANSI_1252");
         write_wall_base(&mut w_bad_pw, 120.0, 1.0e12);
         w_bad_pw.write_rc(0);
         w_bad_pw.write_curve2d(false, &[([0.0, 0.0, 0.0], 0.0), ([1000.0, 0.0, 0.0], 0.0)]);
         assert!(
-            StandardOdaEngine::decode(
+            StandardAecEngine::decode(
                 StandardAecClassKind::PolyWall,
                 &w_bad_pw.finish(
                     StandardAecClassKind::PolyWall.canonical_std_dxf_name(),

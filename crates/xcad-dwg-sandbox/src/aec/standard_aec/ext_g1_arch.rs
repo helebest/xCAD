@@ -1,4 +1,4 @@
-//! G1 Standalone standard non-obfuscated ODA architectural entity decoders (9 classes):
+//! G1 Standalone standard non-obfuscated DWG architectural entity decoders (9 classes):
 //! `BlockInsert`, `DrawingIndex`, `RectStair`, `CutLine`, `IndexPointer`, `LineStair`,
 //! `SectionMark`, `PromptSymbol`, `NorthThumb`.
 
@@ -6,8 +6,8 @@
 
 use crate::aec::arch::{validate_aec_dim, validate_aec_entities, validate_aec_pt3};
 use crate::aec::bitstream::AecError;
-use crate::aec::standard_oda::base::{
-    StandardComposeStairBase, StandardDecodeOutcome, StandardEntityBase, StandardOdaReader,
+use crate::aec::standard_aec::base::{
+    StandardAecReader, StandardComposeStairBase, StandardDecodeOutcome, StandardEntityBase,
     StandardStairBase, StandardSymbBase,
 };
 use crate::ir::{
@@ -89,7 +89,7 @@ fn make_text(
 
 /// 21. `StandardAecClassKind::BlockInsert`
 pub fn parse_std_block_insert(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -155,7 +155,7 @@ pub fn parse_std_block_insert(
 
 /// 22. `StandardAecClassKind::DrawingIndex`
 pub fn parse_std_drawing_index(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -255,7 +255,7 @@ pub fn parse_std_drawing_index(
 
 /// 23. `StandardAecClassKind::RectStair`
 pub fn parse_std_rect_stair(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -518,7 +518,7 @@ pub fn parse_std_rect_stair(
 
 /// 24. `StandardAecClassKind::CutLine`
 pub fn parse_std_cut_line(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let eb = StandardEntityBase::read(r, false)?;
@@ -624,7 +624,7 @@ pub fn parse_std_cut_line(
 
 /// 25. `StandardAecClassKind::IndexPointer`
 pub fn parse_std_index_pointer(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -758,7 +758,7 @@ pub fn parse_std_index_pointer(
 
 /// 26. `StandardAecClassKind::LineStair`
 pub fn parse_std_line_stair(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let sb = StandardStairBase::read(r)?;
@@ -842,7 +842,7 @@ pub fn parse_std_line_stair(
 
 /// 27. `StandardAecClassKind::SectionMark`
 pub fn parse_std_section_mark(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -980,7 +980,7 @@ pub fn parse_std_section_mark(
 
 /// 28. `StandardAecClassKind::PromptSymbol`
 pub fn parse_std_prompt_symbol(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -1054,7 +1054,7 @@ pub fn parse_std_prompt_symbol(
 
 /// 29. `StandardAecClassKind::NorthThumb`
 pub fn parse_std_north_thumb(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {

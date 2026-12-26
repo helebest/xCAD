@@ -73,6 +73,22 @@ jobs:
             }
           '
 
+      - name: Run original-IP & tracked-link gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            export XCAD_COMMIT_RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          else
+            export XCAD_COMMIT_RANGE="${PUSH_SHA}"
+          fi
+          node scripts/check-clean-room.mjs --self-test
+          node scripts/check-clean-room.mjs
+
       - name: Run triggers.mjs & gate self-tests
         shell: bash
         env:

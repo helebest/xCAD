@@ -19,10 +19,10 @@ const SENTINEL_CLASS_BEGIN: [u8; 16] = [
 const MAX_CLASSES: usize = 65_535;
 const MAX_HANDLES: usize = 4_000_000;
 const MAX_HANDLES_STREAM_BYTES: usize = 64 * 1024 * 1024;
-const ODA_CRC16_SEED: u16 = 0xC0C1;
-const ODA_CRC16_POLY: u16 = 0xA001;
+const DWG_CRC16_SEED: u16 = 0xC0C1;
+const DWG_CRC16_POLY: u16 = 0xA001;
 
-const ODA_CRC16_TABLE: [u16; 256] = {
+const DWG_CRC16_TABLE: [u16; 256] = {
     let mut table = [0u16; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -30,7 +30,7 @@ const ODA_CRC16_TABLE: [u16; 256] = {
         let mut bit = 0;
         while bit < 8 {
             if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ ODA_CRC16_POLY;
+                crc = (crc >> 1) ^ DWG_CRC16_POLY;
             } else {
                 crc >>= 1;
             }
@@ -45,10 +45,10 @@ const ODA_CRC16_TABLE: [u16; 256] = {
 /// Computes the standard DWG CRC-16 (reflected polynomial `0xA001`) with the given initial seed
 /// (typically `0xC0C1` for `AcDb:Handles` blocks and object records).
 #[must_use]
-pub fn oda_crc16(data: &[u8], seed: u16) -> u16 {
+pub fn dwg_crc16(data: &[u8], seed: u16) -> u16 {
     let mut crc = seed;
     for &b in data {
-        crc = (crc >> 8) ^ ODA_CRC16_TABLE[((crc as u8) ^ b) as usize];
+        crc = (crc >> 8) ^ DWG_CRC16_TABLE[((crc as u8) ^ b) as usize];
     }
     crc
 }
@@ -294,7 +294,7 @@ pub fn decode_handles(
         // Deliberately allow all-zero CRC fields for writers that omit per-block CRCs; mixed
         // zero/non-zero streams are rejected, and bsz framing + tail padding remain strictly checked.
         let stored_crc = u16::from_be_bytes([sec[chunk_end], sec[chunk_end + 1]]);
-        let expected_crc = oda_crc16(&sec[pos..chunk_end], ODA_CRC16_SEED);
+        let expected_crc = dwg_crc16(&sec[pos..chunk_end], DWG_CRC16_SEED);
         if stored_crc != 0 {
             saw_nonzero_crc = true;
             if stored_crc != expected_crc || saw_zero_crc {

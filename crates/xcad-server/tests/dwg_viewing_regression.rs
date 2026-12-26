@@ -1803,7 +1803,7 @@ async fn r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads() {
 
 fn build_r14_synthetic_ac1024_dwg(include_model_space: bool) -> Vec<u8> {
     use xcad_dwg_sandbox::dwg::container_r2004::unmask_r2004_header;
-    use xcad_dwg_sandbox::dwg::header_classes::oda_crc16;
+    use xcad_dwg_sandbox::dwg::header_classes::dwg_crc16;
 
     fn encode_lz77_literals(raw: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(raw.len() + 8);
@@ -2031,7 +2031,7 @@ fn build_r14_synthetic_ac1024_dwg(include_model_space: bool) -> Vec<u8> {
         let bsz = (2 + body.len()) as u16;
         dst.extend_from_slice(&bsz.to_be_bytes());
         dst.extend_from_slice(body);
-        let crc = oda_crc16(&dst[start..], 0xC0C1);
+        let crc = dwg_crc16(&dst[start..], 0xC0C1);
         dst.extend_from_slice(&crc.to_be_bytes());
     };
 
@@ -3297,8 +3297,8 @@ async fn r21_v4_to_v5_upgrade_keeps_unchanged_circle_annotation_intact_while_cat
 }
 
 fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<u8>, usize) {
-    use xcad_dwg_sandbox::dwg::container_r2004::{ieee_crc32, oda_adler32, unmask_r2004_header};
-    use xcad_dwg_sandbox::dwg::header_classes::oda_crc16;
+    use xcad_dwg_sandbox::dwg::container_r2004::{dwg_adler32, ieee_crc32, unmask_r2004_header};
+    use xcad_dwg_sandbox::dwg::header_classes::dwg_crc16;
 
     struct Bw {
         buf: Vec<u8>,
@@ -3414,7 +3414,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
         out.extend_from_slice(&(total_bytes as u16).to_le_bytes());
         out.push(hdl_bits as u8);
         out.extend_from_slice(&raw);
-        let crc = oda_crc16(&out, 0xC0C1);
+        let crc = dwg_crc16(&out, 0xC0C1);
         out.extend_from_slice(&crc.to_le_bytes());
         out
     };
@@ -3675,11 +3675,11 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
     let mut hsec = Vec::new();
     hsec.extend_from_slice(&((2 + hbody.len()) as u16).to_be_bytes());
     hsec.extend_from_slice(&hbody);
-    let hcrc = oda_crc16(&hsec, 0xC0C1);
+    let hcrc = dwg_crc16(&hsec, 0xC0C1);
     hsec.extend_from_slice(&hcrc.to_be_bytes());
     let tstart = hsec.len();
     hsec.extend_from_slice(&2u16.to_be_bytes());
-    let tcrc = oda_crc16(&hsec[tstart..], 0xC0C1);
+    let tcrc = dwg_crc16(&hsec[tstart..], 0xC0C1);
     hsec.extend_from_slice(&tcrc.to_be_bytes());
 
     let mut file = vec![0u8; 0x100];
@@ -3715,7 +3715,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
         for (k, w) in hdr_words.iter().enumerate() {
             plain[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
         }
-        hdr_words[6] = oda_adler32(data_crc, &plain);
+        hdr_words[6] = dwg_adler32(data_crc, &plain);
         let mask = 0x4164_536Bu32 ^ (addr as u32);
         for w in hdr_words {
             file.extend_from_slice(&(w ^ mask).to_le_bytes());
@@ -3758,7 +3758,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
         hdr_pid,
         1,
         &hdr_comp,
-        oda_adler32(0, &hdr_comp),
+        dwg_adler32(0, &hdr_comp),
         0,
     );
     push_desc(
@@ -3786,7 +3786,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
         hdl_pid,
         2,
         &hdl_comp,
-        oda_adler32(0, &hdl_comp),
+        dwg_adler32(0, &hdl_comp),
         0,
     );
     push_desc(
@@ -3808,14 +3808,14 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
         p0_pid,
         3,
         &p0_comp,
-        oda_adler32(0, &p0_comp),
+        dwg_adler32(0, &p0_comp),
         0,
     );
     obj_pages.push((p0_pid, p0_comp.len() as u32, 0u64));
 
     if relocate_over_256mib {
         let zero_comp = encode_lz77_zero_page(PAGE_SIZE);
-        let zero_crc = oda_adler32(0, &zero_comp);
+        let zero_crc = dwg_adler32(0, &zero_comp);
         for p_idx in 1..9_939usize {
             let pid = next_pid;
             next_pid += 1;
@@ -3841,7 +3841,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
             tail_pid,
             3,
             &tail_comp,
-            oda_adler32(0, &tail_comp),
+            dwg_adler32(0, &tail_comp),
             tail_soff,
         );
         obj_pages.push((tail_pid, tail_comp.len() as u32, tail_soff));
@@ -3869,7 +3869,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
             prev_pid,
             16,
             &prev_comp,
-            oda_adler32(0, &prev_comp),
+            dwg_adler32(0, &prev_comp),
             0,
         );
         push_desc(
@@ -3890,7 +3890,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
     info_hdr[4..8].copy_from_slice(&(info_raw.len() as u32).to_le_bytes());
     info_hdr[8..12].copy_from_slice(&(info_comp.len() as u32).to_le_bytes());
     info_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
-    let info_crc = oda_adler32(oda_adler32(0, &info_hdr), &info_comp);
+    let info_crc = dwg_adler32(dwg_adler32(0, &info_hdr), &info_comp);
     info_hdr[16..20].copy_from_slice(&info_crc.to_le_bytes());
     file.extend_from_slice(&info_hdr);
     file.extend_from_slice(&info_comp);
@@ -3905,7 +3905,7 @@ fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<
     map_hdr[4..8].copy_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
     map_hdr[8..12].copy_from_slice(&(map_comp.len() as u32).to_le_bytes());
     map_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
-    let map_crc = oda_adler32(oda_adler32(0, &map_hdr), &map_comp);
+    let map_crc = dwg_adler32(dwg_adler32(0, &map_hdr), &map_comp);
     map_hdr[16..20].copy_from_slice(&map_crc.to_le_bytes());
     file.extend_from_slice(&map_hdr);
     file.extend_from_slice(&map_comp);
@@ -5373,9 +5373,9 @@ fn format_std_classes_dxf(kinds: &[xcad_dwg_sandbox::StandardAecClassKind]) -> S
 }
 
 #[tokio::test]
-async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_remainder() {
+async fn r28_standard_aec_hybrid_proxy_gate_and_core_arch_dual_channel_zero_remainder() {
     use xcad_dwg_sandbox::{
-        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecClassKind, StandardOdaBitWriter,
+        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecBitWriter, StandardAecClassKind,
     };
 
     const { assert!(CURRENT_XCF_ENCODER_VERSION >= 10) };
@@ -5398,7 +5398,7 @@ async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_rema
     shell_pg.extend_from_slice(&1u32.to_le_bytes());
 
     let write_wall_payload = |x0: f64, x1: f64, y: f64, pg: Vec<u8>| {
-        let mut w = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w = StandardAecBitWriter::new(33, "ANSI_1252");
         w.write_entity_base(1, None, 100.0, 0.0);
         w.write_rc(3);
         w.write_bd(3000.0);
@@ -5430,7 +5430,7 @@ async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_rema
     let shell_wall = write_wall_payload(1000.0, 6000.0, 4000.0, shell_pg);
 
     // Hosted Opening clipping shell_wall (handle 0x2802)
-    let mut w_op = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_op = StandardAecBitWriter::new(33, "ANSI_1252");
     w_op.write_entity_base(0, None, 100.0, 0.0);
     w_op.write_rc(0);
     w_op.write_bl(0);
@@ -5468,7 +5468,7 @@ async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_rema
     );
 
     // Zero-vertex Arrow shell -> EmptyBySpec (0 primitives!)
-    let mut w_ar = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_ar = StandardAecBitWriter::new(33, "ANSI_1252");
     w_ar.write_symb_base(100.0, 0);
     w_ar.write_rc(0);
     w_ar.write_t("");
@@ -5486,7 +5486,7 @@ async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_rema
     );
 
     // Polymorphic Space with shoelace area
-    let mut w_sp = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_sp = StandardAecBitWriter::new(33, "ANSI_1252");
     w_sp.write_entity_base(2, Some(0), 100.0, 0.0);
     w_sp.write_rc(0);
     w_sp.write_3bd([8000.0, 2000.0, 0.0]);
@@ -5622,16 +5622,16 @@ async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_rema
 }
 
 #[tokio::test]
-async fn r29_standard_oda_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
+async fn r29_standard_aec_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
     use xcad_dwg_sandbox::{
-        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecClassKind, StandardOdaBitWriter,
+        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecBitWriter, StandardAecClassKind,
     };
 
     const { assert!(CURRENT_XCF_ENCODER_VERSION >= 10) };
 
     // 1. Upper horizontal PlumbingPipe (z=1000) crossing lower horizontal PlumbingPipe (z=0) -> rstar break!
     let build_wt_pipe = |p1: [f64; 3], p2: [f64; 3], double_line: i8| {
-        let mut w = StandardOdaBitWriter::new(33, "ANSI_1252");
+        let mut w = StandardAecBitWriter::new(33, "ANSI_1252");
         w.write_pipe_base(0, 100.0, [0.0, 0.0, 1.0]);
         w.write_rc(0);
         w.write_t("J");
@@ -5661,7 +5661,7 @@ async fn r29_standard_oda_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
     let pipe_lower = build_wt_pipe([0.0, 2000.0, 0.0], [4000.0, 2000.0, 0.0], 1);
 
     // 2. HvacPipeFitting imp=8 VRF refrigerant branch triangle
-    let mut w_vrf = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_vrf = StandardAecBitWriter::new(33, "ANSI_1252");
     w_vrf.write_pipe_node_base(8, 100.0, [6000.0, 2000.0, 0.0]);
     w_vrf.write_rc(0);
     w_vrf.write_t("VRF");
@@ -5700,7 +5700,7 @@ async fn r29_standard_oda_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
     );
 
     // 3. HvacLabel imp=0 duct callout
-    let mut w_hl = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_hl = StandardAecBitWriter::new(33, "ANSI_1252");
     w_hl.write_entity_base(2, Some(0), 100.0, 0.0);
     w_hl.write_rc(0);
     w_hl.write_bl(1);
@@ -5840,9 +5840,9 @@ async fn r29_standard_oda_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
 }
 
 #[tokio::test]
-async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11_upgrade() {
+async fn r30_standard_aec_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11_upgrade() {
     use xcad_dwg_sandbox::{
-        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecClassKind, StandardOdaBitWriter,
+        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecBitWriter, StandardAecClassKind,
     };
 
     const { assert!(CURRENT_XCF_ENCODER_VERSION >= 11) };
@@ -5855,7 +5855,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
     shell_pg.extend_from_slice(&1u32.to_le_bytes());
 
     // G1 Arch: RectStair ("上R30"/"下R30"), DrawingIndex ("R30_IDX")
-    let mut w_rs = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_rs = StandardAecBitWriter::new(33, "ANSI_1252");
     w_rs.write_entity_base(0, None, 100.0, 0.0);
     w_rs.write_rc(0);
     w_rs.write_bl(0x400);
@@ -5892,7 +5892,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
         shell_pg.clone(),
     );
 
-    let mut w_di = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_di = StandardAecBitWriter::new(33, "ANSI_1252");
     w_di.write_symb_base(100.0, 0);
     w_di.write_rc(0);
     w_di.write_3bd([5400.0, 8200.0, 0.0]);
@@ -5913,7 +5913,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
     );
 
     // G1 MEP: HvacDuctValve ("FD-R30")
-    let mut w_dv = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_dv = StandardAecBitWriter::new(33, "ANSI_1252");
     w_dv.write_pipe_node_base(0, 100.0, [13200.0, 8000.0, 0.0]);
     w_dv.write_rc(2);
     w_dv.write_bd(900.0);
@@ -5936,7 +5936,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
     );
 
     // G2 Arch: CircleWall clipped by hosted Opening
-    let mut w_cw = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_cw = StandardAecBitWriter::new(33, "ANSI_1252");
     w_cw.write_entity_base(1, None, 100.0, 0.0);
     w_cw.write_rc(3);
     w_cw.write_bd(3000.0);
@@ -5965,7 +5965,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
         shell_pg.clone(),
     );
 
-    let mut w_op = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_op = StandardAecBitWriter::new(33, "ANSI_1252");
     w_op.write_entity_base(0, None, 100.0, 0.0);
     w_op.write_rc(0);
     w_op.write_bl(0);
@@ -6003,7 +6003,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
     );
 
     // G3 Shell: FloorDef at [1e7, 1e7, 0] -> MUST emit 0 primitives and 0 extents pollution!
-    let mut w_fd = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_fd = StandardAecBitWriter::new(33, "ANSI_1252");
     w_fd.write_entity_base(0, None, 100.0, 0.0);
     w_fd.write_rc(0);
     w_fd.write_t("F1_FAR");
@@ -6022,7 +6022,7 @@ async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11
     );
 
     // Unknown unregistered class with 0x13-only shell at [-1e7, -1e7, 0] -> 0 fake boxes!
-    let mut w_unk = StandardOdaBitWriter::new(33, "ANSI_1252");
+    let mut w_unk = StandardAecBitWriter::new(33, "ANSI_1252");
     w_unk.write_entity_base(0, None, 100.0, 0.0);
     w_unk.write_3bd([-1.0e7, -1.0e7, 0.0]);
     let unknown_far = w_unk.finish("CUSTOM_UNKNOWN_R30_SHELL", shell_pg);

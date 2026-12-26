@@ -1,4 +1,4 @@
-//! Core 13 standard non-obfuscated ODA architectural entity decoders and 2D parametric
+//! Core 13 standard non-obfuscated DWG architectural entity decoders and 2D parametric
 //! geometry generators (`Arrow`, `Wall`, `Opening`, `Column`, `AxisLabel`, `SymbElevation`,
 //! `Text`, `MText`, `MultiLeader`, `Dimension`, `Sheet`, `Space`, `DrawingName`).
 
@@ -8,11 +8,11 @@ use crate::aec::arch::{
     subtract_intervals, validate_aec_dim, validate_aec_entities, validate_aec_pt3,
 };
 use crate::aec::bitstream::AecError;
-use crate::aec::standard_oda::base::{
-    StandardColumnBase, StandardCurve2d, StandardDecodeOutcome, StandardEntityBase,
-    StandardOdaReader, StandardOpeningBase, StandardSymbBase, StandardWallBase, MAX_ID_ARRAY,
+use crate::aec::standard_aec::base::{
+    StandardAecReader, StandardColumnBase, StandardCurve2d, StandardDecodeOutcome,
+    StandardEntityBase, StandardOpeningBase, StandardSymbBase, StandardWallBase, MAX_ID_ARRAY,
 };
-use crate::aec::standard_oda::ext_g2_derived::StandardCircleWallDescriptor;
+use crate::aec::standard_aec::ext_g2_derived::StandardCircleWallDescriptor;
 use crate::ir::{
     CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
     CadMTextLineSpacing, CadPolylineVertex,
@@ -54,7 +54,7 @@ pub struct StandardWallDescriptor {
     pub is_concrete: bool,
 }
 
-/// Structured output for a single Core/Derived Arch standard ODA entity.
+/// Structured output for a single Core/Derived Arch standard AEC entity.
 #[derive(Clone, Debug)]
 pub enum StandardArchParsed {
     Outcome(StandardDecodeOutcome),
@@ -282,7 +282,7 @@ fn normalize_arch_script_text(raw: &str) -> String {
 
 /// 1. `StandardAecClassKind::Wall`
 pub fn parse_std_wall(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardArchParsed, AecError> {
     let wb = StandardWallBase::read(r)?;
@@ -542,7 +542,7 @@ pub fn emit_std_wall_geometry(
 
 /// 2. `StandardAecClassKind::Opening`
 pub fn parse_std_opening(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -707,7 +707,7 @@ pub fn try_extract_std_opening_cutout(
     if custom.entity_bits.is_empty() {
         return None;
     }
-    let mut r = StandardOdaReader::from_custom_entity(custom, codepage);
+    let mut r = StandardAecReader::from_custom_entity(custom, codepage);
     if let Ok(StandardArchParsed::Opening { cutout, .. }) = parse_std_opening(&mut r, common, doc) {
         Some(cutout)
     } else {
@@ -717,7 +717,7 @@ pub fn try_extract_std_opening_cutout(
 
 /// 3. `StandardAecClassKind::Column`
 pub fn parse_std_column(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardArchParsed, AecError> {
     let cb = StandardColumnBase::read(r)?;
@@ -799,7 +799,7 @@ pub fn parse_std_column(
 
 /// 4. `StandardAecClassKind::Space` (polymorphic `EntityBase`)
 pub fn parse_std_space(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -912,7 +912,7 @@ pub fn parse_std_space(
 
 /// 5. `StandardAecClassKind::Arrow`
 pub fn parse_std_arrow(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1028,7 +1028,7 @@ pub fn parse_std_arrow(
 
 /// 6. `StandardAecClassKind::AxisLabel`
 pub fn parse_std_axis_label(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1182,7 +1182,7 @@ pub fn parse_std_axis_label(
 
 /// 7. `StandardAecClassKind::SymbElevation`
 pub fn parse_std_symb_elevation(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1293,7 +1293,7 @@ struct ParsedStdTextFields {
     style_id: u64,
 }
 
-fn read_std_text_fields(r: &mut StandardOdaReader<'_>) -> Result<ParsedStdTextFields, AecError> {
+fn read_std_text_fields(r: &mut StandardAecReader<'_>) -> Result<ParsedStdTextFields, AecError> {
     let eb = StandardEntityBase::read(r, false)?;
     let v = r.read_rc()?;
     if v > 0 {
@@ -1345,7 +1345,7 @@ fn map_std_text_align(align: u8) -> (u16, u16) {
 
 /// 8. `StandardAecClassKind::Text`
 pub fn parse_std_text(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1391,7 +1391,7 @@ pub fn parse_std_text(
 
 /// 9. `StandardAecClassKind::MText`
 pub fn parse_std_mtext(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1484,7 +1484,7 @@ pub fn parse_std_mtext(
 
 /// 10. `StandardAecClassKind::MultiLeader`
 pub fn parse_std_multi_leader(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1636,7 +1636,7 @@ pub fn parse_std_multi_leader(
 
 /// 11. `StandardAecClassKind::Dimension`
 pub fn parse_std_dimension(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -1841,7 +1841,7 @@ struct StdSheetMerge {
     c1: i16,
 }
 
-fn read_std_cell_attr(r: &mut StandardOdaReader<'_>) -> Result<StdSheetCellAttr, AecError> {
+fn read_std_cell_attr(r: &mut StandardAecReader<'_>) -> Result<StdSheetCellAttr, AecError> {
     let ver = r.read_rc()?;
     if ver > 4 {
         return Err(AecError::UnsupportedVersion(u16::from(ver)));
@@ -1890,7 +1890,7 @@ fn read_std_cell_attr(r: &mut StandardOdaReader<'_>) -> Result<StdSheetCellAttr,
     })
 }
 
-fn read_std_line_style(r: &mut StandardOdaReader<'_>) -> Result<StdSheetLineStyle, AecError> {
+fn read_std_line_style(r: &mut StandardAecReader<'_>) -> Result<StdSheetLineStyle, AecError> {
     let ver = r.read_rc()?;
     if ver > 3 {
         return Err(AecError::UnsupportedVersion(u16::from(ver)));
@@ -1914,7 +1914,7 @@ fn read_std_line_style(r: &mut StandardOdaReader<'_>) -> Result<StdSheetLineStyl
     }
 }
 
-fn read_std_col(r: &mut StandardOdaReader<'_>) -> Result<StdSheetCol, AecError> {
+fn read_std_col(r: &mut StandardAecReader<'_>) -> Result<StdSheetCol, AecError> {
     let ver = r.read_rc()?;
     if ver > 3 {
         return Err(AecError::UnsupportedVersion(u16::from(ver)));
@@ -1930,7 +1930,7 @@ fn read_std_col(r: &mut StandardOdaReader<'_>) -> Result<StdSheetCol, AecError> 
     })
 }
 
-fn read_std_row(r: &mut StandardOdaReader<'_>) -> Result<StdSheetRow, AecError> {
+fn read_std_row(r: &mut StandardAecReader<'_>) -> Result<StdSheetRow, AecError> {
     let ver = r.read_rc()?;
     if ver > 3 {
         return Err(AecError::UnsupportedVersion(u16::from(ver)));
@@ -1946,7 +1946,7 @@ fn read_std_row(r: &mut StandardOdaReader<'_>) -> Result<StdSheetRow, AecError> 
 }
 
 fn read_std_cell(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     is_top_grid: bool,
 ) -> Result<StdSheetCell, AecError> {
     let ver = r.read_rc()?;
@@ -1971,7 +1971,7 @@ fn read_std_cell(
     })
 }
 
-fn read_std_merge(r: &mut StandardOdaReader<'_>) -> Result<StdSheetMerge, AecError> {
+fn read_std_merge(r: &mut StandardAecReader<'_>) -> Result<StdSheetMerge, AecError> {
     let cell = read_std_cell(r, false)?;
     let ver = r.read_rc()?;
     if ver > 4 {
@@ -1998,7 +1998,7 @@ fn read_std_merge(r: &mut StandardOdaReader<'_>) -> Result<StdSheetMerge, AecErr
 
 /// 12. `StandardAecClassKind::Sheet`
 pub fn parse_std_sheet(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {
@@ -2365,7 +2365,7 @@ pub fn parse_std_sheet(
 
 /// 13. `StandardAecClassKind::DrawingName`
 pub fn parse_std_drawing_name(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardArchParsed, AecError> {

@@ -17,8 +17,14 @@ if [ ! -f "${TEMPLATE_UNIT}" ]; then
 fi
 
 if ! id -u xcad >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin xcad
-  echo "[xcad] Created system user 'xcad'."
+  NOLOGIN_SHELL="/bin/false"
+  if [ -x /usr/sbin/nologin ]; then
+    NOLOGIN_SHELL="/usr/sbin/nologin"
+  elif [ -x /sbin/nologin ]; then
+    NOLOGIN_SHELL="/sbin/nologin"
+  fi
+  useradd --system --no-create-home --shell "${NOLOGIN_SHELL}" xcad
+  echo "[xcad] Created system user 'xcad' (shell=${NOLOGIN_SHELL})."
 fi
 
 # Initialize .env before switching ownership if not present yet
@@ -36,6 +42,11 @@ chmod 0755 "${APP_DIR}/xcad-server" "${APP_DIR}/scripts/"*.sh
 
 sed "s|/opt/xcad|${APP_DIR}|g" "${TEMPLATE_UNIT}" > "${TARGET_UNIT}"
 chmod 0644 "${TARGET_UNIT}"
+
+# Repair SELinux file contexts on Enforcing Linux distros (e.g. Kylin V10 / openEuler / RHEL)
+if command -v restorecon >/dev/null 2>&1; then
+  restorecon -Rv "${APP_DIR}" "${TARGET_UNIT}" 2>/dev/null || true
+fi
 
 systemctl daemon-reload
 systemctl enable --now xcad.service

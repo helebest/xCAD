@@ -2,20 +2,20 @@
 //! `ObjectDict`, `SettingDict`, `MaterialDict`, `FloorDef`, `HvacAuxiliaryGraph`,
 //! `MepPipeEquipmentBase`, `MepPipeNodeBase`.
 //!
-//! Every class consumes its exact standard ODA bitstream to 3-stream zero-remainder and returns
+//! Every class consumes its exact standard AEC bitstream to 3-stream zero-remainder and returns
 //! `StandardDecodeOutcome::EmptyBySpec` (`0` primitives, `0` extents pollution).
 
 #![forbid(unsafe_code)]
 
 use crate::aec::bitstream::AecError;
-use crate::aec::standard_oda::base::{
-    StandardArchObjectBase, StandardDecodeOutcome, StandardEntityBase, StandardOdaReader,
+use crate::aec::standard_aec::base::{
+    StandardAecReader, StandardArchObjectBase, StandardDecodeOutcome, StandardEntityBase,
     StandardPipeBase, StandardPipeEquipmentBase, StandardPipeNodeBase,
 };
 
 /// 48. `StandardAecClassKind::ObjectDict`
 pub fn parse_std_object_dict(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _base = StandardArchObjectBase::read(r)?;
     Ok(StandardDecodeOutcome::EmptyBySpec)
@@ -23,7 +23,7 @@ pub fn parse_std_object_dict(
 
 /// 49. `StandardAecClassKind::SettingDict`
 pub fn parse_std_setting_dict(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _base = StandardArchObjectBase::read(r)?;
     let v = r.read_rc()?;
@@ -54,7 +54,7 @@ pub fn parse_std_setting_dict(
 
 /// 50. `StandardAecClassKind::MaterialDict`
 pub fn parse_std_material_dict(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _base = StandardArchObjectBase::read(r)?;
     let v = r.read_rc()?;
@@ -78,7 +78,7 @@ pub fn parse_std_material_dict(
 
 /// 51. `StandardAecClassKind::FloorDef` (`min_pt`/`max_pt` NEVER emit geometry or stretch extents!)
 pub fn parse_std_floor_def(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _eb = StandardEntityBase::read(r, false)?;
     let v = r.read_rc()?;
@@ -100,7 +100,7 @@ pub fn parse_std_floor_def(
 
 /// 52. `StandardAecClassKind::HvacAuxiliaryGraph`
 pub fn parse_std_hvac_auxiliary_graph(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _pb = StandardPipeBase::read(r)?;
     let base_ver = r.read_rc()?;
@@ -126,7 +126,7 @@ pub fn parse_std_hvac_auxiliary_graph(
 
 /// 53. `StandardAecClassKind::MepPipeEquipmentBase`
 pub fn parse_std_mep_pipe_equipment_base(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _eb = StandardPipeEquipmentBase::read(r)?;
     Ok(StandardDecodeOutcome::EmptyBySpec)
@@ -134,7 +134,7 @@ pub fn parse_std_mep_pipe_equipment_base(
 
 /// 54. `StandardAecClassKind::MepPipeNodeBase`
 pub fn parse_std_mep_pipe_node_base(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let _nb = StandardPipeNodeBase::read(r)?;
     Ok(StandardDecodeOutcome::EmptyBySpec)

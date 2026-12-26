@@ -1,4 +1,4 @@
-//! Core 7 standard non-obfuscated ODA MEP entity decoders and 2D parametric geometry
+//! Core 7 standard non-obfuscated DWG MEP entity decoders and 2D parametric geometry
 //! generators (`PlumbingFitting`, `PlumbingPipe`, `HvacDuct`, `HvacDuctFitting`,
 //! `HvacDuctFlange`, `HvacPipeFitting`, `HvacLabel`).
 
@@ -7,8 +7,8 @@
 use crate::aec::arch::{validate_aec_dim, validate_aec_entities, validate_aec_pt3};
 use crate::aec::bitstream::AecError;
 use crate::aec::mep::{MepSegmentDescriptor, MepSystemKind};
-use crate::aec::standard_oda::base::{
-    StandardDecodeOutcome, StandardEntityBase, StandardOdaReader, StandardPipeBase,
+use crate::aec::standard_aec::base::{
+    StandardAecReader, StandardDecodeOutcome, StandardEntityBase, StandardPipeBase,
     StandardPipeNodeBase, StandardPipeSysBase, MAX_ID_ARRAY,
 };
 use crate::ir::{CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadPolylineVertex};
@@ -17,7 +17,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 const MAX_BRANCHES: usize = 64;
 const MAX_LABEL_ITEMS: usize = 128;
 
-/// Structured output for a single Core MEP standard ODA entity.
+/// Structured output for a single Core MEP standard AEC entity.
 #[derive(Clone, Debug)]
 pub enum StandardMepParsed {
     Outcome(StandardDecodeOutcome),
@@ -139,7 +139,7 @@ struct DuctBranchDef {
     arm_len: f64,
 }
 
-fn read_branch_def_list(r: &mut StandardOdaReader<'_>) -> Result<Vec<DuctBranchDef>, AecError> {
+fn read_branch_def_list(r: &mut StandardAecReader<'_>) -> Result<Vec<DuctBranchDef>, AecError> {
     let n = r.read_bl()? as usize;
     if n > MAX_BRANCHES {
         return Err(AecError::InvalidCount(n));
@@ -172,7 +172,7 @@ fn read_branch_def_list(r: &mut StandardOdaReader<'_>) -> Result<Vec<DuctBranchD
 
 /// 14. `StandardAecClassKind::PlumbingFitting`
 pub fn parse_std_plumbing_fitting(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardMepParsed, AecError> {
     let nb = StandardPipeNodeBase::read(r)?;
@@ -325,7 +325,7 @@ pub fn parse_std_plumbing_fitting(
 
 /// 15. `StandardAecClassKind::PlumbingPipe`
 pub fn parse_std_plumbing_pipe(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardMepParsed, AecError> {
     let pb = StandardPipeBase::read(r)?;
@@ -492,7 +492,7 @@ pub fn parse_std_plumbing_pipe(
 
 /// 16. `StandardAecClassKind::HvacDuct`
 pub fn parse_std_hvac_duct(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardMepParsed, AecError> {
     let pb = StandardPipeBase::read(r)?;
@@ -707,7 +707,7 @@ pub fn parse_std_hvac_duct(
 
 /// 17. `StandardAecClassKind::HvacDuctFitting`
 pub fn parse_std_hvac_duct_fitting(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardMepParsed, AecError> {
     let nb = StandardPipeNodeBase::read(r)?;
@@ -809,7 +809,7 @@ pub fn parse_std_hvac_duct_fitting(
 
 /// 18. `StandardAecClassKind::HvacDuctFlange`
 pub fn parse_std_hvac_duct_flange(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardMepParsed, AecError> {
     let sys = StandardPipeSysBase::read(r)?;
@@ -895,7 +895,7 @@ pub fn parse_std_hvac_duct_flange(
 
 /// 19. `StandardAecClassKind::HvacPipeFitting` (including `imp == 8` VRF refrigerant branch triangle)
 pub fn parse_std_hvac_pipe_fitting(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardMepParsed, AecError> {
     let nb = StandardPipeNodeBase::read(r)?;
@@ -1048,7 +1048,7 @@ pub fn parse_std_hvac_pipe_fitting(
 
 /// 20. `StandardAecClassKind::HvacLabel` (`imp == 0` duct label, `imp == 100` equip label)
 pub fn parse_std_hvac_label(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardMepParsed, AecError> {

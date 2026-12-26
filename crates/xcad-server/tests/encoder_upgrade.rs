@@ -46,7 +46,11 @@ impl DrawingConverter for CountingConverter {
         self.parse_calls.fetch_add(1, Ordering::SeqCst);
         match self.fail_mode.load(Ordering::SeqCst) {
             1 => return Err(ConvertError::BadInput("corrupt legacy stub".into())),
-            2 => return Err(ConvertError::Internal("transient wasmtime timeout".into())),
+            2 => {
+                return Err(ConvertError::Internal(
+                    "transient parser sandbox timeout".into(),
+                ))
+            }
             _ => {}
         }
         if let Some(gate) = &self.resume_parse {

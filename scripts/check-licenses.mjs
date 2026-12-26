@@ -13,8 +13,11 @@ const enrichedEnv = {
   PATH: `${cargoBin}${path.delimiter}${envPath}`,
 };
 
+export const PROPRIETARY_WORKSPACE_LICENSE = 'LicenseRef-Proprietary';
+
 const ALLOWED_LICENSES = new Set([
   'MIT',
+  'MIT-0',
   'APACHE-2.0',
   'BSD-2-CLAUSE',
   'BSD-3-CLAUSE',
@@ -23,23 +26,102 @@ const ALLOWED_LICENSES = new Set([
   'UNICODE-3.0',
   'UNICODE-DFS-2016',
   'BSL-1.0',
-  'MPL-2.0',
   'CC0-1.0',
+  'CDLA-PERMISSIVE-2.0',
   'UNLICENSE',
   '0BSD',
   'BLUEOAK-1.0.0',
   'PYTHON-2.0',
 ]);
 
+const ALLOWED_SPDX_EXCEPTIONS = new Set([
+  'LLVM-EXCEPTION',
+  'UNICODE-EXCEPTION-3.0',
+]);
+
+// Temporary PR-1 carve-out for legacy Cargo webpki-roots@0.26.6 only (removed in PR-2 upgrade to 1.0.x).
+const LEGACY_CARGO_MPL_ALLOWLIST = new Set(['MPL-2.0']);
+// Build-time frontend CSS bundler tooling (e.g. lightningcss under Tailwind CSS v4).
+const NPM_DEV_TOOLING_EXTRA_LICENSES = new Set(['MPL-2.0']);
 const FONT_ASSET_EXTRA_LICENSES = new Set(['OFL-1.1']);
 const FORBIDDEN_PREFIXES = ['GPL', 'AGPL', 'LGPL'];
 
-function normalizeSingleId(raw) {
-  const cleaned = raw.trim().replace(/\s+WITH\s+.+$/i, '').trim();
-  const upper = cleaned.toUpperCase();
+const COPYRIGHT_LINE_RE = /^Copyright \(c\) \d{4}(?:-\d{4})? .+ All Rights Reserved\.$/;
+const COPYRIGHT_PLACEHOLDER_RE =
+  /[\[\]<>]|\b(?:TODO|TBD|REPLACE|YYYY|EXAMPLE|YOUR\s+COMPANY|NAME\s+OF\s+COPYRIGHT\s+OWNER)\b/i;
+const OSS_BOILERPLATE_RE =
+  /\b(?:Apache License\s+Version 2\.0|Permission is hereby granted,\s*free of charge|GNU\s+(?:AFFERO\s+|LESSER\s+)?GENERAL\s+PUBLIC\s+LICENSE)\b/i;
+
+export function readProprietaryCopyrightLine(root = repoRoot) {
+  const licensePath = path.join(root, 'LICENSE');
+  if (!fs.existsSync(licensePath)) {
+    throw new Error('Root LICENSE file not found');
+  }
+  const text = fs.readFileSync(licensePath, 'utf8');
+  if (!text.trim()) {
+    throw new Error('Root LICENSE file is empty');
+  }
+  if (OSS_BOILERPLATE_RE.test(text)) {
+    throw new Error(
+      'Root LICENSE file contains open-source license boilerplate instead of a proprietary All Rights Reserved notice',
+    );
+  }
+  const matches = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => COPYRIGHT_LINE_RE.test(line));
+  if (matches.length !== 1) {
+    throw new Error(
+      `Root LICENSE must contain exactly one machine-readable copyright line matching "Copyright (c) <YYYY> <Owner>. All Rights Reserved." (found ${matches.length})`,
+    );
+  }
+  const copyrightLine = matches[0];
+  if (COPYRIGHT_PLACEHOLDER_RE.test(copyrightLine)) {
+    throw new Error(
+      `Root LICENSE copyright line contains a template placeholder: "${copyrightLine}"`,
+    );
+  }
+  return copyrightLine;
+}
+
+export function auditRootLicense(root = repoRoot) {
+  try {
+    const copyrightLine = readProprietaryCopyrightLine(root);
+    return { checked: 1, copyrightLine, violations: [] };
+  } catch (err) {
+    return {
+      checked: 1,
+      copyrightLine: null,
+      violations: [`[license] ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+}
+
+function normalizeLicenseId(raw) {
+  const upper = raw.trim().toUpperCase();
   if (upper === 'APACHE 2.0' || upper === 'APACHE2') return 'APACHE-2.0';
   if (upper === 'BSD') return 'BSD-3-CLAUSE';
   return upper;
+}
+
+function parseSingleIdWithException(raw) {
+  const parts = raw.trim().split(/\s+WITH\s+/i);
+  if (parts.length === 1) {
+    const id = normalizeLicenseId(parts[0]);
+    return id ? { id, exception: null } : null;
+  }
+  if (parts.length === 2) {
+    const id = normalizeLicenseId(parts[0]);
+    const exception = parts[1].trim().toUpperCase();
+    if (!id || !exception) return null;
+    return { id, exception };
+  }
+  return null;
+}
+
+function isSpdxOperatorOrParen(tok) {
+  const upper = tok.toUpperCase();
+  return tok === '(' || tok === ')' || upper === 'OR' || upper === 'AND' || upper === 'WITH';
 }
 
 function tokenizeSpdx(expr) {
@@ -52,7 +134,16 @@ function tokenizeSpdx(expr) {
   const tokens = [];
   for (let i = 0; i < rawTokens.length; i += 1) {
     const tok = rawTokens[i];
-    if (tok.toUpperCase() === 'WITH' && tokens.length > 0 && i + 1 < rawTokens.length) {
+    if (tok.toUpperCase() === 'WITH') {
+      if (
+        tokens.length === 0 ||
+        i + 1 >= rawTokens.length ||
+        isSpdxOperatorOrParen(tokens[tokens.length - 1]) ||
+        /\s+WITH\s+/i.test(tokens[tokens.length - 1]) ||
+        isSpdxOperatorOrParen(rawTokens[i + 1])
+      ) {
+        return [];
+      }
       tokens[tokens.length - 1] = `${tokens[tokens.length - 1]} WITH ${rawTokens[i + 1]}`;
       i += 1;
     } else {
@@ -126,8 +217,12 @@ function evaluateSpdxNode(node, extraAllowed = null) {
   if (node.type === 'and') {
     return evaluateSpdxNode(node.left, extraAllowed) && evaluateSpdxNode(node.right, extraAllowed);
   }
-  const id = normalizeSingleId(node.value);
-  if (!id) return false;
+  const parsed = parseSingleIdWithException(node.value);
+  if (!parsed) return false;
+  const { id, exception } = parsed;
+  if (exception && !ALLOWED_SPDX_EXCEPTIONS.has(exception)) {
+    return false;
+  }
   if (FORBIDDEN_PREFIXES.some((prefix) => id === prefix || id.startsWith(`${prefix}-`))) {
     return false;
   }
@@ -138,7 +233,8 @@ function evaluateSpdxNode(node, extraAllowed = null) {
 function collectSpdxIds(node, out) {
   if (!node) return;
   if (node.type === 'id') {
-    out.add(normalizeSingleId(node.value));
+    const parsed = parseSingleIdWithException(node.value);
+    if (parsed) out.add(parsed.id);
     return;
   }
   collectSpdxIds(node.left, out);
@@ -273,19 +369,32 @@ function auditCargoLicenses() {
     },
   );
   const metadata = JSON.parse(stdout);
+  const workspaceMembers = new Set(metadata.workspace_members ?? []);
   const violations = [];
   let checked = 0;
 
   for (const pkg of metadata.packages ?? []) {
     checked += 1;
     const expr = pkg.license;
+    if (workspaceMembers.has(pkg.id)) {
+      if (expr !== PROPRIETARY_WORKSPACE_LICENSE) {
+        violations.push(
+          `[cargo] ${pkg.name}@${pkg.version}: workspace crate must declare license = "${PROPRIETARY_WORKSPACE_LICENSE}" (got "${expr ?? 'none'}")`,
+        );
+      }
+      continue;
+    }
     if (!expr) {
       violations.push(
         `[cargo] ${pkg.name}@${pkg.version}: missing SPDX license field (license_file=${pkg.license_file ?? 'none'})`,
       );
       continue;
     }
-    if (!isLicenseExpressionAllowed(expr)) {
+    const extraAllowed =
+      pkg.name === 'webpki-roots' && pkg.version === '0.26.6'
+        ? LEGACY_CARGO_MPL_ALLOWLIST
+        : null;
+    if (!isLicenseExpressionAllowed(expr, extraAllowed)) {
       violations.push(`[cargo] ${pkg.name}@${pkg.version}: disallowed license "${expr}"`);
     }
   }
@@ -298,6 +407,9 @@ function collectNodePackageJsonPaths(rootDir) {
 
   const rootPkg = path.join(rootDir, 'package.json');
   if (fs.existsSync(rootPkg)) found.push(rootPkg);
+
+  const e2ePkg = path.join(rootDir, 'e2e', 'package.json');
+  if (fs.existsSync(e2ePkg)) found.push(e2ePkg);
 
   const packagesDir = path.join(rootDir, 'packages');
   if (fs.existsSync(packagesDir)) {
@@ -398,13 +510,28 @@ function auditNodeLicenses() {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    // Workspace private root or internal @xcad packages without explicit license default to Apache-2.0
     const rel = path.relative(repoRoot, manifestPath).replace(/\\/g, '/');
-    if ((rel === 'package.json' || rel.startsWith('packages/')) && parsed.private) {
+    const isWorkspaceManifest =
+      rel === 'package.json' ||
+      rel === 'e2e/package.json' ||
+      /^packages\/[^/]+\/package\.json$/.test(rel);
+    if (isWorkspaceManifest) {
       checked += 1;
       const expr = extractNpmLicense(parsed);
-      if (expr && !isLicenseExpressionAllowed(expr)) {
-        violations.push(`[npm] ${key}: disallowed workspace license "${expr}"`);
+      if (expr !== PROPRIETARY_WORKSPACE_LICENSE) {
+        violations.push(
+          `[npm] ${key} (${rel}): workspace package must declare "license": "${PROPRIETARY_WORKSPACE_LICENSE}" (got "${expr ?? 'none'}")`,
+        );
+      }
+      const runtimeDeps = parsed.dependencies && typeof parsed.dependencies === 'object'
+        ? Object.keys(parsed.dependencies)
+        : [];
+      for (const depName of runtimeDeps) {
+        if (depName === 'lightningcss' || depName.startsWith('lightningcss-')) {
+          violations.push(
+            `[npm] ${key} (${rel}): build-time MPL-2.0 package "${depName}" is forbidden in runtime dependencies`,
+          );
+        }
       }
       continue;
     }
@@ -416,7 +543,11 @@ function auditNodeLicenses() {
       violations.push(`[npm] ${key} (${rel}): missing license field`);
       continue;
     }
-    if (!isLicenseExpressionAllowed(expr)) {
+    const isLightningCssDevTool =
+      parsed.name === 'lightningcss' ||
+      (typeof parsed.name === 'string' && parsed.name.startsWith('lightningcss-'));
+    const extraAllowed = isLightningCssDevTool ? NPM_DEV_TOOLING_EXTRA_LICENSES : null;
+    if (!isLicenseExpressionAllowed(expr, extraAllowed)) {
       violations.push(`[npm] ${key}: disallowed license "${expr}"`);
     }
   }
@@ -671,11 +802,13 @@ const isDirectRun =
   process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (isDirectRun) {
+  const rootLicenseResult = auditRootLicense(repoRoot);
   const cargoResult = auditCargoLicenses();
   const nodeResult = auditNodeLicenses();
   const assetResult = auditAssetLicenses(repoRoot);
   const thirdPartyResult = auditThirdPartyLicenses(repoRoot);
   const allViolations = [
+    ...rootLicenseResult.violations,
     ...cargoResult.violations,
     ...nodeResult.violations,
     ...assetResult.violations,
@@ -683,7 +816,7 @@ if (isDirectRun) {
   ];
 
   console.log(
-    `[check-licenses] audited ${cargoResult.checked} Cargo crate(s), ${nodeResult.checked} npm package(s), ${assetResult.checked} asset file(s), and ${thirdPartyResult.checked} third_party file(s) offline.`,
+    `[check-licenses] audited root LICENSE (${rootLicenseResult.copyrightLine ? 'SSOT OK' : 'INVALID'}), ${cargoResult.checked} Cargo crate(s), ${nodeResult.checked} npm package(s), ${assetResult.checked} asset file(s), and ${thirdPartyResult.checked} third_party file(s) offline.`,
   );
 
   if (allViolations.length > 0) {
@@ -695,6 +828,6 @@ if (isDirectRun) {
   }
 
   console.log(
-    '[check-licenses] PASS: all Rust, npm, assets/**, and third_party/** dependencies satisfy permissive license policy.',
+    `[check-licenses] PASS: proprietary workspace (${PROPRIETARY_WORKSPACE_LICENSE}; "${rootLicenseResult.copyrightLine}") and all external Rust, npm, assets/**, and third_party/** dependencies satisfy license policy.`,
   );
 }

@@ -52,10 +52,10 @@ pub fn ieee_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Computes the ODA R2004+ Adler-32 variant checksum (`mod 0xFFF1`, `0x15B0` block stride)
+/// Computes the DWG R2004+ Adler-32 variant checksum (`mod 0xFFF1`, `0x15B0` block stride)
 /// used on system pages (`0x41630E3B`, `0x4163003B`) and data pages (`0x4163043B`).
 #[must_use]
-pub fn oda_adler32(seed: u32, data: &[u8]) -> u32 {
+pub fn dwg_adler32(seed: u32, data: &[u8]) -> u32 {
     const MOD_ADLER: u32 = 0xFFF1;
     const NMAX: usize = 0x15B0;
     let mut s1 = seed & 0xFFFF;
@@ -434,7 +434,7 @@ fn verify_system_page_checksum(
         let mut hdr0 = [0u8; 20];
         hdr0.copy_from_slice(&bytes[page_addr..page_addr + 20]);
         hdr0[16..20].fill(0);
-        let expected = oda_adler32(oda_adler32(0, &hdr0), &bytes[page_addr + 20..comp_end]);
+        let expected = dwg_adler32(dwg_adler32(0, &hdr0), &bytes[page_addr + 20..comp_end]);
         if stored != expected {
             return Err(SandboxError::MalformedInput(format!(
                 "R2004+ {page_name} system page checksum mismatch (stored=0x{stored:08x}, computed=0x{expected:08x})"
@@ -952,7 +952,7 @@ fn reassemble_section_checked(
             )));
         }
 
-        // Verify two-level ODA Adler-32 data & header checksums (`hdr[7]` & `hdr[6]`).
+        // Verify two-level DWG Adler-32 data & header checksums (`hdr[7]` & `hdr[6]`).
         // All-zero `(0, 0)` checksums are accepted only in unauthenticated synthetic fixtures;
         // mixed zero/non-zero streams or any 1-bit mismatch fail closed.
         let stored_hdr_crc = hdr[6];
@@ -974,7 +974,7 @@ fn reassemble_section_checked(
             }
             checksum_policy.saw_nonzero_data_page = true;
             checksum_policy.authenticated = true;
-            let calc_data_crc = oda_adler32(0, &file_bytes[payload_start..payload_crc_end]);
+            let calc_data_crc = dwg_adler32(0, &file_bytes[payload_start..payload_crc_end]);
             if stored_data_crc != calc_data_crc {
                 return Err(SandboxError::MalformedInput(format!(
                     "section {} page {pnum} dataChecksum mismatch (stored=0x{stored_data_crc:08x}, computed=0x{calc_data_crc:08x})",
@@ -986,7 +986,7 @@ fn reassemble_section_checked(
                 let word = if k == 6 { 0 } else { w };
                 plain_hdr[k * 4..(k + 1) * 4].copy_from_slice(&word.to_le_bytes());
             }
-            let calc_hdr_crc = oda_adler32(calc_data_crc, &plain_hdr);
+            let calc_hdr_crc = dwg_adler32(calc_data_crc, &plain_hdr);
             if stored_hdr_crc != calc_hdr_crc {
                 return Err(SandboxError::MalformedInput(format!(
                     "section {} page {pnum} headerChecksum mismatch (stored=0x{stored_hdr_crc:08x}, computed=0x{calc_hdr_crc:08x})",
@@ -1658,7 +1658,7 @@ pub(crate) mod tests {
             let page_id = next_page_id;
             next_page_id += 1;
 
-            let data_crc = oda_adler32(0, &comp);
+            let data_crc = dwg_adler32(0, &comp);
             let mut hdr_words: [u32; 8] = [
                 DATA_PAGE_MAGIC,
                 (idx + 1) as u32,
@@ -1673,7 +1673,7 @@ pub(crate) mod tests {
             for (k, w) in hdr_words.iter().enumerate() {
                 plain_hdr[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
             }
-            hdr_words[6] = oda_adler32(data_crc, &plain_hdr);
+            hdr_words[6] = dwg_adler32(data_crc, &plain_hdr);
 
             let sec_mask = PAGE_HEADER_XOR_BASE ^ (addr as u32);
             for w in hdr_words {
@@ -1699,7 +1699,7 @@ pub(crate) mod tests {
             info_raw.extend_from_slice(&0u64.to_le_bytes());
         }
 
-        // Write Section Info with authentic oda_adler32 checksum.
+        // Write Section Info with authentic dwg_adler32 checksum.
         let info_page_id = next_page_id;
         next_page_id += 1;
         let info_addr = file.len();
@@ -1709,7 +1709,7 @@ pub(crate) mod tests {
         info_hdr[4..8].copy_from_slice(&(info_raw.len() as u32).to_le_bytes());
         info_hdr[8..12].copy_from_slice(&(info_comp.len() as u32).to_le_bytes());
         info_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
-        let info_crc = oda_adler32(oda_adler32(0, &info_hdr), &info_comp);
+        let info_crc = dwg_adler32(dwg_adler32(0, &info_hdr), &info_comp);
         info_hdr[16..20].copy_from_slice(&info_crc.to_le_bytes());
         file.extend_from_slice(&info_hdr);
         file.extend_from_slice(&info_comp);
@@ -1717,7 +1717,7 @@ pub(crate) mod tests {
         page_map_raw.extend_from_slice(&info_page_id.to_le_bytes());
         page_map_raw.extend_from_slice(&info_total.to_le_bytes());
 
-        // Write Section Page Map with authentic oda_adler32 checksum.
+        // Write Section Page Map with authentic dwg_adler32 checksum.
         let map_page_id = next_page_id;
         let map_addr = file.len();
         let map_comp = encode_r2004_lz77_literals(&page_map_raw);
@@ -1726,7 +1726,7 @@ pub(crate) mod tests {
         map_hdr[4..8].copy_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
         map_hdr[8..12].copy_from_slice(&(map_comp.len() as u32).to_le_bytes());
         map_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
-        let map_crc = oda_adler32(oda_adler32(0, &map_hdr), &map_comp);
+        let map_crc = dwg_adler32(dwg_adler32(0, &map_hdr), &map_comp);
         map_hdr[16..20].copy_from_slice(&map_crc.to_le_bytes());
         file.extend_from_slice(&map_hdr);
         file.extend_from_slice(&map_comp);
@@ -1754,9 +1754,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn r22_oda_adler32_and_ieee_crc32_match_known_vectors() {
+    fn r22_dwg_adler32_and_ieee_crc32_match_known_vectors() {
         assert_eq!(ieee_crc32(b"123456789"), 0xCBF4_3926);
-        assert_eq!(oda_adler32(0, b""), 0);
+        assert_eq!(dwg_adler32(0, b""), 0);
         // Verify multi-block (> 0x15B0) stride avoids u32 overflow and matches byte-by-byte mod.
         let big = vec![0xFFu8; 12_000];
         let mut s1 = 0u32;
@@ -1765,7 +1765,7 @@ pub(crate) mod tests {
             s1 = (s1 + u32::from(b)) % 0xFFF1;
             s2 = (s2 + s1) % 0xFFF1;
         }
-        assert_eq!(oda_adler32(0, &big), (s2 << 16) | s1);
+        assert_eq!(dwg_adler32(0, &big), (s2 << 16) | s1);
 
         // Zero-run LZ77 encoder roundtrip for 29,696-byte page.
         let comp = encode_r2004_lz77_zero_page(0x7400);
