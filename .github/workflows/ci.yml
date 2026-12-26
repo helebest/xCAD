@@ -239,6 +239,9 @@ jobs:
       - name: Build all frontend packages
         run: pnpm -r build
 
+      - name: Run unified commercial compliance audit (git archive HEAD + SDK + cargo-deny)
+        run: pnpm verify:compliance --require-cargo-deny --sdk packages/xcad-sdk/dist/umd/XCadSDK.js
+
       - name: Resolve Playwright version from pnpm-lock.yaml
         id: pw
         shell: bash
@@ -349,9 +352,15 @@ jobs:
             -p 18090:8090 \
             xcad:ci-smoke
 
-          UID_ACTUAL="$(docker exec xcad-smoke id -u)"
+          IMG_USER="$(docker inspect --format '{{.Config.User}}' xcad-smoke)"
+          if [ "${IMG_USER}" != "10001:10001" ]; then
+            echo "ERROR: Expected container Config.User 10001:10001, got ${IMG_USER}" >&2
+            exit 1
+          fi
+          SRV_PID="$(docker inspect --format '{{.State.Pid}}' xcad-smoke)"
+          UID_ACTUAL="$(awk '/^Uid:/{print $2}' "/proc/${SRV_PID}/status")"
           if [ "${UID_ACTUAL}" != "10001" ]; then
-            echo "ERROR: Expected container UID 10001, got ${UID_ACTUAL}" >&2
+            echo "ERROR: Expected container process UID 10001, got ${UID_ACTUAL}" >&2
             exit 1
           fi
 
@@ -404,9 +413,7 @@ jobs:
             http://127.0.0.1:18090/statics/XCadSDK.js.LEGAL.txt
           curl -fsS -H "Host: 10.20.30.40:18090" -o /tmp/notices.txt \
             http://127.0.0.1:18090/THIRD_PARTY_NOTICES.txt
-          docker exec xcad-smoke test -s /app/THIRD_PARTY_NOTICES.txt
-          docker exec xcad-smoke test -s /app/SBOM.cdx.json
-          docker exec xcad-smoke cat /app/SBOM.cdx.json > /tmp/container-sbom.cdx.json
+          docker cp xcad-smoke:/app/SBOM.cdx.json /tmp/container-sbom.cdx.json
           node --input-type=module -e '
             import fs from "node:fs";
             import { readProprietaryCopyrightLine } from "./scripts/check-licenses.mjs";
@@ -598,6 +605,12 @@ jobs:
           test -s "${PKG_DIR}/SBOM.cdx.json"
           test -s "${PKG_DIR}/web-dist/THIRD_PARTY_NOTICES.txt"
           test -s "${PKG_DIR}/web-dist/statics/XCadSDK.js.LEGAL.txt"
+
+          # Unified Plane-1 compliance gate: clean git archive HEAD + zero-GPL FROM scratch Docker layers + static musl ELF + release archive
+          node scripts/verify-commercial-compliance.mjs \
+            --docker-image xcad:ci-smoke \
+            --binary "${PKG_DIR}/xcad-server" \
+            --release-archive "${ARCHIVE}"
 
           PKG_DIR="${PKG_DIR}" node --input-type=module -e '
             import fs from "node:fs";

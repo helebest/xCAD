@@ -70,6 +70,8 @@ describe('generate-third-party-notices.mjs compliance & CycloneDX 1.5 SBOM', () 
     expect(notices1).toContain('AWS Libcrypto (AWS-LC)');
     expect(notices1).toContain('BoringSSL');
     expect(notices1).toContain('OpenSSL');
+    expect(notices1).toContain('Component: libmimalloc-sys ');
+    expect(notices1).toContain('Microsoft Corporation, Daan Leijen');
     expect(notices1).toContain('Component: zstd-sys ');
     expect(notices1).toContain('Component: unicode-ident ');
     expect(notices1).toContain('Component: @remixicon/vue ');
@@ -164,7 +166,7 @@ describe('generate-third-party-notices.mjs compliance & CycloneDX 1.5 SBOM', () 
     expect(clean.matches).toEqual([]);
 
     const dirtyPayload = Buffer.from(
-      `prefix ${['Libre', 'DWG'].join('')} middle ${['Standard', 'Oda'].join('')} suffix ${['ODA', ' ', 'CRC'].join('')}`,
+      `prefix ${['Libre', 'DWG'].join('')} ${['wasm', 'time'].join('')} middle ${['Standard', 'Oda'].join('')} suffix ${['ODA', ' ', 'CRC'].join('')}`,
       'utf8',
     );
     const dirty = noticesMod.scanBufferForForbiddenTokens(dirtyPayload, 'dirty-sample');
@@ -173,6 +175,7 @@ describe('generate-third-party-notices.mjs compliance & CycloneDX 1.5 SBOM', () 
       'legacy-aec-symbol',
       'legacy-crc-label',
       'legacy-gpl-cad',
+      'legacy-wasi-runtime',
     ]);
   });
 

@@ -18,6 +18,7 @@
     "check:licenses": "node scripts/check-licenses.mjs",
     "check:clean-room": "node scripts/check-clean-room.mjs",
     "compliance:notices": "node scripts/generate-third-party-notices.mjs",
+    "verify:compliance": "node scripts/verify-commercial-compliance.mjs",
     "test:gates": "node .verify/test_gates.mjs",
     "test:e2e": "node e2e/run-e2e.mjs",
     "typecheck": "pnpm -r typecheck",

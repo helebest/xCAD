@@ -162,8 +162,8 @@ node scripts/bump-version.mjs --check --require-tag
 
 ```bash
 # 构建当前宿主机平台正式包：
-# - Windows x64 或宿主机 glibc <= 2.28 的 Linux 无需 Docker 直接原生构建；
-# - 宿主机 glibc > 2.28 的 Linux（如 Ubuntu 22.04 / 24.04）默认自动通过 Docker Buildx (almalinux:8) 编译以保证 GLIBC <= 2.28 兼容基线
+# - Linux 目标在具备 Docker Buildx 时默认通过 Alpine 3.21 编译纯静态 musl 二进制（0 DT_NEEDED / 零 glibc 依赖，内置 MIT mimalloc 分配器）；
+# - Windows x64 在 Windows 宿主机原生编译，无 Docker 的 glibc <= 2.28 Linux 宿主机亦可回退原生编译
 pnpm release:package:host
 
 # 在 Windows x64 宿主机 + Docker Buildx 上一次性构建全部三端正式包（windows-x86_64、linux-x86_64、linux-arm64）
@@ -181,7 +181,7 @@ node scripts/package-release.mjs --target windows-x64 --out-dir dist-release
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--target <target>` | `all` | 可选 `host`、`windows-x64`、`linux-x64`、`linux-arm64`、`all` |
-| `--linux-builder <mode>` | `auto` | Linux 二进制构建策略：`auto`（跨系统或宿主机 `glibc > 2.28` 时自动调用 Docker Buildx `almalinux:8` 构建；宿主机 `glibc <= 2.28` 时直连原生编译）、`docker`（强制走容器构建）、`host`（强制宿主机原生编译，产出仍须通过 ELF64 `GLIBC <= 2.28` 门禁） |
+| `--linux-builder <mode>` | `auto` | Linux 二进制构建策略：`auto`（具备 Docker 时优先调用 Alpine 3.21 构建纯静态 `musl` 零依赖二进制；无 Docker 且宿主机 `glibc <= 2.28` 时回退原生编译）、`docker`（强制走静态 `musl` 容器构建）、`host`（强制宿主机原生编译，产出仍须通过 ELF64 `GLIBC <= 2.28` 门禁） |
 | `--require-tag` | 关闭 | 启用正式发版校验（要求干净工作区与匹配的 `v<X.Y.Z>` Git Tag） |
 | `--skip-frontend` | 关闭 | 复用已有 `web-dist` 与 `XCadSDK.js` 产物，跳过重复 WASM / Vite 构建 |
 | `--out-dir <dir>` | `dist-release` | 自定义输出目录 |
@@ -228,9 +228,9 @@ Get-FileHash .\xcad-v0.1.1-windows-x86_64.zip -Algorithm SHA256
 
 ## 3. 方式一：正式发行包远程服务器部署（Linux & Windows Server）
 
-### 3.1 Linux 部署（`x86_64` / `arm64` `.tar.gz`，`v0.1.1+` 兼容 `glibc >= 2.28`）
+### 3.1 Linux 部署（`x86_64` / `arm64` `.tar.gz`，纯静态 `musl` 零 glibc 依赖）
 
-> **操作系统兼容基线（自 `v0.1.1` 起）**：自 `v0.1.1` 及更高版本起，Linux 裸机正式发行包（`x86_64` 与 `arm64`）统一基于 `glibc 2.28` 基线构建并通过 ELF `GLIBC <= 2.28` 符号门禁校验，仅链接标准 C 基础库（`libc` / `libm` / `libpthread` / `libdl` / `libgcc_s`），原生兼容 CentOS / RHEL / Rocky / AlmaLinux 8+、银河麒麟 Kylin V10、统信 UOS 20、openEuler 20.03+、Debian 10+ 及 Ubuntu 20.04 / 22.04 / 24.04+（注：早期 `v0.1.0` Linux 裸机包需 `glibc >= 2.38`，在 `glibc 2.28` 发行版上请务必使用 `v0.1.1+`）。
+> **操作系统兼容基线与零 GPL 运行时**：Linux 裸机正式发行包（`x86_64` 与 `arm64`）采用纯静态 `musl` 链接（`0 DT_NEEDED`、`0` 动态库与 `glibc` 版本依赖，配 MIT `mimalloc` 高并发分配器），离线 Docker 运行时采用 **`FROM scratch`** 零操作系统/零 GPL 镜像底座。同一份二进制无需重新编译即可原生运行于 RHEL / Rocky / AlmaLinux 8+、CentOS 7+、银河麒麟 Kylin V10（含老版 `glibc 2.17`）、统信 UOS Server V20、openEuler、Debian、Ubuntu、Alpine 及各类国产容器引擎（`iSulad` / `containerd`）。
 
 #### 步骤 1：解压至 `/opt/xcad` 并校验版本
 
@@ -364,7 +364,7 @@ Get-ScheduledTask -TaskName "xCADServer"
 
 xCAD 生产容器镜像采用多阶段精简构建，具备以下内建安全特征：
 
-- **最小运行时攻击面**：基于 `debian:bookworm-slim`，仅含必要运行库、`ca-certificates` 与 `tzdata`，**不含** `curl`、`wget`、编译器或包管理器构建缓存；
+- **零 GPL / 零操作系统攻击面（`FROM scratch`）**：采用 `FROM scratch` 裸运行时底座，镜像内**仅含**纯静态 `musl` 服务端二进制 `/app/xcad-server`（配 MIT `mimalloc`）、`/app/web-dist`、`/app/assets`、合规声明（`LICENSE` / `THIRD_PARTY_NOTICES.txt` / `SBOM.cdx.json`）、`/etc/ssl/certs/ca-certificates.crt`、`/usr/share/zoneinfo` 与单行 `/etc/passwd` + `/etc/group`——**0 `glibc` / 0 `libgcc` / 0 `sh`/`bash` / 0 `dpkg`/`apk`/`apt`/`curl`/`wget`**；
 - **非 root 进程运行**：内置系统用户 `xcad:xcad`（`uid=10001` / `gid=10001`）；
 - **原生内置健康检查**：`HEALTHCHECK` 直接调用 `/app/xcad-server --healthcheck`（每 `15s` 探测一次，超时 `5s`，启动宽限 `10s`，连续失败 `3` 次判定 `unhealthy`）；
 - **优雅停机与日志轮转**：`stop_grace_period: 15s` 保障 SQLite WAL 刷盘关闭，`json-file` 日志自动轮转（`max-size: 50m`，`max-file: 5`）；
@@ -384,9 +384,9 @@ cp .env.example .env
 # 3. 构建多阶段镜像并后台启动
 docker compose up -d --build
 
-# 4. 确认容器状态为 healthy 且运行用户为非 root (10001)
+# 4. 确认容器状态为 healthy 且运行用户为非 root (10001:10001，FROM scratch 无内置 Shell)
 docker compose ps
-docker exec xcad-server id
+docker inspect --format '{{.Config.User}}' xcad-server
 ```
 
 #### 持久化数据卷说明

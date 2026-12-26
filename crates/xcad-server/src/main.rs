@@ -7,6 +7,15 @@ use xcad_server::{
     BUILD_GIT_SHA, DEFAULT_MAX_CONCURRENCY,
 };
 
+// Use MIT-licensed mimalloc on static musl x86_64/aarch64 builds for high-concurrency throughput,
+// while automatically falling back to the standard allocator on other architectures (e.g. loongarch64).
+#[cfg(all(
+    target_env = "musl",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn parse_dotenv_line(raw_line: &str) -> Option<(&str, String)> {
     let trimmed = raw_line.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {

@@ -131,7 +131,7 @@ jobs:
           cargo fetch --locked
           node scripts/check-licenses.mjs
 
-      - name: Set up Docker Buildx for glibc 2.28 Linux binary & offline Docker bundle
+      - name: Set up Docker Buildx for static musl Linux binary & zero-GPL offline Docker bundle
         if: matrix.docker_arch != ''
         uses: docker/setup-buildx-action@v3
 
@@ -141,7 +141,7 @@ jobs:
           XCAD_RELEASE_TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.tag) || github.ref_name }}
         run: node scripts/package-release.mjs --target host --require-tag
 
-      - name: Smoke-test detached Linux release archive (Ubuntu host + AlmaLinux 8 glibc 2.28)
+      - name: Smoke-test detached Linux release archive (Ubuntu host + AlmaLinux 8)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -162,22 +162,10 @@ jobs:
           test -s "${PKG_DIR}/web-dist/THIRD_PARTY_NOTICES.txt"
           test -s "${PKG_DIR}/web-dist/statics/XCadSDK.js.LEGAL.txt"
 
-          PKG_DIR="${PKG_DIR}" node --input-type=module -e '
-            import fs from "node:fs";
-            import path from "node:path";
-            import { readProprietaryCopyrightLine } from "./scripts/check-licenses.mjs";
-            import { scanBufferForForbiddenTokens } from "./scripts/generate-third-party-notices.mjs";
-            const pkgDir = process.env.PKG_DIR;
-            const copyright = readProprietaryCopyrightLine(process.cwd());
-            const binScan = scanBufferForForbiddenTokens(fs.readFileSync(path.join(pkgDir, "xcad-server")), "release/xcad-server");
-            if (!binScan.ok) throw new Error("Binary hygiene FAILED: " + JSON.stringify(binScan.matches));
-            const sdkBuf = fs.readFileSync(path.join(pkgDir, "web-dist/statics/XCadSDK.js"));
-            const sdkScan = scanBufferForForbiddenTokens(sdkBuf, "release/XCadSDK.js");
-            if (!sdkScan.ok) throw new Error("SDK hygiene FAILED: " + JSON.stringify(sdkScan.matches));
-            if (!sdkBuf.toString("utf8").startsWith(`/*! xCAD SDK | ${copyright} | Third-party notices: XCadSDK.js.LEGAL.txt */`)) {
-              throw new Error("Release XCadSDK.js missing SSOT legal banner");
-            }
-          '
+          node scripts/verify-commercial-compliance.mjs \
+            --skip-snapshot \
+            --binary "${PKG_DIR}/xcad-server" \
+            --release-archive "${ARCHIVE}"
 
           (
             cd "${RUNNER_TEMP}"
@@ -263,6 +251,8 @@ jobs:
               throw "Missing or empty compliance deliverable in Windows archive: $rel"
             }
           }
+          node scripts/verify-commercial-compliance.mjs --skip-snapshot --binary "$exe" --release-archive "$($archive.FullName)"
+          if ($LASTEXITCODE -ne 0) { throw "Windows release archive compliance verification failed" }
 
           Push-Location $env:RUNNER_TEMP
           $proc = $null
@@ -304,6 +294,13 @@ jobs:
           set -euo pipefail
           node scripts/package-docker-offline.mjs --arch "${{ matrix.docker_arch }}" --require-tag
           (cd dist-release && sha256sum -c SHA256SUMS.txt)
+          DOCKER_AUDIT_TMP="${RUNNER_TEMP}/xcad-docker-tar-audit"
+          rm -rf "${DOCKER_AUDIT_TMP}" && mkdir -p "${DOCKER_AUDIT_TMP}"
+          BUNDLE_ARCHIVE="$(ls dist-release/xcad-docker-v*-${{ matrix.docker_arch }}.tar.gz | head -n1)"
+          tar -xzf "${BUNDLE_ARCHIVE}" -C "${DOCKER_AUDIT_TMP}"
+          IMG_TAR_GZ="$(find "${DOCKER_AUDIT_TMP}" -path '*/images/xcad-v*.tar.gz' | head -n1)"
+          node scripts/verify-commercial-compliance.mjs --skip-snapshot --docker-tar "${IMG_TAR_GZ}"
+          rm -rf "${DOCKER_AUDIT_TMP}"
 
       - name: Upload packaged archives for ${{ matrix.target }}
         uses: actions/upload-artifact@v4
@@ -383,11 +380,11 @@ jobs:
               "",
               "| Asset | Platform / Format | Description |",
               "| :--- | :--- | :--- |",
-              `| \`xcad-${tag}-linux-x86_64.tar.gz\` | Linux \`x86_64\` (\`glibc >= 2.28\`) | Self-contained All-in-One server binary (RHEL/Rocky/Alma 8+, Kylin V10, UOS, openEuler 20.03+, Debian 10+, Ubuntu 20.04+), precompressed \`@xcad/web\`, \`XCadSDK.js\`, open fonts/patterns, and \`systemd\` scripts |`,
-              `| \`xcad-${tag}-linux-arm64.tar.gz\` | Linux \`arm64\` (\`glibc >= 2.28\`) | Self-contained All-in-One server binary (\`glibc >= 2.28\`) & web assets for ARM64 Linux servers |`,
-              `| \`xcad-${tag}-windows-x86_64.zip\` | Windows Server \`x86_64\` | Self-contained \`xcad-server.exe\`, web assets, and scheduled-task service scripts |`,
-              `| \`xcad-docker-${tag}-amd64.tar.gz\` | Docker Offline (\`linux/amd64\`) | Air-gapped non-root (\`uid=10001\`) image archive + \`docker-compose.yml\` + one-click \`deploy.sh\` / \`deploy.ps1\` |`,
-              `| \`xcad-docker-${tag}-arm64.tar.gz\` | Docker Offline (\`linux/arm64\`) | Air-gapped non-root (\`uid=10001\`) ARM64 image archive + \`docker-compose.yml\` + one-click deploy scripts |`,
+              `| \`xcad-${tag}-linux-x86_64.tar.gz\` | Linux \`x86_64\` (static \`musl\`, zero glibc) | Self-contained statically linked All-in-One server binary (RHEL/Rocky/Alma 8+, CentOS 7+, Kylin V10, UOS, openEuler, Debian/Ubuntu, Alpine), precompressed \`@xcad/web\`, \`XCadSDK.js\`, \`THIRD_PARTY_NOTICES.txt\`, CycloneDX 1.5 \`SBOM.cdx.json\`, open fonts/patterns, and \`systemd\` scripts |`,
+              `| \`xcad-${tag}-linux-arm64.tar.gz\` | Linux \`arm64\` (static \`musl\`, zero glibc) | Self-contained statically linked All-in-One server binary & web/compliance assets for ARM64 Linux servers (Kunpeng/Phytium/Graviton) |`,
+              `| \`xcad-${tag}-windows-x86_64.zip\` | Windows Server \`x86_64\` | Self-contained \`xcad-server.exe\`, web assets, compliance notices/SBOM, and scheduled-task service scripts |`,
+              `| \`xcad-docker-${tag}-amd64.tar.gz\` | Docker Offline (\`linux/amd64\`, \`FROM scratch\`) | Air-gapped zero-GPL non-root (\`uid=10001\`) \`FROM scratch\` image archive + \`docker-compose.yml\` + compliance notices/SBOM + one-click \`deploy.sh\` / \`deploy.ps1\` |`,
+              `| \`xcad-docker-${tag}-arm64.tar.gz\` | Docker Offline (\`linux/arm64\`, \`FROM scratch\`) | Air-gapped zero-GPL non-root (\`uid=10001\`) ARM64 \`FROM scratch\` image archive + \`docker-compose.yml\` + compliance notices/SBOM + one-click deploy scripts |`,
               "| `SHA256SUMS.txt` | Checksums | Verify via `sha256sum -c SHA256SUMS.txt` (Linux) or `Get-FileHash -Algorithm SHA256` (Windows) |",
               "",
               `See [docs/xcad_deployment_guide.md](https://github.com/${repo}/blob/${tag}/docs/xcad_deployment_guide.md) for deployment, Enterprise IAM SSO, and upgrade instructions.`,
