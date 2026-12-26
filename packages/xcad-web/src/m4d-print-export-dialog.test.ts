@@ -213,24 +213,23 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     expect((wmSwitch.element as HTMLInputElement).disabled).toBe(true);
     expect((wmSwitch.element as HTMLInputElement).checked).toBe(true);
 
-    // Close non-blocking DisplaySettingsPanel, open modal MeasureCalibrationDialog to verify Ctrl+P modal guard.
+    // Close non-blocking DisplaySettingsPanel, open native modal ClearMeasurementsConfirmDialog to verify Ctrl+P modal guard.
     await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
 
-    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
-    await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
-    await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
+    const clearDlgEl = wrapper.get('[data-testid="clear-measurements-dialog"]').element as HTMLDialogElement;
+    clearDlgEl.setAttribute('open', '');
     await flushPromises();
 
-    // While another modal dialog (MeasureCalibrationDialog) is open, Ctrl+P must NOT hijack or preventDefault.
+    // While another modal dialog (ClearMeasurementsConfirmDialog) is open, Ctrl+P must NOT hijack or preventDefault.
     const modalCtrlP = new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, cancelable: true });
     window.dispatchEvent(modalCtrlP);
     await flushPromises();
     expect(modalCtrlP.defaultPrevented).toBe(false);
 
-    // Close MeasureCalibrationDialog before triggering Ctrl+P.
-    await wrapper.get('[data-testid="measure-calibration-close"]').trigger('click');
+    // Close ClearMeasurementsConfirmDialog before triggering Ctrl+P.
+    clearDlgEl.removeAttribute('open');
     await flushPromises();
 
     // 3. Ctrl+P opens PrintExportDialog directly and uses scrollable container (never clips footer).
@@ -328,8 +327,11 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
       sourceMmPerUnit: 1,
       primaryValue: 50,
       primaryFormatted: '50.00 mm',
-      secondaryFormatted: 'dx 50.00 · dy 0.00 mm',
-      spaceBadge: '模型空间',
+      primaryLines: ['50.00 mm'],
+      secondaryFormatted: 'ΔX 50.00 mm · ΔY 0.00 mm · 角度 0.00°',
+      secondaryLines: ['ΔX 50.00 mm', 'ΔY 0.00 mm', '角度 0.00°'],
+      spaceBadge: 'Model',
+      spaceScaleBadge: '模型空间 · 1:1',
       isTilted3dProjection: false,
       values: { length: 50 },
     };
@@ -343,7 +345,7 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     expect(count).toBe(1);
     expect(fakeCanvas.width).toBe(800);
     expect(fakeCanvas.height).toBe(600);
-    expect(drawnTexts).toContain('50.00 mm');
+    expect(drawnTexts).toContain('M1 50.00 mm');
     // Color light-paper export MUST preserve semantic stroke color rather than forcing black!
     expect(strokeStyles).not.toContain('black');
 
@@ -359,6 +361,7 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
         p1Rte: [5050, 5000],
       },
       primaryFormatted: '999.00 mm',
+      primaryLines: ['999.00 mm'],
     };
     drawnTexts.length = 0;
     strokeStyles.length = 0;
@@ -368,8 +371,8 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
       monochrome: true,
       drawCalloutLabels: true,
     });
-    expect(drawnTexts).toContain('50.00 mm');
-    expect(drawnTexts).not.toContain('999.00 mm');
+    expect(drawnTexts).toContain('M1 50.00 mm');
+    expect(drawnTexts).not.toContain('M2 999.00 mm');
     expect(strokeStyles).toContain('black');
   });
 

@@ -13,7 +13,7 @@ import {
   computeXcfRawChecksumParts,
 } from 'xcad-wasm-worker';
 import { getSdkStrings } from './i18n.js';
-import { REMIX_ICON_PATHS } from './icons.js';
+import { REMIX_ICON_PATHS, SDK_ICON_REMIX_COMPONENTS } from './icons.js';
 import {
   SharedGpuContext,
   XCAD_SDK_SCOPED_CSS,
@@ -35,7 +35,7 @@ function pushChunk(chunks: Uint8Array[], tag: string, payload: Uint8Array): void
   chunks.push(b);
 }
 
-async function buildMultiLayoutCompactXcf(activeIndex: 0 | 1): Promise<ArrayBuffer> {
+async function buildMultiLayoutCompactXcf(activeIndex: 0 | 1, insUnits = 4): Promise<ArrayBuffer> {
   const enc = new TextEncoder();
   const strParts: Uint8Array[] = [];
   let strLen = 0;
@@ -68,7 +68,7 @@ async function buildMultiLayoutCompactXcf(activeIndex: 0 | 1): Promise<ArrayBuff
   hdv.setFloat64(16, 100, true);
   hdv.setFloat64(24, 100, true);
   hdv.setFloat32(48, 1.0, true);
-  hdv.setUint16(52, 4, true);
+  hdv.setUint16(52, insUnits, true);
   hdv.setUint8(54, 1);
   hdv.setUint8(55, activeIndex === 1 ? 1 : 0);
   hdv.setUint16(58, 3, true); // encoderVersion = 3
@@ -1155,13 +1155,13 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     canvasEl.dispatch('pointermove', { clientX: 150, clientY: 150 });
     expect(arcSpy).toHaveBeenCalledTimes(1);
     const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
-    expect(overlayEl.drawnTexts).toContain('弧长 1570.80');
-    expect(overlayEl.drawnTexts).toContain('R 500.00 · 弦长 1000.00 · 180.00°');
+    expect(overlayEl.drawnTexts).toContain('弧长 1570.80 mm');
+    expect(overlayEl.drawnTexts).toContain('半径 500.00 mm · 弦长 1000.00 mm · 角度 180.00°');
     canvasEl.dispatch('click', { clientX: 150, clientY: 150 });
     expect(arcSpy).toHaveBeenCalledTimes(2);
     expect(hintTextEl.textContent).toBe('单击圆弧图元，或依次拾取起点、端点、弧上一点');
-    expect(overlayEl.drawnTexts).toContain('弧长 1570.80');
-    expect(overlayEl.drawnTexts).toContain('R 500.00 · 弦长 1000.00 · 180.00°');
+    expect(overlayEl.drawnTexts).toContain('M1 弧长 1570.80 mm');
+    expect(overlayEl.drawnTexts).toContain('半径 500.00 mm · 弦长 1000.00 mm · 角度 180.00°');
     expect(measureEvents).toHaveLength(1);
     expect(measureEvents[0]!.kind).toBe('arc');
     expect(measureEvents[0]!.value).toBeCloseTo(1570.8, 2);
@@ -1173,7 +1173,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     canvasEl.dispatch('click', { clientX: 100, clientY: 100 });
     canvasEl.dispatch('click', { clientX: 200, clientY: 100 });
     expect(measureEvents).toHaveLength(2);
-    expect(overlayEl.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
+    expect(overlayEl.drawnTexts.some((t) => t.startsWith('M2 长度 '))).toBe(true);
     expect(overlayEl.drawnTexts.some((t) => t.startsWith('ΔX '))).toBe(true);
     const toasts = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'toast');
     expect(toasts).toHaveLength(1);
@@ -1802,8 +1802,13 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
       expect(kindOp!.fillStyle).toBe(exp.sec);
       expect(kindOp!.font).toBe('400 11px "Inter","Noto Sans SC",system-ui,sans-serif');
 
+      const idxOp = texts.find((o) => o.text === 'M1');
+      expect(idxOp).toBeTruthy();
+      expect(idxOp!.fillStyle).toBe(exp.warn);
+      expect(idxOp!.font).toBe('500 11px "Inter","Noto Sans SC",system-ui,sans-serif');
+
       const valOp = texts.find(
-        (o) => typeof o.text === 'string' && /^\d+\.\d{2}$/.test(o.text) && o.y === kindOp!.y,
+        (o) => typeof o.text === 'string' && /^\d+\.\d{2} mm$/.test(o.text) && o.y === kindOp!.y,
       );
       expect(valOp).toBeTruthy();
       expect(valOp!.fillStyle).toBe(exp.fg);
@@ -1957,8 +1962,8 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
 
     expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
     expect(getCardRects()).toHaveLength(1);
-    expect(overlayEl.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
-    expect(overlayEl.drawnTexts.some((t) => t.startsWith('面积 '))).toBe(false);
+    expect(overlayEl.drawnTexts.some((t) => t.startsWith('M1 长度 '))).toBe(true);
+    expect(overlayEl.drawnTexts.some((t) => t.includes('面积 '))).toBe(false);
 
     // Select remaining length card -> Delete inside <input> is ignored; Delete on stage removes it
     const remainingCard = getCardRects()[0]!;
@@ -2472,7 +2477,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
       expect(res._scratch.drawOps.some((o) => o.op === 'stroke' && o.strokeStyle === '#f87171')).toBe(
         true,
       );
-      expect(res._scratch.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
+      expect(res._scratch.drawnTexts.some((t) => t.startsWith('M1 长度 '))).toBe(true);
     }
 
     // Monochrome & paperThemeOverride='light' both resolve light-mode high-contrast palette
@@ -2511,6 +2516,488 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     await sdk.screenshot({ drawMarkups: customMarkups, drawMeasurements: customMeasures });
     expect(customMarkups).toHaveBeenCalledTimes(1);
     expect(customMeasures).toHaveBeenCalledTimes(1);
+
+    sdk.destroy();
+  });
+
+  it('exposes exact RiFileCopyLine copy icon and cross-platform scoped CSS resets + neutral expanded tile style', () => {
+    expect(SDK_ICON_REMIX_COMPONENTS.measureScale).toBe('RiPercentLine');
+    expect(SDK_ICON_REMIX_COMPONENTS.copy).toBe('RiFileCopyLine');
+    expect(REMIX_ICON_PATHS.copy).toBe(
+      'M6.9998 6V3C6.9998 2.44772 7.44752 2 7.9998 2H19.9998C20.5521 2 20.9998 2.44772 20.9998 3V17C20.9998 17.5523 20.5521 18 19.9998 18H16.9998V20.9991C16.9998 21.5519 16.5499 22 15.993 22H4.00666C3.45059 22 3 21.5554 3 20.9991L3.0026 7.00087C3.0027 6.44811 3.45264 6 4.00942 6H6.9998ZM5.00242 8L5.00019 20H14.9998V8H5.00242ZM8.9998 6H16.9998V16H18.9998V4H8.9998V6Z',
+    );
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage input[type="number"]::-webkit-outer-spin-button',
+    );
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage input[type="number"]::-webkit-inner-spin-button',
+    );
+    expect(XCAD_SDK_SCOPED_CSS).toContain('-moz-appearance:textfield');
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage input[type="search"]::-webkit-search-cancel-button',
+    );
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage .xcad-sdk-scale-prefix,.xcad-sdk-stage .xcad-sdk-scale-input { font-family:inherit; font-variant-numeric:tabular-nums }',
+    );
+    expect(XCAD_SDK_SCOPED_CSS).toContain(
+      '.xcad-sdk-stage .xcad-sdk-tool-tile.is-expanded{background:var(--sc);border-color:var(--ol);color:var(--fg);font-weight:500}',
+    );
+  });
+
+  it('decouples setProportion disclosure toggle from active measure tool radio highlight/hint and commits decimal text input only on Enter/blur/Apply', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    // Activate coordinate tool
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'coordinate')[0]!.click();
+
+    const getCoordBtn = () =>
+      stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'coordinate')[0]!;
+    const getScaleBtn = () =>
+      stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'setProportion')[0]!;
+    const getHintText = () =>
+      stage.queryAll((el) => el.getAttribute('data-xcad-measure-hint-text') === '1')[0]!.textContent;
+
+    expect(getCoordBtn().getAttribute('role')).toBe('radio');
+    expect(getCoordBtn().getAttribute('aria-checked')).toBe('true');
+    expect(getCoordBtn().classList.contains('is-active')).toBe(true);
+    expect(getScaleBtn().getAttribute('role')).toBeNull();
+    expect(getScaleBtn().getAttribute('aria-expanded')).toBe('false');
+    expect(getScaleBtn().classList.contains('is-active')).toBe(false);
+    expect(getScaleBtn().classList.contains('is-expanded')).toBe(false);
+    expect(getScaleBtn().children).toHaveLength(2);
+    expect(getScaleBtn().queryAll((el) => el.tagName === 'SPAN')[0]!.textContent).toBe('设置比例');
+
+    // Open scale drawer -> coordinate tool MUST keep .is-active, aria-checked="true", and its step hint!
+    getScaleBtn().click();
+    expect(getScaleBtn().getAttribute('aria-expanded')).toBe('true');
+    expect(getScaleBtn().classList.contains('is-expanded')).toBe(true);
+    expect(getScaleBtn().classList.contains('is-active')).toBe(false);
+    expect(getCoordBtn().classList.contains('is-active')).toBe(true);
+    expect(getCoordBtn().getAttribute('aria-checked')).toBe('true');
+    expect(getHintText()).toBe('捕捉任意端点或交点，读取世界坐标系 (X, Y)');
+
+    // Scale input uses type="text" and inputmode="decimal"
+    const getScaleInput = () =>
+      stage.queryAll((el) => el.getAttribute('data-xcad-measure-scale-input') === '1')[0]!;
+    const scaleInput = getScaleInput();
+    expect(scaleInput.type).toBe('text');
+    expect(scaleInput.getAttribute('inputmode')).toBe('decimal');
+    expect(scaleInput.value).toBe('1');
+
+    // Typing via @input must NOT commit prematurely
+    scaleInput.value = '150';
+    scaleInput.dispatch('input');
+    expect(sdk.measures.proportion).toBe(1);
+
+    // Invalid / malformed values on blur revert input text to current proportion (1) without committing partial prefix
+    for (const bad of ['-5', '0', '1:100', '1,5', '100abc']) {
+      getScaleInput().value = bad;
+      getScaleInput().dispatch('blur');
+      expect(sdk.measures.proportion).toBe(1);
+      expect(getScaleInput().value).toBe('1');
+    }
+
+    // Valid value commits on blur
+    getScaleInput().value = '150';
+    getScaleInput().dispatch('blur');
+    expect(sdk.measures.proportion).toBe(150);
+    expect(getScaleInput().value).toBe('150');
+
+    // Valid value commits on Enter
+    getScaleInput().value = '50';
+    getScaleInput().dispatch('keydown', { key: 'Enter' });
+    expect(sdk.measures.proportion).toBe(50);
+
+    // Re-open if closed and commit via Apply button
+    if (stage.queryAll((el) => el.getAttribute('data-xcad-measure-scale-drawer') === '1').length === 0) {
+      getScaleBtn().click();
+    }
+    getScaleInput().value = '20';
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-scale-apply') === '1')[0]!.click();
+    expect(sdk.measures.proportion).toBe(20);
+
+    sdk.destroy();
+  });
+
+  it('renders 图三 plain Chinese + units callouts, live coordinate preview, amber M1..Mn index, and capsule/Ctrl+C copy with check feedback', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const origClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard');
+    Object.defineProperty(globalThis.navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const sdk = new XCadSDK({
+        container: container as unknown as HTMLElement,
+        disableWorker: true,
+      });
+      await sdk.render(modelBuf.slice(0));
+
+      const stage = sdk.getStageElement() as unknown as MiniEl;
+      const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+      const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
+
+      // 1. Live coordinate cursor preview before any click
+      stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+      stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'coordinate')[0]!.click();
+      canvasEl.dispatch('pointermove', { clientX: 200, clientY: 200 });
+      expect(
+        overlayEl.drawnTexts.some((t) => /^坐标 X -?\d+\.\d{2} mm · Y -?\d+\.\d{2} mm$/.test(t)),
+      ).toBe(true);
+
+      // Click to commit coordinate as M1
+      canvasEl.dispatch('click', { clientX: 120, clientY: 100, detail: 1 });
+      expect(
+        overlayEl.drawnTexts.some((t) => /^M1 坐标 X -?\d+\.\d{2} mm · Y -?\d+\.\d{2} mm$/.test(t)),
+      ).toBe(true);
+
+      // 2. Commit length as M2 -> check 图三 plain Chinese + units format
+      stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'length')[0]!.click();
+      canvasEl.dispatch('click', { clientX: 120, clientY: 320, detail: 1 });
+      canvasEl.dispatch('click', { clientX: 280, clientY: 320, detail: 1 });
+      expect(overlayEl.drawnTexts.some((t) => /^M2 长度 \d+\.\d{2} mm$/.test(t))).toBe(true);
+      expect(
+        overlayEl.drawnTexts.some((t) =>
+          /^ΔX -?\d+\.\d{2} mm · ΔY -?\d+\.\d{2} mm · 角度 \d+\.\d{2}°$/.test(t),
+        ),
+      ).toBe(true);
+
+      // Select M2 card -> check capsule amber M2 index & 复制 button
+      const cards = overlayEl.drawOps.filter((o) => o.op === 'roundRect') as Array<{
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+      }>;
+      const m2Card = cards[1]!;
+      canvasEl.dispatch('pointerdown', {
+        button: 0,
+        pointerId: 31,
+        clientX: m2Card.x + 10,
+        clientY: m2Card.y + 10,
+      });
+      doc.defaultView.dispatch('pointerup', { pointerId: 31 });
+
+      const capsule = stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')[0]!;
+      expect(capsule).toBeTruthy();
+      const idxBadge = capsule.queryAll((el) => el.getAttribute('data-xcad-measure-index') !== null)[0]!;
+      expect(idxBadge.getAttribute('data-xcad-measure-index')).toBe('M2');
+      expect(idxBadge.textContent).toBe('M2');
+
+      const copyBtn = capsule.queryAll((el) => el.getAttribute('data-xcad-measure-action') === 'copy')[0]!;
+      expect(copyBtn).toBeTruthy();
+      expect(copyBtn.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.copy,
+      );
+
+      // Click copy -> writes formatMeasurementCopyText output and switches icon to check ONLY after writeText resolves
+      copyBtn.click();
+      expect(writeText).toHaveBeenCalledTimes(1);
+      const copied1 = writeText.mock.calls[0]![0] as string;
+      expect(copied1).toMatch(
+        /^M2 长度 \d+\.\d{2} mm（ΔX -?\d+\.\d{2} mm · ΔY -?\d+\.\d{2} mm · 角度 \d+\.\d{2}°）$/,
+      );
+      expect(copyBtn.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.copy,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(copyBtn.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.check,
+      );
+
+      // Ctrl+C while selected copies the same formatted text
+      doc.dispatch('keydown', {
+        key: 'c',
+        ctrlKey: true,
+        repeat: false,
+        target: stage,
+        preventDefault: () => {},
+      });
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(writeText.mock.calls[1]![0]).toBe(copied1);
+
+      // Rejected clipboard writeText MUST NOT show check feedback on newly selected M1
+      const m1Card = cards[0]!;
+      canvasEl.dispatch('pointerdown', {
+        button: 0,
+        pointerId: 32,
+        clientX: m1Card.x + 10,
+        clientY: m1Card.y + 10,
+      });
+      doc.defaultView.dispatch('pointerup', { pointerId: 32 });
+      expect(
+        stage
+          .queryAll((el) => el.getAttribute('data-xcad-measure-index') !== null)[0]!
+          .getAttribute('data-xcad-measure-index'),
+      ).toBe('M1');
+      const copyBtnM1 = stage.queryAll((el) => el.getAttribute('data-xcad-measure-action') === 'copy')[0]!;
+      expect(copyBtnM1.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.copy,
+      );
+      writeText.mockRejectedValueOnce(new Error('denied'));
+      copyBtnM1.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(copyBtnM1.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.copy,
+      );
+
+      // Missing clipboard MUST NOT show check feedback
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      copyBtnM1.click();
+      await Promise.resolve();
+      expect(copyBtnM1.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.copy,
+      );
+
+      // Delayed resolution after switching selection MUST NOT mark newly selected card as copied
+      let resolveDelayed!: () => void;
+      const delayedWrite = vi.fn(
+        () =>
+          new Promise<void>((res) => {
+            resolveDelayed = res;
+          }),
+      );
+      Object.defineProperty(globalThis.navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: delayedWrite },
+      });
+      copyBtnM1.click();
+      canvasEl.dispatch('pointerdown', {
+        button: 0,
+        pointerId: 33,
+        clientX: m2Card.x + 10,
+        clientY: m2Card.y + 10,
+      });
+      doc.defaultView.dispatch('pointerup', { pointerId: 33 });
+      resolveDelayed();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(copyBtnM1.queryAll((el) => el.tagName === 'PATH')[0]!.getAttribute('d')).toBe(
+        REMIX_ICON_PATHS.copy,
+      );
+
+      sdk.destroy();
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(globalThis.navigator, 'clipboard', origClipboard);
+      } else {
+        delete (globalThis.navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it('recalculates committed M1..Mn cards live on committed proportion change without premature typing jump and isolates proportions per layout and file', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const paperBuf = await buildMultiLayoutCompactXcf(1);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0), { fileId: 'file-A' });
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
+
+    // 1. Commit M1 length, M2 area, M3 angle at proportion 1
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 100, clientY: 200, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 200, detail: 1 });
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'area')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 300, clientY: 200, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 400, clientY: 200, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 400, clientY: 300, detail: 1 });
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'angle')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 100, clientY: 400, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 400, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 100, clientY: 300, detail: 1 });
+
+    const parseCardVal = (prefix: string): number => {
+      const line = overlayEl.drawnTexts.find((t) => t.startsWith(prefix));
+      expect(line).toBeTruthy();
+      const m = /(\d+\.\d+)/.exec(line!.slice(prefix.length));
+      expect(m).toBeTruthy();
+      return Number.parseFloat(m![1]!);
+    };
+    const len1 = parseCardVal('M1 长度 ');
+    const area1 = parseCardVal('M2 面积 ');
+    const ang1 = parseCardVal('M3 角度 ');
+    expect(len1).toBeGreaterThan(0);
+    expect(area1).toBeGreaterThan(0);
+    expect(ang1).toBeCloseTo(90, 1);
+
+    // 2. Open scale drawer and type '2' via input event ONLY -> NO premature jump!
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'setProportion')[0]!.click();
+    const scaleInput = stage.queryAll((el) => el.getAttribute('data-xcad-measure-scale-input') === '1')[0]!;
+    scaleInput.value = '2';
+    scaleInput.dispatch('input');
+    expect(sdk.measures.proportion).toBe(1);
+    expect(parseCardVal('M1 长度 ')).toBeCloseTo(len1, 4);
+    expect(parseCardVal('M2 面积 ')).toBeCloseTo(area1, 4);
+    expect(parseCardVal('M3 角度 ')).toBeCloseTo(ang1, 4);
+
+    // 3. Commit via Enter -> M1 scales by 2, M2 area scales by 4, M3 angle stays invariant!
+    scaleInput.dispatch('keydown', { key: 'Enter' });
+    expect(sdk.measures.proportion).toBe(2);
+    expect(parseCardVal('M1 长度 ')).toBeCloseTo(len1 * 2, 1);
+    expect(parseCardVal('M2 面积 ')).toBeCloseTo(area1 * 4, 0);
+    expect(parseCardVal('M3 角度 ')).toBeCloseTo(ang1, 4);
+
+    // 4. Reset back to 1 -> exact original values restored with zero drift
+    sdk.measures.setProportion(1);
+    expect(parseCardVal('M1 长度 ')).toBeCloseTo(len1, 4);
+    expect(parseCardVal('M2 面积 ')).toBeCloseTo(area1, 4);
+
+    // 5. Layout & file isolation: Model=5 -> Paper defaults to 1 -> Paper=10 -> back to Model restores 5 -> file-B starts at 1
+    sdk.measures.setProportion(5);
+    expect(sdk.measures.proportion).toBe(5);
+
+    await sdk.render(paperBuf.slice(0), { fileId: 'file-A' });
+    expect(sdk.measures.proportion).toBe(1);
+    sdk.measures.setProportion(10);
+    expect(sdk.measures.proportion).toBe(10);
+
+    await sdk.render(modelBuf.slice(0), { fileId: 'file-A' });
+    expect(sdk.measures.proportion).toBe(5);
+
+    await sdk.render(modelBuf.slice(0), { fileId: 'file-B' });
+    expect(sdk.measures.proportion).toBe(1);
+
+    sdk.destroy();
+  });
+
+  it('converts $INSUNITS=1 (inches) to mm across committed/live measurements, preserves pre-render setProportion, and isolates omitted-fileId renders', async () => {
+    const inchBuf = await buildMultiLayoutCompactXcf(0, 1); // $INSUNITS=1 (Inches -> 25.4 mm/unit)
+    const mmBuf = await buildMultiLayoutCompactXcf(0, 4);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+
+    // 1. setProportion() called BEFORE first render() must survive initial load
+    expect(sdk.measures.setProportion(2)).toBe(2);
+    await sdk.render(inchBuf.slice(0));
+    expect(sdk.measures.proportion).toBe(2);
+
+    // 2. $INSUNITS=1 (inches) converts raw drawing units by 25.4 mm/unit (* proportion)
+    const viewer = sdk.getViewer();
+    const modelSpace = {
+      kind: 'model' as const,
+      spaceCode: -1 as const,
+      viewportId: null,
+      viewportScale: 1 as const,
+      linearScale: 1 as const,
+      isTilted3dProjection: false as const,
+    };
+    vi.spyOn(viewer, 'measureLengthBetweenWorld').mockReturnValue({
+      kind: 'length',
+      space: modelSpace,
+      spaceKey: 'model',
+      rawLength: 1,
+      rawDx: 1,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [1, 0],
+      p0True: [0, 0],
+      p1True: [1, 0],
+    });
+    vi.spyOn(viewer, 'measureCoordinateAtWorld').mockReturnValue({
+      kind: 'coordinate',
+      space: modelSpace,
+      spaceKey: 'model',
+      rawX: 1,
+      rawY: 2,
+      wcs3d: [1, 2, 0],
+      pointRte: [1, 2],
+    });
+    vi.spyOn(viewer, 'measurePolygonAreaWorld').mockReturnValue({
+      kind: 'area',
+      mode: 'polygon',
+      space: modelSpace,
+      spaceKey: 'model',
+      rawArea: 1,
+      rawPerimeter: 4,
+      isSelfIntersecting: false,
+      pointsRte: [[0, 0], [1, 0], [1, 1], [0, 1]],
+      ringLoopsRte: [],
+      centroidRte: [0.5, 0.5],
+      bboxRte: [0, 0, 1, 1],
+    });
+
+    sdk.measures.setProportion(1);
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    // Length: 1 inch -> 25.40 mm
+    canvasEl.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 100, detail: 1 });
+    expect(overlayEl.drawnTexts).toContain('M1 长度 25.40 mm');
+
+    // Area: 1 sq inch -> 645.16 mm², perimeter 4 in -> 101.60 mm
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'area')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 100, clientY: 200, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 200, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 300, detail: 1 });
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+    expect(overlayEl.drawnTexts).toContain('M2 面积 645.16 mm²');
+    expect(overlayEl.drawnTexts).toContain('周长 101.60 mm');
+
+    // Live coordinate preview: (1, 2) in -> X 25.40 mm · Y 50.80 mm
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'coordinate')[0]!.click();
+    canvasEl.dispatch('pointermove', { clientX: 150, clientY: 150 });
+    expect(overlayEl.drawnTexts).toContain('坐标 X 25.40 mm · Y 50.80 mm');
+
+    // 1-point arc chord draft: 1 in -> 弦长 25.40 mm
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'arc')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvasEl.dispatch('pointermove', { clientX: 200, clientY: 100 });
+    expect(overlayEl.drawnTexts).toContain('弦长 25.40 mm');
+
+    // 3. Omitted fileId isolation: set proportion=7 on drawing 1, then render drawing 2 without fileId -> resets to 1
+    sdk.measures.setProportion(7);
+    expect(sdk.measures.proportion).toBe(7);
+    await sdk.render(mmBuf.slice(0));
+    expect(sdk.measures.proportion).toBe(1);
 
     sdk.destroy();
   });

@@ -40,18 +40,22 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
     expect(panel.classes().join(' ')).toContain('var(--xcad-left-rail-top');
     expect(panel.get('h2').text().trim()).toBe('测量');
 
-    // 2x3 radiogroup with exact 6 Stitch options
+    // Pure 5-tool radiogroup + 6th scale disclosure toggle (NOT role="radio")
     const radioGroup = wrapper.get('[role="radiogroup"]');
     const radios = radioGroup.findAll('[role="radio"]');
-    expect(radios).toHaveLength(6);
+    expect(radios).toHaveLength(5);
     expect(radios.map((r) => r.text().trim())).toEqual([
       '测量长度',
       '测量面积',
       '测量坐标',
       '测量弧长',
       '测量角度',
-      '设置比例',
     ]);
+    const scaleToggle = wrapper.get('[data-testid="measure-mode-scale"]');
+    expect(scaleToggle.attributes('role')).toBeUndefined();
+    expect(scaleToggle.attributes('aria-expanded')).toBe('false');
+    expect(scaleToggle.attributes('aria-controls')).toBe('measure-scale-drawer');
+    expect(scaleToggle.text().trim()).toBe('设置比例');
     expect(wrapper.get('[data-testid="measure-mode-length"]').attributes('aria-checked')).toBe(
       'true',
     );
@@ -97,12 +101,18 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
     expect(spaceSpans[1]?.classes()).toContain('leading-none');
     expect(spaceSpans[1]?.classes()).toContain('font-medium');
     expect(spaceSpans[1]?.classes()).not.toContain('font-mono');
-    expect(wrapper.get('[data-testid="measure-mode-scale"]').attributes('aria-checked')).toBe(
+    // Expanding scale drawer preserves active measurement tool highlight & does not steal radio state
+    expect(wrapper.get('[data-testid="measure-mode-scale"]').attributes('aria-expanded')).toBe(
+      'true',
+    );
+    expect(wrapper.get('[data-testid="measure-mode-length"]').attributes('aria-checked')).toBe(
       'true',
     );
 
     // Blurring unchanged scale input MUST NOT re-emit rounded 0.333333 calibration factor
     const scaleInput = wrapper.get('[data-testid="measure-scale-input"]');
+    expect(scaleInput.attributes('type')).toBe('text');
+    expect(scaleInput.attributes('inputmode')).toBe('decimal');
     expect(scaleInput.attributes('aria-label')).toBe('图纸测量比例分母');
     expect(scaleInput.classes()).toContain('font-sans');
     expect(scaleInput.classes()).toContain('text-control');
@@ -112,8 +122,10 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
     await scaleInput.trigger('blur');
     expect(wrapper.emitted('update:calibrationFactor')).toBeUndefined();
 
-    // Typing 100 in 1 : [N] input emits calibrationFactor = 100 immediately
+    // Typing 100 in 1 : [N] input does NOT emit on @input; commits only on Enter or blur
     await scaleInput.setValue('100');
+    expect(wrapper.emitted('update:calibrationFactor')).toBeUndefined();
+    await scaleInput.trigger('keydown', { key: 'Enter' });
     expect(wrapper.emitted('update:calibrationFactor')?.[0]).toEqual([100]);
 
     // Clicking 两点拾取校准 emits startTwoPointPick
@@ -393,7 +405,7 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
 });
 
 describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () => {
-  it('renders compact unit/precision/scale settings strip, M1..Mn rows, and focus/copy/delete actions', async () => {
+  it('renders symmetric 2-column unit/precision settings strip, per-row spaceScaleBadge, M1..Mn rows, and focus/copy/delete actions', async () => {
     const store = new MeasurementSessionStore();
     const space: MeasureSpaceDescriptor = {
       kind: 'model',
@@ -403,6 +415,7 @@ describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () 
       linearScale: 1,
       isTilted3dProjection: false,
     };
+    store.setCalibrationFactor('doc:m', 'model', 100, '1:100');
     store.addItem('doc:m', {
       kind: 'length',
       space,
@@ -425,14 +438,13 @@ describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () 
         selectedId: items[0]!.record.id,
         displayUnit: 'mm',
         precision: 2,
-        calibrationFactor: 100,
-        calibrationPresetLabel: '1:100',
-        hasSourceUnitOverride: false,
       },
       attachTo: document.body,
     });
 
     expect(wrapper.find('[data-testid="btn-measure-export-csv"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-measure-calibration"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-unit-equivalents"]').exists()).toBe(false);
     expect(wrapper.find('.font-mono').exists()).toBe(false);
     expect(wrapper.find('select').exists()).toBe(false);
     const ledgerCount = wrapper.get('[data-testid="measure-ledger-count"]');
@@ -443,12 +455,10 @@ describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () 
 
     const settingsStrip = wrapper.get('[data-testid="measure-ledger-settings-strip"]');
     expect(settingsStrip.classes()).toContain('grid');
-    expect(settingsStrip.classes()).toContain('grid-cols-3');
+    expect(settingsStrip.classes()).toContain('grid-cols-2');
 
     const unitSelect = wrapper.get('[data-testid="measure-unit-select"]');
     const precisionSelect = wrapper.get('[data-testid="measure-precision-select"]');
-    const calBtn = wrapper.get('[data-testid="btn-measure-calibration"]');
-    const scaleBadge = wrapper.get('[data-testid="measure-ledger-scale-badge"]');
     expect(unitSelect.classes()).toContain('font-sans');
     expect(unitSelect.classes()).toContain('text-control');
     expect(unitSelect.classes()).toContain('leading-none');
@@ -461,30 +471,9 @@ describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () 
     expect(precisionSelect.text()).toContain('精度');
     expect(precisionSelect.text()).toContain('2位');
     expect(precisionSelect.attributes('aria-label')).toBe('测量小数精度 2位');
-    expect(scaleBadge.classes()).toContain('font-sans');
-    expect(scaleBadge.classes()).toContain('text-control');
-    expect(scaleBadge.classes()).toContain('leading-none');
-    expect(scaleBadge.text()).toContain('1:100');
-    expect(calBtn.text()).toContain('比例');
-    expect(calBtn.attributes('aria-label')).toBe('比例校准与源单位设置 1:100');
-    // Active calibration (1:100 != 1:1) lights amber emphasis
-    expect(calBtn.classes()).toContain('border-focus-accent-border');
-    expect(calBtn.classes()).toContain('bg-focus-accent-surface');
-    expect(calBtn.classes()).toContain('text-focus-accent');
-
-    // Reset to 1:1 with no source unit override -> neutral state
-    await wrapper.setProps({ calibrationFactor: 1, calibrationPresetLabel: '1:1', hasSourceUnitOverride: false });
-    expect(calBtn.classes()).not.toContain('bg-focus-accent-surface');
-    expect(calBtn.classes()).toContain('bg-surface');
-    expect(calBtn.attributes('aria-label')).toBe('比例校准与源单位设置 1:1');
-
-    // Manual source unit override even at 1:1 -> amber emphasis
-    await wrapper.setProps({ hasSourceUnitOverride: true });
-    expect(calBtn.classes()).toContain('border-focus-accent-border');
-    expect(calBtn.classes()).toContain('bg-focus-accent-surface');
-    expect(calBtn.classes()).toContain('text-focus-accent');
-
-    expect(wrapper.get('[data-testid="measure-unit-equivalents"]').text()).toContain('100.00');
+    expect(
+      wrapper.get('[data-testid="measure-ledger-row-space-scale"]').text().trim(),
+    ).toBe('模型空间 · 1:100');
 
     // Open themed Unit listbox popover -> first-open auto-focuses current option -> click 'm' -> emits update:displayUnit
     await unitSelect.trigger('click');
@@ -634,12 +623,16 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
 
-    // 4. Inline scale input updates calibration badge immediately
+    // 4. Inline scale input commits on Enter (not on @input) and displays reset control when != 1
     await wrapper.get('[data-testid="measure-mode-scale"]').trigger('click');
     await nextTick();
-    await wrapper.get('[data-testid="measure-scale-input"]').setValue('50');
+    const scaleInput = wrapper.get('[data-testid="measure-scale-input"]');
+    await scaleInput.setValue('50');
     await nextTick();
-    expect(wrapper.get('[data-testid="measure-ledger-scale-badge"]').text()).toBe('1:50');
+    expect(wrapper.find('[data-testid="btn-measure-scale-reset"]').exists()).toBe(false);
+    await scaleInput.trigger('keydown', { key: 'Enter' });
+    await nextTick();
+    expect(wrapper.find('[data-testid="btn-measure-scale-reset"]').exists()).toBe(true);
 
     // 5. Exit Path 1: Click 平移 -> returns to pan mode; re-entering remembers ledger preference (true)
     await wrapper.get('[data-testid="tool-pan"]').trigger('click');

@@ -17,11 +17,14 @@ import { XCadViewer } from './index.js';
 import {
   MeasurementSessionStore,
   evaluateThreePointArcDraft,
+  formatCalibrationScaleBadge,
+  formatEvaluatedSpaceScaleBadge,
+  formatMeasurementCopyText,
   resolveInsunitsToMm,
   serializeMeasurementsCsv,
   solveThreePointDirectedArc,
   type MeasureSpaceDescriptor,
-} from './measurement.js';
+} from './index.js';
 
 const MODEL_SPACE: MeasureSpaceDescriptor = {
   kind: 'model',
@@ -830,5 +833,479 @@ describe('M3c XCadViewer End-to-End WASM Measurement APIs (Cycle 11)', () => {
     expect(shiftedArc.arcLength).toBeCloseTo(baseArc.arcLength, 9);
     expect(shiftedArc.startAngleRad).toBeCloseTo(baseArc.startAngleRad, 9);
     expect(shiftedArc.sweepAngleRad).toBeCloseTo(baseArc.sweepAngleRad, 9);
+  });
+
+  it('formats calibration scale badges and evaluated space·scale badges cleanly across model, paper, and viewports', () => {
+    expect(formatCalibrationScaleBadge(1)).toBe('1:1');
+    expect(formatCalibrationScaleBadge(Number.NaN)).toBe('1:1');
+    expect(formatCalibrationScaleBadge(100, '1:100')).toBe('1:100');
+    expect(formatCalibrationScaleBadge(150)).toBe('1:150');
+    expect(formatCalibrationScaleBadge(150, '1:100')).toBe('1:150');
+    expect(formatCalibrationScaleBadge(0.5)).toBe('2:1');
+    expect(formatCalibrationScaleBadge(0.5, '2:1')).toBe('2:1');
+    expect(formatCalibrationScaleBadge(1.25)).toBe('×1.25');
+    expect(formatCalibrationScaleBadge(0.003)).toBe('×0.003');
+    expect(formatCalibrationScaleBadge(0.00123)).toBe('×0.0012');
+
+    expect(formatEvaluatedSpaceScaleBadge(MODEL_SPACE, 1, '1:1')).toBe('模型空间 · 1:1');
+    expect(formatEvaluatedSpaceScaleBadge(MODEL_SPACE, 150, null)).toBe('模型空间 · 1:150');
+    expect(formatEvaluatedSpaceScaleBadge(PAPER_SPACE, 1)).toBe('图纸空间 · 1:1');
+    expect(formatEvaluatedSpaceScaleBadge(PAPER_SPACE, 50, '1:50')).toBe('图纸空间 · 1:50');
+
+    const vp1: MeasureSpaceDescriptor = {
+      kind: 'viewport',
+      spaceCode: 1,
+      viewportId: 1,
+      viewportScale: 0.01,
+      linearScale: 100,
+      isTilted3dProjection: false,
+    };
+    const vpEnlarged: MeasureSpaceDescriptor = {
+      kind: 'viewport',
+      spaceCode: 3,
+      viewportId: 3,
+      viewportScale: 2,
+      linearScale: 0.5,
+      isTilted3dProjection: false,
+    };
+    expect(formatEvaluatedSpaceScaleBadge(vp1, 1)).toBe('视口 #1 · 1:100');
+    expect(formatEvaluatedSpaceScaleBadge(vp1, 1.5)).toBe('视口 #1 · 1:150');
+    expect(formatEvaluatedSpaceScaleBadge(vp1, 1.2345)).toBe('视口 #1 · ×123.45');
+    expect(formatEvaluatedSpaceScaleBadge(vpEnlarged, 1)).toBe('视口 #3 · 2:1');
+  });
+
+  it('evaluates all 6 measurement kinds in 图三 plain Chinese + units format with primaryLines, secondaryLines, and spaceScaleBadge', () => {
+    const store = new MeasurementSessionStore();
+    const sKey = 'doc-fmt:model';
+    const meta = { insUnits: 4, measurement: 1 };
+
+    const lenRec = store.addItem(sKey, {
+      kind: 'length',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawLength: 12598.91,
+      rawDx: 9650,
+      rawDy: 8100,
+      angleDeg: 40.01,
+      p0Rte: [0, 0],
+      p1Rte: [9650, 8100],
+      p0True: [0, 0],
+      p1True: [9650, 8100],
+    });
+    const evLen = store.evaluateItem(lenRec, meta);
+    expect(evLen.primaryFormatted).toBe('12598.91 mm');
+    expect(evLen.primaryLines).toEqual(['12598.91 mm']);
+    expect(evLen.secondaryFormatted).toBe('ΔX 9650.00 mm · ΔY 8100.00 mm · 角度 40.01°');
+    expect(evLen.secondaryLines).toEqual(['ΔX 9650.00 mm', 'ΔY 8100.00 mm', '角度 40.01°']);
+    expect(evLen.spaceScaleBadge).toBe('模型空间 · 1:1');
+
+    const poly0 = store.addItem(sKey, {
+      kind: 'polyline',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawTotalLength: 0,
+      rawSegmentLengths: [],
+      pointsRte: [],
+      pointsTrue: [],
+    });
+    const evPoly0 = store.evaluateItem(poly0, meta);
+    expect(evPoly0.primaryFormatted).toBe('0.00 mm');
+    expect(evPoly0.primaryLines).toEqual(['0.00 mm']);
+    expect(evPoly0.secondaryFormatted).toBe('共 0 段');
+    expect(evPoly0.secondaryLines).toEqual(['共 0 段']);
+
+    const poly2 = store.addItem(sKey, {
+      kind: 'polyline',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawTotalLength: 180,
+      rawSegmentLengths: [60, 120],
+      pointsRte: [[0, 0], [60, 0], [60, 120]],
+      pointsTrue: [[0, 0], [60, 0], [60, 120]],
+    });
+    const evPoly2 = store.evaluateItem(poly2, meta);
+    expect(evPoly2.primaryFormatted).toBe('180.00 mm');
+    expect(evPoly2.primaryLines).toEqual(['180.00 mm']);
+    expect(evPoly2.secondaryFormatted).toBe('共 2 段 · 60.00 + 120.00 mm');
+    expect(evPoly2.secondaryLines).toEqual(['共 2 段', '60.00 + 120.00 mm']);
+
+    const poly7 = store.addItem(sKey, {
+      kind: 'polyline',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawTotalLength: 70,
+      rawSegmentLengths: [10, 10, 10, 10, 10, 10, 10],
+      pointsRte: [],
+      pointsTrue: [],
+    });
+    const evPoly7 = store.evaluateItem(poly7, meta);
+    expect(evPoly7.secondaryFormatted).toBe('共 7 段 · 10.00 + 10.00 + 10.00 + 10.00 + ... mm');
+    expect(evPoly7.secondaryLines).toEqual(['共 7 段', '10.00 + 10.00 + 10.00 + 10.00 + ... mm']);
+
+    const areaRec = store.addItem(sKey, {
+      kind: 'area',
+      mode: 'polygon',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArea: 22445830.22,
+      rawPerimeter: 23544.46,
+      isSelfIntersecting: false,
+      pointsRte: [],
+      ringLoopsRte: [],
+      centroidRte: [0, 0],
+      bboxRte: [0, 0, 10, 10],
+    });
+    const evArea = store.evaluateItem(areaRec, meta);
+    expect(evArea.primaryFormatted).toBe('22445830.22 mm²');
+    expect(evArea.primaryLines).toEqual(['22445830.22 mm²']);
+    expect(evArea.secondaryFormatted).toBe('周长 23544.46 mm');
+    expect(evArea.secondaryLines).toEqual(['周长 23544.46 mm']);
+
+    const coordRec = store.addItem(sKey, {
+      kind: 'coordinate',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawX: -58051.09,
+      rawY: -1238900.53,
+      wcs3d: [-58051.09, -1238900.53, 0],
+      pointRte: [-58051.09, -1238900.53],
+    });
+    const evCoord = store.evaluateItem(coordRec, meta);
+    expect(evCoord.primaryFormatted).toBe('X -58051.09 mm · Y -1238900.53 mm');
+    expect(evCoord.primaryLines).toEqual(['X -58051.09 mm', 'Y -1238900.53 mm']);
+    expect(evCoord.secondaryFormatted).toBe('');
+    expect(evCoord.secondaryLines).toEqual([]);
+
+    const arcRec = store.addItem(sKey, {
+      kind: 'arc',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArcLength: 6389.03,
+      rawRadius: 3871.3,
+      rawChordLength: 5688.25,
+      centralAngleDeg: 94.56,
+      centerRte: [0, 0],
+      startAngleRad: 0,
+      sweepAngleRad: 1.65,
+      pointsRte: [],
+    });
+    const evArc = store.evaluateItem(arcRec, meta);
+    expect(evArc.primaryFormatted).toBe('6389.03 mm');
+    expect(evArc.primaryLines).toEqual(['6389.03 mm']);
+    expect(evArc.secondaryFormatted).toBe('半径 3871.30 mm · 弦长 5688.25 mm · 角度 94.56°');
+    expect(evArc.secondaryLines).toEqual(['半径 3871.30 mm', '弦长 5688.25 mm', '角度 94.56°']);
+
+    const arcCollinear = store.addItem(sKey, {
+      kind: 'arc',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArcLength: 100,
+      rawRadius: 0,
+      rawChordLength: 100,
+      centralAngleDeg: 0,
+      centerRte: [50, 0],
+      startAngleRad: 0,
+      sweepAngleRad: 0,
+      pointsRte: [],
+    });
+    const evArcCol = store.evaluateItem(arcCollinear, meta);
+    expect(evArcCol.secondaryFormatted).toBe('弦长 100.00 mm · 角度 0.00°');
+    expect(evArcCol.secondaryLines).toEqual(['弦长 100.00 mm', '角度 0.00°']);
+
+    const angRec = store.addItem(sKey, {
+      kind: 'angle',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      angleDeg: 20.43,
+      supplementaryDeg: 159.57,
+      isParallel: false,
+      vertexRte: [0, 0],
+      vertexTrue: [0, 0],
+      ray1AngleRad: 0,
+      ray2AngleRad: 0.35,
+      pointsRte: [],
+    });
+    const evAng = store.evaluateItem(angRec, meta);
+    expect(evAng.primaryFormatted).toBe('20.43°');
+    expect(evAng.primaryLines).toEqual(['20.43°']);
+    expect(evAng.secondaryFormatted).toBe('补角 159.57°');
+    expect(evAng.secondaryLines).toEqual(['补角 159.57°']);
+
+    const angPar = store.addItem(sKey, {
+      kind: 'angle',
+      mode: 'two-line',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      angleDeg: 0,
+      supplementaryDeg: 180,
+      isParallel: true,
+      vertexRte: [0, 0],
+      vertexTrue: [0, 0],
+      ray1AngleRad: 0,
+      ray2AngleRad: 0,
+      pointsRte: [],
+    });
+    const evAngPar = store.evaluateItem(angPar, meta);
+    expect(evAngPar.primaryFormatted).toBe('0.00°（平行）');
+    expect(evAngPar.primaryLines).toEqual(['0.00°（平行）']);
+    expect(evAngPar.secondaryFormatted).toBe('补角 180.00°');
+    expect(evAngPar.secondaryLines).toEqual(['补角 180.00°']);
+  });
+
+  it('formats full copy text via formatMeasurementCopyText with optional M# prefix and parenthesized secondary details', () => {
+    const store = new MeasurementSessionStore();
+    const sKey = 'doc-copy:model';
+    const meta = { insUnits: 4, measurement: 1 };
+
+    const arcRec = store.addItem(sKey, {
+      kind: 'arc',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArcLength: 6389.03,
+      rawRadius: 3871.3,
+      rawChordLength: 5688.25,
+      centralAngleDeg: 94.56,
+      centerRte: [0, 0],
+      startAngleRad: 0,
+      sweepAngleRad: 1.65,
+      pointsRte: [],
+    });
+    const coordRec = store.addItem(sKey, {
+      kind: 'coordinate',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawX: -58051.09,
+      rawY: -1238900.53,
+      wcs3d: [-58051.09, -1238900.53, 0],
+      pointRte: [-58051.09, -1238900.53],
+    });
+    const polyRec = store.addItem(sKey, {
+      kind: 'polyline',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawTotalLength: 180,
+      rawSegmentLengths: [60, 120],
+      pointsRte: [],
+      pointsTrue: [],
+    });
+
+    const evArc = store.evaluateItem(arcRec, meta);
+    const evCoord = store.evaluateItem(coordRec, meta);
+    const evPoly = store.evaluateItem(polyRec, meta);
+
+    expect(formatMeasurementCopyText(evArc, 4)).toBe(
+      'M4 弧长 6389.03 mm（半径 3871.30 mm · 弦长 5688.25 mm · 角度 94.56°）',
+    );
+    expect(formatMeasurementCopyText(evArc)).toBe(
+      '弧长 6389.03 mm（半径 3871.30 mm · 弦长 5688.25 mm · 角度 94.56°）',
+    );
+    expect(formatMeasurementCopyText(evCoord, 3)).toBe('M3 坐标 X -58051.09 mm · Y -1238900.53 mm');
+    expect(formatMeasurementCopyText(evCoord, 0)).toBe('坐标 X -58051.09 mm · Y -1238900.53 mm');
+    expect(formatMeasurementCopyText(evPoly, 2)).toBe(
+      'M2 连续 180.00 mm（共 2 段 · 60.00 + 120.00 mm）',
+    );
+  });
+
+  it('enforces same-space scale recalculation with zero-drift reset, multi-viewport isolation, and cross-layout/cross-document isolation', () => {
+    const store = new MeasurementSessionStore();
+    const meta = { insUnits: 4, measurement: 1 };
+
+    // 1. Same-space scale recalculation (k = 150) & zero-drift reset back to 1:1
+    const sModelA = 'doc-A:Model';
+    const lenA = store.addItem(sModelA, {
+      kind: 'length',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawLength: 100.25,
+      rawDx: 60.15,
+      rawDy: 80.2,
+      angleDeg: 53.13,
+      p0Rte: [0, 0],
+      p1Rte: [60.15, 80.2],
+      p0True: [0, 0],
+      p1True: [60.15, 80.2],
+    });
+    const arcA = store.addItem(sModelA, {
+      kind: 'arc',
+      mode: 'analytic',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArcLength: 50,
+      rawRadius: 20,
+      rawChordLength: 35,
+      centralAngleDeg: 143.24,
+      centerRte: [0, 0],
+      startAngleRad: 0,
+      sweepAngleRad: 2.5,
+      pointsRte: [],
+    });
+    const coordA = store.addItem(sModelA, {
+      kind: 'coordinate',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawX: -12.5,
+      rawY: 40.75,
+      wcs3d: [-12.5, 40.75, 0],
+      pointRte: [-12.5, 40.75],
+    });
+    const areaA = store.addItem(sModelA, {
+      kind: 'area',
+      mode: 'polygon',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArea: 120,
+      rawPerimeter: 44,
+      isSelfIntersecting: false,
+      pointsRte: [],
+      ringLoopsRte: [],
+      centroidRte: [0, 0],
+      bboxRte: [0, 0, 12, 10],
+    });
+    const angleA = store.addItem(sModelA, {
+      kind: 'angle',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      angleDeg: 37.5,
+      supplementaryDeg: 142.5,
+      isParallel: false,
+      vertexRte: [0, 0],
+      vertexTrue: [0, 0],
+      ray1AngleRad: 0,
+      ray2AngleRad: 0.6545,
+      pointsRte: [],
+    });
+
+    const beforeScale = store.evaluateSession(sModelA, meta);
+    store.setCalibrationFactor(sModelA, 'model', 150);
+    const scaled = store.evaluateSession(sModelA, meta);
+
+    expect(scaled[0]!.values.length).toBeCloseTo(100.25 * 150, 9);
+    expect(scaled[0]!.spaceScaleBadge).toBe('模型空间 · 1:150');
+    expect(scaled[1]!.values.arcLength).toBeCloseTo(50 * 150, 9);
+    expect(scaled[1]!.values.radius).toBeCloseTo(20 * 150, 9);
+    expect(scaled[1]!.spaceScaleBadge).toBe('模型空间 · 1:150');
+    expect(scaled[2]!.values.x).toBeCloseTo(-12.5 * 150, 9);
+    expect(scaled[2]!.values.y).toBeCloseTo(40.75 * 150, 9);
+    expect(scaled[2]!.spaceScaleBadge).toBe('模型空间 · 1:150');
+    expect(scaled[3]!.values.area).toBeCloseTo(120 * 150 * 150, 6);
+    expect(scaled[3]!.values.perimeter).toBeCloseTo(44 * 150, 9);
+    expect(scaled[3]!.spaceScaleBadge).toBe('模型空间 · 1:150');
+    // Angle stays strictly invariant under scale changes
+    expect(scaled[4]!.values.angleDeg).toBe(37.5);
+    expect(scaled[4]!.values.supplementaryDeg).toBe(142.5);
+    expect(scaled[4]!.primaryFormatted).toBe('37.50°');
+    expect(scaled[4]!.spaceScaleBadge).toBe('模型空间 · 1:150');
+
+    // Reset back to 1:1 -> zero rounding drift vs initial snapshot
+    store.resetCalibration(sModelA, 'model');
+    const afterReset = store.evaluateSession(sModelA, meta);
+    expect(afterReset.map((e) => e.primaryValue)).toEqual(beforeScale.map((e) => e.primaryValue));
+    expect(afterReset.map((e) => e.primaryFormatted)).toEqual(beforeScale.map((e) => e.primaryFormatted));
+    expect(afterReset.map((e) => e.spaceScaleBadge)).toEqual(beforeScale.map((e) => e.spaceScaleBadge));
+    expect(lenA.rawLength).toBe(100.25);
+    expect(arcA.rawArcLength).toBe(50);
+    expect(coordA.rawX).toBe(-12.5);
+    expect(areaA.rawArea).toBe(120);
+    expect(angleA.angleDeg).toBe(37.5);
+
+    // 2. Multi-viewport isolation within one layout: paper + vp:1 + vp:2
+    const sLayout1 = 'doc-A:Layout1';
+    const vp1: MeasureSpaceDescriptor = {
+      kind: 'viewport',
+      spaceCode: 1,
+      viewportId: 1,
+      viewportScale: 0.01,
+      linearScale: 100,
+      isTilted3dProjection: false,
+    };
+    const vp2: MeasureSpaceDescriptor = {
+      kind: 'viewport',
+      spaceCode: 2,
+      viewportId: 2,
+      viewportScale: 0.02,
+      linearScale: 50,
+      isTilted3dProjection: false,
+    };
+    const recPaper = store.addItem(sLayout1, {
+      kind: 'length',
+      space: PAPER_SPACE,
+      spaceKey: 'paper',
+      rawLength: 210,
+      rawDx: 210,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [210, 0],
+      p0True: [0, 0],
+      p1True: [210, 0],
+    });
+    const recVp1 = store.addItem(sLayout1, {
+      kind: 'length',
+      space: vp1,
+      spaceKey: 'vp:1',
+      rawLength: 3000,
+      rawDx: 3000,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [30, 0],
+      p0True: [0, 0],
+      p1True: [3000, 0],
+    });
+    const recVp2 = store.addItem(sLayout1, {
+      kind: 'length',
+      space: vp2,
+      spaceKey: 'vp:2',
+      rawLength: 2500,
+      rawDx: 2500,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [50, 0],
+      p0True: [0, 0],
+      p1True: [2500, 0],
+    });
+
+    // Change ONLY vp:1 calibration (1.5x -> effective 1:150)
+    store.setCalibrationFactor(sLayout1, 'vp:1', 1.5);
+    const evPaper = store.evaluateItem(recPaper, meta);
+    const evVp1 = store.evaluateItem(recVp1, meta);
+    const evVp2 = store.evaluateItem(recVp2, meta);
+
+    expect(evVp1.primaryValue).toBeCloseTo(4500, 9);
+    expect(evVp1.spaceScaleBadge).toBe('视口 #1 · 1:150');
+    expect(evPaper.primaryValue).toBeCloseTo(210, 9);
+    expect(evPaper.spaceScaleBadge).toBe('图纸空间 · 1:1');
+    expect(evVp2.primaryValue).toBeCloseTo(2500, 9);
+    expect(evVp2.spaceScaleBadge).toBe('视口 #2 · 1:50');
+
+    // 3. Cross-layout (Model vs Layout1) & cross-document (doc-A vs doc-B) isolation
+    const sModelB = 'doc-B:Model';
+    const recDocB = store.addItem(sModelB, {
+      kind: 'length',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawLength: 888,
+      rawDx: 888,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [888, 0],
+      p0True: [0, 0],
+      p1True: [888, 0],
+    });
+
+    store.setCalibrationFactor(sModelA, 'model', 200);
+    expect(store.evaluateItem(lenA, meta).spaceScaleBadge).toBe('模型空间 · 1:200');
+    expect(store.evaluateItem(recPaper, meta).primaryValue).toBeCloseTo(210, 9);
+    expect(store.evaluateItem(recPaper, meta).spaceScaleBadge).toBe('图纸空间 · 1:1');
+    expect(store.evaluateItem(recVp1, meta).spaceScaleBadge).toBe('视口 #1 · 1:150');
+    expect(store.evaluateItem(recDocB, meta).primaryValue).toBeCloseTo(888, 9);
+    expect(store.evaluateItem(recDocB, meta).spaceScaleBadge).toBe('模型空间 · 1:1');
   });
 });

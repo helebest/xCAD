@@ -295,7 +295,6 @@ describe('M2d MinimapOverlay (B-11) & TextSearchPanel (B-12)', () => {
       props: {
         open: true,
         query: '建筑平面图',
-        caseSensitive: false,
         loadingIndex: false,
         searching: false,
         indexError: null,

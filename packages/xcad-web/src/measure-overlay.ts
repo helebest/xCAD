@@ -1,12 +1,15 @@
-import type {
-  CadCamera,
-  EvaluatedMeasurement,
-  MeasureDisplayUnit,
-  MeasureSpaceDescriptor,
-  MeasureToolKind,
-  MeasurementRecord,
+import {
+  formatEvaluatedSpaceScaleBadge,
+  formatMeasurementCopyText,
+  type CadCamera,
+  type EvaluatedMeasurement,
+  type MeasureDisplayUnit,
+  type MeasureSpaceDescriptor,
+  type MeasureToolKind,
+  type MeasurementRecord,
 } from '@xcad/sdk';
-import { readSemanticTokenColor } from './search-highlight';
+
+export { formatEvaluatedSpaceScaleBadge, formatMeasurementCopyText };
 
 export const MEASURE_TOOL_LABELS: Record<MeasureToolKind, string> = {
   length: '长度',
@@ -76,45 +79,15 @@ export function formatMeasureSpaceBadge(space: MeasureSpaceDescriptor): string {
 }
 
 export function formatEvaluatedPrimary(item: EvaluatedMeasurement): string {
-  if (item.record.kind === 'angle' && item.record.mode === 'two-line' && item.record.isParallel) {
-    return `${(0).toFixed(item.precision)}°（平行）`;
-  }
   return item.primaryFormatted;
 }
 
 export function formatEvaluatedSecondary(item: EvaluatedMeasurement): string {
-  switch (item.record.kind) {
-    case 'polyline': {
-      const segs = item.values.segmentLengths ?? [];
-      if (segs.length === 0) return '共 0 段';
-      const formatted =
-        segs.length <= 6
-          ? segs.map((s) => s.toFixed(item.precision)).join(' + ')
-          : `${segs
-              .slice(0, 4)
-              .map((s) => s.toFixed(item.precision))
-              .join(' + ')} + ...`;
-      return `共 ${segs.length} 段（${formatted} ${item.unit}）`;
-    }
-    case 'area': {
-      const p = item.values.perimeter ?? 0;
-      return `周长 ${p.toFixed(item.precision)} ${item.unit}`;
-    }
-    case 'angle': {
-      return `补角 ${item.record.supplementaryDeg.toFixed(item.precision)}°`;
-    }
-    case 'coordinate': {
-      return formatMeasureSpaceBadge(item.record.space);
-    }
-    case 'arc': {
-      const r = item.values.radius ?? 0;
-      const c = item.values.chordLength ?? 0;
-      const deg = item.values.centralAngleDeg ?? item.record.centralAngleDeg;
-      return `R ${r.toFixed(item.precision)} · 弦 ${c.toFixed(item.precision)} ${item.unit} · ${deg.toFixed(item.precision)}°`;
-    }
-    default:
-      return item.secondaryFormatted;
-  }
+  return item.secondaryFormatted;
+}
+
+export function formatEvaluatedSpaceScale(item: EvaluatedMeasurement): string {
+  return item.spaceScaleBadge || formatEvaluatedSpaceScaleBadge(item.record.space, item.calibrationFactor);
 }
 
 export function rteToScreen(
@@ -164,7 +137,7 @@ export function computeMeasureSelectionCapsulePosition(
 
   const vw = Math.max(320, viewportWidth || canvasRect.width);
   const vh = Math.max(240, viewportHeight || canvasRect.height);
-  const halfW = 64;
+  const halfW = 104;
   const leftPx = Math.max(halfW + 12, Math.min(vw - halfW - 12, Math.round(calloutCenterX)));
 
   const capsuleH = 34;
@@ -898,15 +871,58 @@ export interface DrawMeasurementOverlayOptions {
   drawCalloutLabels?: boolean;
 }
 
-function readCanvasMonoFont(weight: 400 | 500, sizePx: number): string {
-  const clamped = Math.max(10, Math.min(36, Math.round(sizePx)));
+interface MeasureOverlayThemePalette {
+  primaryColor: string;
+  areaColor: string;
+  selectedColor: string;
+  haloColor: string;
+  pillBg: string;
+  pillBorder: string;
+  pillText: string;
+  fontSans: string;
+}
+
+const DEFAULT_OVERLAY_PALETTE: MeasureOverlayThemePalette = {
+  primaryColor: 'currentColor',
+  areaColor: 'currentColor',
+  selectedColor: 'currentColor',
+  haloColor: 'currentColor',
+  pillBg: 'currentColor',
+  pillBorder: 'currentColor',
+  pillText: 'currentColor',
+  fontSans: '',
+};
+
+let cachedOverlayThemeKey: string | null = null;
+let cachedOverlayPalette: MeasureOverlayThemePalette = DEFAULT_OVERLAY_PALETTE;
+
+function readOverlayThemePalette(): MeasureOverlayThemePalette {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return `${weight} ${clamped}px`;
+    return DEFAULT_OVERLAY_PALETTE;
   }
-  const family = window
-    .getComputedStyle(document.documentElement)
-    .getPropertyValue('--font-mono')
-    .trim();
+  const root = document.documentElement;
+  const themeKey = root.getAttribute('data-theme') ?? '';
+  if (cachedOverlayThemeKey === themeKey) {
+    return cachedOverlayPalette;
+  }
+  const style = window.getComputedStyle(root);
+  const read = (token: string) => style.getPropertyValue(token).trim() || 'currentColor';
+  cachedOverlayThemeKey = themeKey;
+  cachedOverlayPalette = {
+    primaryColor: read('--color-sheet-tint-1'),
+    areaColor: read('--color-sheet-tint-4'),
+    selectedColor: read('--color-status-warning'),
+    haloColor: read('--color-background'),
+    pillBg: read('--color-surface-elevated'),
+    pillBorder: read('--color-border'),
+    pillText: read('--color-foreground'),
+    fontSans: style.getPropertyValue('--font-sans').trim(),
+  };
+  return cachedOverlayPalette;
+}
+
+function buildCanvasSansFont(weight: 400 | 500, sizePx: number, family: string): string {
+  const clamped = Math.max(10, Math.min(36, Math.round(sizePx)));
   return family ? `${weight} ${clamped}px ${family}` : `${weight} ${clamped}px`;
 }
 
@@ -936,6 +952,8 @@ function drawMeasurementCalloutPill(
   pillBorder: string,
   pillText: string,
   clipPoly: readonly [number, number][] | null,
+  fontSansFamily: string,
+  index1Based?: number,
 ): void {
   const anchorRte = computeMeasurementAnchorRte(item.record);
   if (clipPoly && clipPoly.length >= 3 && !isPointInPolygon2D(anchorRte, clipPoly)) {
@@ -948,11 +966,12 @@ function drawMeasurementCalloutPill(
   }
   const cx = ax + item.record.calloutOffsetPx[0];
   const cy = ay + item.record.calloutOffsetPx[1] - 18;
-  const label = formatEvaluatedPrimary(item);
-  if (!label) return;
+  const rawLabel = formatEvaluatedPrimary(item);
+  if (!rawLabel) return;
+  const label = index1Based && index1Based > 0 ? `M${index1Based} ${rawLabel}` : rawLabel;
 
   ctx.save();
-  ctx.font = readCanvasMonoFont(500, 13);
+  ctx.font = buildCanvasSansFont(500, 13, fontSansFamily);
   const metrics = ctx.measureText(label);
   const padX = 8;
   const pillW = Math.max(40, Math.ceil(metrics.width + padX * 2));
@@ -1036,26 +1055,28 @@ export function drawMeasurementOverlay(
     return 0;
   }
 
+  const palette = readOverlayThemePalette();
   const paperLight = Boolean(options?.paperLight);
   const monochrome = Boolean(options?.monochrome);
-  const primaryColor = monochrome ? 'black' : readSemanticTokenColor('--color-sheet-tint-1');
-  const areaColor = monochrome ? 'black' : readSemanticTokenColor('--color-sheet-tint-4');
-  const selectedColor = readSemanticTokenColor('--color-status-warning');
-  const haloColor = paperLight ? 'white' : readSemanticTokenColor('--color-background');
-  const pillBg = paperLight ? 'white' : readSemanticTokenColor('--color-surface-elevated');
+  const primaryColor = monochrome ? 'black' : palette.primaryColor;
+  const areaColor = monochrome ? 'black' : palette.areaColor;
+  const selectedColor = palette.selectedColor;
+  const haloColor = paperLight ? 'white' : palette.haloColor;
+  const pillBg = paperLight ? 'white' : palette.pillBg;
   const pillBorder = monochrome
     ? 'black'
     : paperLight
-      ? readSemanticTokenColor('--color-sheet-tint-1')
-      : readSemanticTokenColor('--color-border');
-  const pillText = paperLight ? 'black' : readSemanticTokenColor('--color-foreground');
+      ? palette.primaryColor
+      : palette.pillBorder;
+  const pillText = paperLight ? 'black' : palette.pillText;
 
   ctx.scale(dpr, dpr);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
   const clipCache = new Map<number, readonly [number, number][] | null>();
-  for (const item of items) {
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx]!;
     let clipPoly: readonly [number, number][] | null = null;
     if (
       item.record.space.kind === 'viewport' &&
@@ -1082,7 +1103,17 @@ export function drawMeasurementOverlay(
       clipPoly,
     );
     if (options?.drawCalloutLabels) {
-      drawMeasurementCalloutPill(ctx, camera, item, pillBg, pillBorder, pillText, clipPoly);
+      drawMeasurementCalloutPill(
+        ctx,
+        camera,
+        item,
+        pillBg,
+        pillBorder,
+        pillText,
+        clipPoly,
+        palette.fontSans,
+        idx + 1,
+      );
     }
   }
 

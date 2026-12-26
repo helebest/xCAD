@@ -10,7 +10,6 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     query: string;
-    caseSensitive?: boolean;
     loadingIndex: boolean;
     searching: boolean;
     indexError: string | null;
@@ -23,7 +22,6 @@ const props = withDefaults(
     suppressOpenFocus?: boolean;
   }>(),
   {
-    caseSensitive: false,
     activeLayoutName: null,
     layerNamesById: () => ({}),
     suppressOpenFocus: false,
@@ -69,7 +67,6 @@ function formatLayerOrEntityLabel(match: TextSearchMatch): string {
 const emit = defineEmits<{
   close: [];
   'update:query': [value: string];
-  'update:caseSensitive': [value: boolean];
   selectResult: [index: number, match: TextSearchMatch];
   prevResult: [];
   nextResult: [];
@@ -91,8 +88,14 @@ function splitHighlight(match: TextSearchMatch): { before: string; hit: string; 
 function handleKeyDown(ev: KeyboardEvent): void {
   if (ev.isComposing) return;
   if (ev.key === 'Escape') {
+    ev.preventDefault();
     ev.stopPropagation();
-    emit('close');
+    if (props.query.length > 0) {
+      emit('update:query', '');
+      inputCompRef.value?.focus();
+    } else {
+      emit('close');
+    }
   } else if (ev.key === 'Enter') {
     ev.preventDefault();
     if (ev.shiftKey) {
@@ -123,6 +126,7 @@ watch(
     inputCompRef.value?.focus();
     inputCompRef.value?.select();
   },
+  { immediate: true },
 );
 </script>
 
@@ -138,7 +142,7 @@ watch(
     @close="emit('close')"
   >
     <template #icon>
-      <RiSearchLine class="w-[15px] h-[15px] text-foreground shrink-0" aria-hidden="true" />
+      <RiSearchLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
     </template>
 
     <div
@@ -149,6 +153,9 @@ watch(
         ref="inputCompRef"
         type="search"
         :model-value="query"
+        clearable
+        clear-label="清空搜索内容"
+        clear-test-id="search-input-clear"
         placeholder="搜索图纸文字"
         aria-label="搜索图纸文字"
         :disabled="!hasActiveDrawing"

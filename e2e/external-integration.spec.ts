@@ -887,11 +887,57 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         bgBtn.click();
         const themeAfter3 = stage.getAttribute('data-xcad-theme');
 
-        // Verify integrated measurement card drag, hover cursor, floating delete capsule & Delete key removal
+        // Verify integrated measurement HUD parity: decoupled setProportion (aria-expanded), 图三 Chinese readouts, M1..Mn indices, live scale recalculation, selection capsule copy, card drag & Delete key removal
         const measureCanvas = stage.querySelector('canvas.xcad-sdk-canvas') as HTMLCanvasElement;
         const mRect = measureCanvas.getBoundingClientRect();
+        const copiedTexts: string[] = [];
+        const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+        try {
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+              writeText: async (text: string) => {
+                copiedTexts.push(text);
+              },
+            },
+          });
+        } catch {
+          // Ignore if non-configurable
+        }
+
+        const measureEvents: Array<{ kind: string; value: number; formatted: string }> = [];
+        const onMeasureEv = (ev: any) => measureEvents.push(ev);
+        sdk.on('measureResult', onMeasureEv);
+
         sdk.getViewer().setSnapEnabled(false);
         (stage.querySelector('button[data-xcad-cmd="measures"]') as HTMLButtonElement).click();
+
+        // Decoupled setProportion toggle: aria-expanded, not role="radio", preserves active length tool highlight & hint, text/decimal input
+        const sdkScaleToggleBefore = stage.querySelector(
+          'button[data-xcad-measure-tool="setProportion"]',
+        ) as HTMLButtonElement;
+        const sdkScaleRole = sdkScaleToggleBefore.getAttribute('role');
+        const sdkScaleExpandedBefore = sdkScaleToggleBefore.getAttribute('aria-expanded');
+        const sdkLenHintBefore =
+          stage.querySelector('[data-xcad-measure-hint-text="1"]')?.textContent ?? '';
+        sdkScaleToggleBefore.click();
+        const sdkScaleToggleAfter = stage.querySelector(
+          'button[data-xcad-measure-tool="setProportion"]',
+        ) as HTMLButtonElement;
+        const sdkScaleExpandedAfter = sdkScaleToggleAfter.getAttribute('aria-expanded');
+        const sdkScaleHasExpandedClass = sdkScaleToggleAfter.classList.contains('is-expanded');
+        const sdkLenStillChecked =
+          stage
+            .querySelector('button[data-xcad-measure-tool="length"]')
+            ?.getAttribute('aria-checked') === 'true';
+        const sdkLenHintAfter =
+          stage.querySelector('[data-xcad-measure-hint-text="1"]')?.textContent ?? '';
+        const sdkScaleInp = stage.querySelector(
+          'input[data-xcad-measure-scale-input="1"]',
+        ) as HTMLInputElement;
+        const sdkScaleInpType = sdkScaleInp.type;
+        const sdkScaleInpMode = sdkScaleInp.getAttribute('inputmode');
+
         const mx = Math.round(mRect.width * 0.48);
         const my = Math.round(mRect.height * 0.45);
         measureCanvas.dispatchEvent(
@@ -900,6 +946,57 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         measureCanvas.dispatchEvent(
           new MouseEvent('click', { clientX: mRect.left + mx + 60, clientY: mRect.top + my, detail: 1 }),
         );
+
+        // Typing '2' into scale input without Enter must NOT prematurely commit; Enter commits & recalculates M1 card live
+        const lenVal1x = measureEvents.find((e) => e.kind === 'length')?.value ?? 0;
+        sdkScaleInp.value = '2';
+        sdkScaleInp.dispatchEvent(new Event('input', { bubbles: true }));
+        const lenCardX = mRect.left + mx;
+        const lenCardY = mRect.top + my - 30;
+        measureCanvas.dispatchEvent(
+          new PointerEvent('pointerdown', { clientX: lenCardX, clientY: lenCardY, button: 0, pointerId: 39 }),
+        );
+        window.dispatchEvent(
+          new PointerEvent('pointerup', { clientX: lenCardX, clientY: lenCardY, pointerId: 39 }),
+        );
+        (stage.querySelector('button[data-xcad-measure-action="copy"]') as HTMLButtonElement | null)?.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        const copiedBeforeScaleCommit = copiedTexts[copiedTexts.length - 1] ?? '';
+
+        sdkScaleInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        (stage.querySelector('button[data-xcad-measure-action="copy"]') as HTMLButtonElement | null)?.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        const copiedAfterScaleCommit = copiedTexts[copiedTexts.length - 1] ?? '';
+        const measureCapsuleCopyFeedback =
+          stage.querySelector('button[data-xcad-measure-action="copy"]')?.textContent ?? '';
+        const measureCapsuleIndexText =
+          stage.querySelector('[data-xcad-measure-index]')?.getAttribute('data-xcad-measure-index') ?? '';
+
+        // Reset scale back to 1 before continuing area measurement
+        sdkScaleInp.value = '1';
+        sdkScaleInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        // Dismiss selection capsule by clicking empty canvas margin (pair pointerdown + pointerup so viewer pan drag does not stay active)
+        measureCanvas.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            clientX: mRect.left + 12,
+            clientY: mRect.top + 12,
+            button: 0,
+            pointerId: 40,
+            bubbles: true,
+          }),
+        );
+        measureCanvas.dispatchEvent(
+          new PointerEvent('pointerup', {
+            clientX: mRect.left + 12,
+            clientY: mRect.top + 12,
+            button: 0,
+            pointerId: 40,
+            bubbles: true,
+          }),
+        );
+
         (stage.querySelector('button[data-xcad-measure-tool="area"]') as HTMLButtonElement).click();
         const ax0 = Math.round(mRect.width * 0.62);
         const ax1 = Math.round(mRect.width * 0.74);
@@ -917,13 +1014,12 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         measureCanvas.dispatchEvent(
           new MouseEvent('dblclick', { clientX: mRect.left + ax1, clientY: mRect.top + ay1, cancelable: true }),
         );
+        sdk.off('measureResult', onMeasureEv);
         sdk.getViewer().setSnapEnabled(true);
         const measureCapsuleAfterCreate = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
 
         // Exit measures to Pan mode, hover length card -> cursor='move', drag (+70, +45) -> capsule moves & deletes only length
         (stage.querySelector('[data-xcad-popover="measures"] [data-xcad-popover-close="1"]') as HTMLButtonElement).click();
-        const lenCardX = mRect.left + mx;
-        const lenCardY = mRect.top + my - 30;
         measureCanvas.dispatchEvent(new PointerEvent('pointermove', { clientX: lenCardX, clientY: lenCardY }));
         const measureHoverCursor = measureCanvas.style.cursor;
         measureCanvas.dispatchEvent(
@@ -952,7 +1048,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         );
         const measureDeletedCardStillHit = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
 
-        // Select remaining area card -> press Delete key -> deletes area card & hides capsule
+        // Select remaining area card -> copy 图三 Chinese readout (周长) -> press Delete key -> deletes area card & hides capsule
         const areaCardX = mRect.left + Math.round((ax0 + ax1 + ax1) / 3);
         const areaCardY = mRect.top + Math.round((ay0 + ay0 + ay1) / 3) - 30;
         measureCanvas.dispatchEvent(
@@ -962,9 +1058,16 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
           new PointerEvent('pointerup', { clientX: areaCardX, clientY: areaCardY, pointerId: 43 }),
         );
         const areaCapsuleSelected = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+        (stage.querySelector('button[data-xcad-measure-action="copy"]') as HTMLButtonElement | null)?.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        const copiedAreaText = copiedTexts[copiedTexts.length - 1] ?? '';
         document.body.focus();
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
         const areaCapsuleAfterKeyDel = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+        if (origClipboardDesc) {
+          Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+        }
 
         // EI-04 + EI-05 + EI-06: silent show() with geodetic [512000, 3450000] & custom host keys
         host.clearEventLog();
@@ -1127,6 +1230,20 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
           measureCloseAriaLabel,
           measureCloseReturnsPan,
           themeCycle: [themeAfter1, themeAfter2, themeAfter3],
+          sdkScaleRole,
+          sdkScaleExpandedBefore,
+          sdkScaleExpandedAfter,
+          sdkScaleHasExpandedClass,
+          sdkLenStillChecked,
+          sdkLenHintSame: sdkLenHintBefore.length > 0 && sdkLenHintBefore === sdkLenHintAfter,
+          sdkScaleInpType,
+          sdkScaleInpMode,
+          lenVal1x,
+          copiedBeforeScaleCommit,
+          copiedAfterScaleCommit,
+          measureCapsuleCopyFeedback,
+          measureCapsuleIndexText,
+          copiedAreaText,
           measureCapsuleAfterCreate,
           measureHoverCursor,
           measureDragDx,
@@ -1171,6 +1288,23 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       expect(result.measureCloseAriaLabel).toBe('关闭');
       expect(result.measureCloseReturnsPan).toBe(true);
       expect(result.themeCycle).toEqual(['light', 'gray', 'dark']);
+      expect(result.sdkScaleRole).toBeNull();
+      expect(result.sdkScaleExpandedBefore).toBe('false');
+      expect(result.sdkScaleExpandedAfter).toBe('true');
+      expect(result.sdkScaleHasExpandedClass).toBe(true);
+      expect(result.sdkLenStillChecked).toBe(true);
+      expect(result.sdkLenHintSame).toBe(true);
+      expect(result.sdkScaleInpType).toBe('text');
+      expect(result.sdkScaleInpMode).toBe('decimal');
+      expect(result.lenVal1x).toBeGreaterThan(0);
+      expect(result.measureCapsuleIndexText).toBe('M1');
+      expect(result.measureCapsuleCopyFeedback).toContain('已复制');
+      expect(result.copiedBeforeScaleCommit).toContain(`M1 长度 ${result.lenVal1x.toFixed(2)} mm`);
+      expect(result.copiedBeforeScaleCommit).toMatch(/ΔX .* mm · ΔY .* mm · 角度 .*°/);
+      expect(result.copiedAfterScaleCommit).toContain(
+        `M1 长度 ${(result.lenVal1x * 2).toFixed(2)} mm`,
+      );
+      expect(result.copiedAreaText).toMatch(/^M1 面积 .* mm²（周长 .* mm）$/);
       expect(result.measureCapsuleAfterCreate).toBe(false);
       expect(result.measureHoverCursor).toBe('move');
       expect(result.measureDragDx).toBeGreaterThanOrEqual(65);

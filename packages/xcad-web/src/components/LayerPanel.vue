@@ -1,23 +1,29 @@
 <script setup lang="ts">
 import {
-  RiCloseCircleLine,
   RiEyeLine,
   RiEyeOffLine,
   RiSearchLine,
   RiStackLine,
 } from '@remixicon/vue';
 import type { BackgroundTheme, ViewerLayerState } from '@xcad/sdk';
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
 import { FloatingPanel } from './ui/floating-panel';
+import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
 
-const props = defineProps<{
-  open: boolean;
-  layers: readonly ViewerLayerState[];
-  theme: BackgroundTheme;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    layers: readonly ViewerLayerState[];
+    theme: BackgroundTheme;
+    suppressOpenFocus?: boolean;
+  }>(),
+  {
+    suppressOpenFocus: false,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -26,6 +32,7 @@ const emit = defineEmits<{
   hideAll: [];
 }>();
 
+const filterInputRef = ref<InstanceType<typeof Input> | null>(null);
 const filterKeyword = ref<string>('');
 
 const visibleCount = computed(() => props.layers.filter((l) => l.runtimeVisible).length);
@@ -35,6 +42,46 @@ const filteredLayers = computed(() => {
   if (!needle) return props.layers;
   return props.layers.filter((l) => l.name.toLowerCase().includes(needle));
 });
+
+function handleFilterKeyDown(ev: KeyboardEvent): void {
+  if (ev.isComposing) return;
+  if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (filterKeyword.value.length > 0) {
+      filterKeyword.value = '';
+      filterInputRef.value?.focus();
+    } else {
+      emit('close');
+    }
+  }
+}
+
+watch(
+  () => props.open,
+  async (isOpen) => {
+    if (!isOpen) {
+      filterKeyword.value = '';
+      return;
+    }
+    if (props.suppressOpenFocus || props.layers.length === 0) return;
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('[data-popover-content="true"][data-state="open"]')
+    ) {
+      return;
+    }
+    await nextTick();
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('[data-popover-content="true"][data-state="open"]')
+    ) {
+      return;
+    }
+    filterInputRef.value?.focus();
+  },
+  { immediate: true },
+);
 
 function swatchColor(layer: ViewerLayerState): string {
   if (layer.isAci7) {
@@ -90,32 +137,23 @@ function swatchColor(layer: ViewerLayerState): string {
     <!-- Pinned Layer Filter Input -->
     <div
       v-if="layers.length > 0"
-      class="px-3 py-2 border-b border-border-subtle shrink-0"
+      class="flex items-center px-3 py-2 border-b border-border-subtle shrink-0"
     >
-      <div class="relative flex items-center">
-        <RiSearchLine
-          class="w-[14px] h-[14px] text-text-muted absolute left-2 pointer-events-none"
-          aria-hidden="true"
-        />
-        <input
-          v-model="filterKeyword"
-          type="text"
-          placeholder="筛选图层名称…"
-          aria-label="筛选图层名称"
-          class="w-full h-7 pl-7 pr-7 bg-surface border border-border rounded-sm text-meta text-foreground placeholder:text-text-muted outline-none focus:outline-none focus:border-focus-accent-border"
-          data-testid="layer-filter-input"
-        />
-        <button
-          v-if="filterKeyword.length > 0"
-          type="button"
-          aria-label="清除搜索"
-          class="inline-flex items-center justify-center absolute right-1.5 w-5 h-5 rounded-sm border-0 bg-transparent text-text-muted hover:text-foreground cursor-pointer transition-colors duration-150 ease-out"
-          data-testid="layer-filter-clear"
-          @click="filterKeyword = ''"
-        >
-          <RiCloseCircleLine class="w-[14px] h-[14px]" aria-hidden="true" />
-        </button>
-      </div>
+      <Input
+        ref="filterInputRef"
+        v-model="filterKeyword"
+        clearable
+        clear-label="清除图层筛选"
+        clear-test-id="layer-filter-clear"
+        placeholder="筛选图层名称…"
+        aria-label="筛选图层"
+        data-testid="layer-filter-input"
+        @keydown="handleFilterKeyDown"
+      >
+        <template #prefix>
+          <RiSearchLine class="w-[14px] h-[14px]" aria-hidden="true" />
+        </template>
+      </Input>
     </div>
 
     <ScrollArea class="flex-1 min-h-0 flex flex-col">
