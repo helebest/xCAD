@@ -4,12 +4,12 @@
 # Inbound TLS Policy (aligned with xcad-server outbound webhook & OIDC SSO TLS policy):
 # - Enforces TLS 1.3 only; TLS 1.2-only clients will be refused (protocol_version alert).
 # - Prefers hybrid post-quantum X25519MLKEM768 key exchange in its own OpenSSL 3.5 group
-#   tuple (triggers HelloRetryRequest to upgrade PQ-capable clients), with classical
-#   fallback X25519:secp256r1:secp384r1.
+#   tuple (triggers HelloRetryRequest if a PQ-capable client sends only a classical
+#   initial key share), with classical fallback X25519:secp256r1:secp384r1.
 # - Requirements: Nginx >= 1.19.4 (Nginx >= 1.25.1 for "http2 on;"; on Nginx 1.19.4-1.25.0
 #   use "listen 443 ssl http2;" instead) built with OpenSSL >= 3.5 (required for
-#   X25519MLKEM768 and tuple syntax). Verify via "nginx -V" and
-#   "openssl list -tls1_3 -tls-groups".
+#   X25519MLKEM768 and tuple syntax). Verify via "nginx -V", "nginx -t", and
+#   (with matching OpenSSL >= 3.5 CLI) "openssl list -tls1_3 -tls-groups".
 # - If an isolated legacy environment requires an audited opt-in CNSA 1.0 exception, see
 #   docs/xcad_deployment_guide.md (Section 6.1); TLS 1.2 is never enabled by default.
 

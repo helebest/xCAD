@@ -784,18 +784,18 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
       expect(activeJoined).not.toContain('ECDHE-ECDSA-AES128-GCM-SHA256');
       expect(activeJoined).not.toContain('HIGH:!aNULL:!MD5');
 
-      // Explicit TLS 1.3 AEAD ciphersuites
-      const ciphersuiteLine = active.find((line) => /^ssl_conf_command\s+Ciphersuites\b/.test(line));
-      expect(ciphersuiteLine, `${label}: expected ssl_conf_command Ciphersuites`).toBeDefined();
-      expect(ciphersuiteLine).toContain(
-        'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256',
+      // Explicit TLS 1.3 AEAD ciphersuites (exactly one anchored directive, no extra ciphers)
+      const ciphersuiteLines = active.filter((line) => /^ssl_conf_command\s+Ciphersuites\b/.test(line));
+      expect(ciphersuiteLines, `${label}: expected exactly one ssl_conf_command Ciphersuites`).toHaveLength(1);
+      expect(ciphersuiteLines[0]).toMatch(
+        /^ssl_conf_command\s+Ciphersuites\s+TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256;$/,
       );
 
       // Hybrid post-quantum X25519MLKEM768 preferred first in its own OpenSSL 3.5 tuple,
       // followed by the same classical fallback groups as xcad-server outbound TLS
-      const groupsLine = active.find((line) => /^ssl_conf_command\s+Groups\b/.test(line));
-      expect(groupsLine, `${label}: expected ssl_conf_command Groups`).toBeDefined();
-      expect(groupsLine).toMatch(
+      const groupsLines = active.filter((line) => /^ssl_conf_command\s+Groups\b/.test(line));
+      expect(groupsLines, `${label}: expected exactly one ssl_conf_command Groups`).toHaveLength(1);
+      expect(groupsLines[0]).toMatch(
         /^ssl_conf_command\s+Groups\s+"X25519MLKEM768\s*\/\s*X25519:secp256r1:secp384r1";$/,
       );
     };
@@ -813,12 +813,17 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(sec61Start).toBeGreaterThan(-1);
     expect(sec62Start).toBeGreaterThan(sec61Start);
     const sec61 = deployGuide.slice(sec61Start, sec62Start);
-    const nginxFenceMatch = sec61.match(/```nginx\r?\n([\s\S]*?)```/);
-    expect(nginxFenceMatch, 'Section 6.1 must contain an nginx config block').not.toBeNull();
-    assertHardenedTls13Nginx(nginxFenceMatch![1], 'docs/xcad_deployment_guide.md Section 6.1');
+    const nginxFenceMatches = Array.from(sec61.matchAll(/```nginx\r?\n([\s\S]*?)```/g));
+    expect(nginxFenceMatches.length, 'Section 6.1 must contain at least one nginx config block').toBeGreaterThanOrEqual(
+      1,
+    );
+    for (const [idx, match] of nginxFenceMatches.entries()) {
+      assertHardenedTls13Nginx(match[1], `docs/xcad_deployment_guide.md Section 6.1 block #${idx + 1}`);
+    }
     expect(sec61).toContain('OpenSSL `>= 3.5`');
     expect(sec61).toContain('Nginx `>= 1.19.4`');
     expect(sec61).toContain('CNSA 1.0');
+    expect(sec61).toContain('`ssl_protocols TLSv1.2 TLSv1.3;`');
   });
 
   it('registers release npm scripts, .gitignore entry, and push:false CI Docker/release smoke job', () => {
@@ -835,6 +840,7 @@ describe('containerization, deployment scripts, and CI smoke invariants', () => 
     expect(gitattributes).toContain('*.mjs text eol=lf');
     expect(gitattributes).toContain('*.sh text eol=lf');
     expect(gitattributes).toContain('*.service text eol=lf');
+    expect(gitattributes).toContain('deploy/nginx/*.example text eol=lf');
     expect(gitattributes).toContain('Dockerfile text eol=lf');
 
     const ciYml = fs.readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');

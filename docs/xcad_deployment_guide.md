@@ -775,9 +775,9 @@ server {
 
 > [!IMPORTANT]
 > **入站 TLS 1.3 + 抗量子混合密钥交换要求与遗留例外边界**
-> - **版本要求**：上述配置依赖 `ssl_conf_command`（需 **Nginx `>= 1.19.4`**；`http2 on;` 需 **Nginx `>= 1.25.1`**，若为 `1.19.4–1.25.0` 可改回 `listen 443 ssl http2;`）以及 **OpenSSL `>= 3.5`**（提供 `X25519MLKEM768` 与 `/` 分组元组语法，使服务端在客户端仅预测古典 `X25519` KeyShare 时也能通过 HelloRetryRequest 升级至抗量子混合密钥交换）。上线前可通过 `nginx -V` 与 `openssl list -tls1_3 -tls-groups` 确认。
+> - **版本要求**：上述配置依赖 `ssl_conf_command`（需 **Nginx `>= 1.19.4`**；`http2 on;` 需 **Nginx `>= 1.25.1`**，若为 `1.19.4–1.25.0` 可改回 `listen 443 ssl http2;`）以及 **OpenSSL `>= 3.5`**（提供 `X25519MLKEM768` 与 `/` 分组元组语法，使服务端在客户端仅预测古典 `X25519` KeyShare 时也能通过 HelloRetryRequest 升级至抗量子混合密钥交换）。上线前可通过 `nginx -V`、`nginx -t` 及（在匹配 OpenSSL `>= 3.5` CLI 的环境中）`openssl list -tls1_3 -tls-groups` 确认。
 > - **默认拒绝 TLS 1.2**：默认模板刻意移除仅作用于 TLS 1.2 及以下的 `ssl_ciphers` 并仅启用 `TLSv1.3`，**仅支持 TLS 1.2 的客户端将被直接拒绝**（返回 `protocol_version` 告警），防止降级与“先截获后解密（Harvest Now, Decrypt Later）”攻击窃取敏感工程图纸会话。
-> - **仅限审批的遗留例外（默认关闭）**：若极少数受限内网老旧客户端短期内无法升级至 TLS 1.3，**切勿修改默认生产模板**；仅可在独立隔离的过渡域名或代理实例上作为经安全审批且有下线期限的显式例外（opt-in），将 TLS 1.2 严格收敛至 **CNSA 1.0** 算法基线——仅允许 P-384（`secp384r1`）ECDHE 与 AES-256-GCM（配置 `ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;`、`ssl_prefer_server_ciphers on;` 并将 `Groups` 收敛为 `"X25519MLKEM768 / secp384r1"`），待老旧终端升级后立即恢复纯 TLS 1.3。
+> - **仅限审批的遗留例外（默认关闭）**：若极少数受限内网老旧客户端短期内无法升级至 TLS 1.3，**切勿修改默认生产模板**；仅可在独立隔离的过渡域名或代理实例上作为经安全审批且有下线期限的显式例外（opt-in），按 **CNSA 1.0** 算法基线完整配置：`ssl_protocols TLSv1.2 TLSv1.3;`、`ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384;`、`ssl_prefer_server_ciphers on;` 及 `ssl_conf_command Groups "X25519MLKEM768 / secp384r1";`（并按 CNSA 1.0 配套 ECDSA P-384 或 RSA `>= 3072` 位证书；现代客户端仍优先协商 TLS 1.3 + `X25519MLKEM768`，而 TLS 1.2 严格收敛至 P-384 ECDHE + AES-256-GCM），待老旧终端升级后立即恢复纯 TLS 1.3。
 
 ### 6.2 `XCAD_DATA_DIR` 数据热备与恢复
 
