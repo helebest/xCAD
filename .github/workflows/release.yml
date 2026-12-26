@@ -156,6 +156,28 @@ jobs:
 
           test -x "${PKG_DIR}/xcad-server"
           test -x "${PKG_DIR}/scripts/start.sh"
+          test -s "${PKG_DIR}/LICENSE"
+          test -s "${PKG_DIR}/THIRD_PARTY_NOTICES.txt"
+          test -s "${PKG_DIR}/SBOM.cdx.json"
+          test -s "${PKG_DIR}/web-dist/THIRD_PARTY_NOTICES.txt"
+          test -s "${PKG_DIR}/web-dist/statics/XCadSDK.js.LEGAL.txt"
+
+          PKG_DIR="${PKG_DIR}" node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import { readProprietaryCopyrightLine } from "./scripts/check-licenses.mjs";
+            import { scanBufferForForbiddenTokens } from "./scripts/generate-third-party-notices.mjs";
+            const pkgDir = process.env.PKG_DIR;
+            const copyright = readProprietaryCopyrightLine(process.cwd());
+            const binScan = scanBufferForForbiddenTokens(fs.readFileSync(path.join(pkgDir, "xcad-server")), "release/xcad-server");
+            if (!binScan.ok) throw new Error("Binary hygiene FAILED: " + JSON.stringify(binScan.matches));
+            const sdkBuf = fs.readFileSync(path.join(pkgDir, "web-dist/statics/XCadSDK.js"));
+            const sdkScan = scanBufferForForbiddenTokens(sdkBuf, "release/XCadSDK.js");
+            if (!sdkScan.ok) throw new Error("SDK hygiene FAILED: " + JSON.stringify(sdkScan.matches));
+            if (!sdkBuf.toString("utf8").startsWith(`/*! xCAD SDK | ${copyright} | Third-party notices: XCadSDK.js.LEGAL.txt */`)) {
+              throw new Error("Release XCadSDK.js missing SSOT legal banner");
+            }
+          '
 
           (
             cd "${RUNNER_TEMP}"
@@ -182,6 +204,10 @@ jobs:
             fi
             curl -fsS http://127.0.0.1:18091/ >/dev/null
             curl -fsS http://127.0.0.1:18091/statics/XCadSDK.js >/dev/null
+            curl -fsS -o "${SMOKE_ROOT}/sdk.legal.txt" http://127.0.0.1:18091/statics/XCadSDK.js.LEGAL.txt
+            grep -q '@remixicon/vue' "${SMOKE_ROOT}/sdk.legal.txt"
+            curl -fsS -o "${SMOKE_ROOT}/notices.txt" http://127.0.0.1:18091/THIRD_PARTY_NOTICES.txt
+            grep -q 'aws-lc-sys' "${SMOKE_ROOT}/notices.txt"
           )
 
           # Verify bare-metal binary runs natively inside genuine glibc 2.28 (AlmaLinux 8)
@@ -210,6 +236,10 @@ jobs:
             fi
             curl -fsS http://127.0.0.1:18093/ >/dev/null
             curl -fsS http://127.0.0.1:18093/statics/XCadSDK.js >/dev/null
+            curl -fsS -o /tmp/xcad-el8-sdk.legal.txt http://127.0.0.1:18093/statics/XCadSDK.js.LEGAL.txt
+            grep -q '@remixicon/vue' /tmp/xcad-el8-sdk.legal.txt
+            curl -fsS -o /tmp/xcad-el8-notices.txt http://127.0.0.1:18093/THIRD_PARTY_NOTICES.txt
+            grep -q 'aws-lc-sys' /tmp/xcad-el8-notices.txt
           '
 
           rm -rf "${SMOKE_ROOT}"
@@ -227,6 +257,12 @@ jobs:
           Expand-Archive -Path $archive.FullName -DestinationPath $smokeRoot -Force
           $pkgDir = Get-ChildItem -Path $smokeRoot -Directory | Select-Object -First 1
           $exe = Join-Path $pkgDir.FullName "xcad-server.exe"
+          foreach ($rel in @("LICENSE", "THIRD_PARTY_NOTICES.txt", "SBOM.cdx.json", "web-dist/THIRD_PARTY_NOTICES.txt", "web-dist/statics/XCadSDK.js.LEGAL.txt")) {
+            $p = Join-Path $pkgDir.FullName $rel
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -le 0) {
+              throw "Missing or empty compliance deliverable in Windows archive: $rel"
+            }
+          }
 
           Push-Location $env:RUNNER_TEMP
           $proc = $null
@@ -247,6 +283,8 @@ jobs:
             if (-not $ready) { throw "Detached Windows xcad-server.exe failed --healthcheck" }
             Invoke-WebRequest -Uri "http://127.0.0.1:18091/" -UseBasicParsing | Out-Null
             Invoke-WebRequest -Uri "http://127.0.0.1:18091/statics/XCadSDK.js" -UseBasicParsing | Out-Null
+            Invoke-WebRequest -Uri "http://127.0.0.1:18091/statics/XCadSDK.js.LEGAL.txt" -UseBasicParsing | Out-Null
+            Invoke-WebRequest -Uri "http://127.0.0.1:18091/THIRD_PARTY_NOTICES.txt" -UseBasicParsing | Out-Null
           } finally {
             Pop-Location
             if ($proc -and -not $proc.HasExited) {

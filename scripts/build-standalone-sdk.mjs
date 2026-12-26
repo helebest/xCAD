@@ -18,6 +18,11 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import zlib from 'node:zlib';
+import { readProprietaryCopyrightLine } from './check-licenses.mjs';
+import {
+  generateSdkLegalNotice,
+  scanBufferForForbiddenTokens,
+} from './generate-third-party-notices.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..');
@@ -29,6 +34,18 @@ const WASM_PATH = path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'pkg', 'xc
 const WORKER_ENTRY = path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'src', 'worker.ts');
 const UMD_ENTRY = path.join(repoRoot, 'packages', 'xcad-sdk', 'src', 'standalone', 'umd-entry.ts');
 const OUT_FILE = path.join(repoRoot, 'packages', 'xcad-sdk', 'dist', 'umd', 'XCadSDK.js');
+const OUT_LEGAL_FILE = path.join(
+  repoRoot,
+  'packages',
+  'xcad-sdk',
+  'dist',
+  'umd',
+  'XCadSDK.js.LEGAL.txt',
+);
+
+export function formatSdkLegalBanner(copyrightLine) {
+  return `/*! xCAD SDK | ${copyrightLine} | Third-party notices: XCadSDK.js.LEGAL.txt */\n`;
+}
 
 function resolveEsbuild() {
   const candidates = [
@@ -511,6 +528,12 @@ export function verifyStandaloneUmdBundle(umdCode) {
   }
 
   const rawBuf = Buffer.from(umdCode, 'utf8');
+  const hygiene = scanBufferForForbiddenTokens(rawBuf, 'XCadSDK.js');
+  if (!hygiene.ok) {
+    throw new Error(
+      `[build-standalone-sdk] FAIL: forbidden legacy/trademark token(s) found in XCadSDK.js: ${hygiene.matches.map((m) => `${m.id} (${m.count})`).join(', ')}`,
+    );
+  }
   const gzBuf6 = zlib.gzipSync(rawBuf, { level: 6 });
   if (rawBuf.length >= MAX_RAW_BYTES) {
     throw new Error(
@@ -602,17 +625,19 @@ export async function buildStandaloneSdk() {
       markerLiteral,
       () => `("("+(function(){${workerCode}})+")()")`,
     );
-  const umdCode = wrapIdempotentUmd(mainIife);
+  const copyrightLine = readProprietaryCopyrightLine(repoRoot);
+  const umdCode = formatSdkLegalBanner(copyrightLine) + wrapIdempotentUmd(mainIife);
 
   const stats = verifyStandaloneUmdBundle(umdCode);
 
   await fs.promises.mkdir(path.dirname(OUT_FILE), { recursive: true });
   await fs.promises.writeFile(OUT_FILE, umdCode, 'utf8');
+  const legalMeta = generateSdkLegalNotice({ repoRoot, outPath: OUT_LEGAL_FILE });
 
   console.log(
-    `[build-standalone-sdk] PASS: ${path.relative(repoRoot, OUT_FILE).replace(/\\/g, '/')} — raw ${(stats.rawBytes / 1024).toFixed(2)} KiB (${stats.rawBytes} B < 650 KiB), gzip ${(stats.gzipBytes / 1024).toFixed(2)} KiB (${stats.gzipBytes} B < 220 KiB), worker ${(Buffer.byteLength(workerCode, 'utf8') / 1024).toFixed(2)} KiB, wasm-b64 ${(Buffer.byteLength(wasmBase64, 'utf8') / 1024).toFixed(2)} KiB`,
+    `[build-standalone-sdk] PASS: ${path.relative(repoRoot, OUT_FILE).replace(/\\/g, '/')} (+ ${path.basename(OUT_LEGAL_FILE)}, ${legalMeta.bytes} B) — raw ${(stats.rawBytes / 1024).toFixed(2)} KiB (${stats.rawBytes} B < 650 KiB), gzip ${(stats.gzipBytes / 1024).toFixed(2)} KiB (${stats.gzipBytes} B < 220 KiB), worker ${(Buffer.byteLength(workerCode, 'utf8') / 1024).toFixed(2)} KiB, wasm-b64 ${(Buffer.byteLength(wasmBase64, 'utf8') / 1024).toFixed(2)} KiB`,
   );
-  return stats;
+  return { ...stats, legalPath: OUT_LEGAL_FILE, legalBytes: legalMeta.bytes, copyrightLine };
 }
 
 const isDirectRun =

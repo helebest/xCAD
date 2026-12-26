@@ -589,3 +589,152 @@ async fn statics_xcad_sdk_serves_open_and_bearer_without_auth_with_cors_etag_hea
         );
     }
 }
+
+#[tokio::test]
+async fn public_legal_notice_routes_serve_open_and_bearer_without_auth_with_cors() {
+    let data_dir = TempDir::new().unwrap();
+    let app_root = TempDir::new().unwrap();
+    let web_dist = app_root.path().join("web-dist");
+    let statics_dir = web_dist.join("statics");
+    fs::create_dir_all(&statics_dir).unwrap();
+
+    let sdk_file = statics_dir.join("XCadSDK.js");
+    let sdk_legal_file = statics_dir.join("XCadSDK.js.LEGAL.txt");
+    let notices_file = app_root.path().join("THIRD_PARTY_NOTICES.txt");
+
+    let mock_sdk_legal = "xCAD STANDALONE SDK LEGAL\n@remixicon/vue 4.8.0 Apache-2.0\n";
+    let mock_notices = "xCAD THIRD-PARTY NOTICES\naws-lc-sys 0.48.0\n@remixicon/vue 4.8.0\n";
+    fs::write(
+        &sdk_file,
+        b"(function(r){r.XCadSDK=function(){};})(globalThis);\n",
+    )
+    .unwrap();
+    fs::write(&sdk_legal_file, mock_sdk_legal.as_bytes()).unwrap();
+    fs::write(&notices_file, mock_notices.as_bytes()).unwrap();
+
+    for auth_mode in [
+        AuthMode::Open,
+        AuthMode::Bearer {
+            secret: b"legal-notices-bearer-test-secret-32".to_vec(),
+        },
+    ] {
+        let mut cfg = ServerConfig::new(data_dir.path());
+        cfg.auth_mode = auth_mode;
+        cfg.static_dir = Some(web_dist.clone());
+        cfg.sdk_umd_path = Some(sdk_file.clone());
+        let app = build_app_router_with_config(cfg).unwrap();
+
+        for (uri, expected_body) in [
+            ("/statics/XCadSDK.js.LEGAL.txt", mock_sdk_legal),
+            ("/THIRD_PARTY_NOTICES.txt", mock_notices),
+        ] {
+            // OPTIONS preflight returns 204 + CORS *
+            let opt = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::OPTIONS)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+            assert_eq!(
+                opt.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some("*")
+            );
+
+            // Unauthenticated GET returns 200 OK + text/plain + CORS * + CORP cross-origin
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {uri} should be 200");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/plain; charset=utf-8")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some("*")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("cross-origin-resource-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("cross-origin")
+            );
+            let etag = resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .expect("ETag present")
+                .to_string();
+            let body = to_bytes(resp.into_body(), 128 * 1024).await.unwrap();
+            assert_eq!(std::str::from_utf8(&body).unwrap(), expected_body);
+
+            // HEAD returns 200 with empty body and matching ETag
+            let head = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::HEAD)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(head.status(), StatusCode::OK);
+            assert_eq!(head.headers().get(header::ETAG).unwrap(), etag.as_str());
+            assert!(to_bytes(head.into_body(), 1024).await.unwrap().is_empty());
+
+            // Conditional If-None-Match returns 304 Not Modified
+            let not_mod = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::IF_NONE_MATCH, &etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        }
+    }
+
+    // When explicit XCAD_SDK_UMD_PATH is configured without a paired `<sdk>.LEGAL.txt`,
+    // `/statics/XCadSDK.js.LEGAL.txt` must return 404 rather than a mismatched fallback notice.
+    let isolated_sdk_dir = TempDir::new().unwrap();
+    let custom_sdk = isolated_sdk_dir.path().join("custom-sdk.js");
+    fs::write(
+        &custom_sdk,
+        b"(function(r){r.XCadSDK=function(){};})(globalThis);\n",
+    )
+    .unwrap();
+    let mut strict_cfg = ServerConfig::new(data_dir.path());
+    strict_cfg.static_dir = Some(web_dist.clone());
+    strict_cfg.sdk_umd_path = Some(custom_sdk);
+    let strict_app = build_app_router_with_config(strict_cfg).unwrap();
+    let missing_legal = strict_app
+        .oneshot(
+            Request::builder()
+                .uri("/statics/XCadSDK.js.LEGAL.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_legal.status(), StatusCode::NOT_FOUND);
+}
