@@ -3,6 +3,7 @@ name = "xcad-dwg-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 encoding_rs.workspace = true

@@ -38,6 +38,44 @@ const MAX_WEBHOOK_RESPONSE_BYTES: usize = 64 * 1024;
 /// Maximum permitted URL length (`2048` bytes).
 const MAX_NOTIFY_URL_BYTES: usize = 2048;
 
+/// Outbound HTTPS TLS compatibility profile (`XCAD_OUTBOUND_TLS_COMPAT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutboundTlsCompat {
+    /// Strict modern baseline: TLS 1.3 only (TLS 1.2 disabled) with hybrid post-quantum
+    /// `X25519MLKEM768` preferred first, followed by `[X25519, SECP256R1, SECP384R1]`.
+    #[default]
+    Modern,
+    /// Controlled enterprise/XinChuang compatibility mode: permits TLS 1.3 and TLS 1.2 with
+    /// classical ECDHE `[X25519, SECP256R1, SECP384R1]` (omitting post-quantum `X25519MLKEM768`
+    /// so legacy IAM servers and security gateways that reject oversized ClientHello frames can
+    /// complete handshakes cleanly).
+    Tls12,
+}
+
+impl OutboundTlsCompat {
+    /// Parses `XCAD_OUTBOUND_TLS_COMPAT` from the process environment, failing closed on any
+    /// unrecognized value.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var("XCAD_OUTBOUND_TLS_COMPAT").ok();
+        Self::parse_env(raw.as_deref())
+    }
+
+    /// Deterministic parser for `XCAD_OUTBOUND_TLS_COMPAT` (`None` / `""` / `"modern"` -> `Modern`;
+    /// `"tls12"` -> `Tls12`; any other value fails closed with an actionable error).
+    pub fn parse_env(raw: Option<&str>) -> Result<Self, String> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Modern);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "modern" => Ok(Self::Modern),
+            "tls12" => Ok(Self::Tls12),
+            other => Err(format!(
+                "invalid XCAD_OUTBOUND_TLS_COMPAT '{other}' (expected 'modern' or 'tls12')"
+            )),
+        }
+    }
+}
+
 /// Runtime SSRF policy controlling outbound `notifyUrl` webhooks.
 #[derive(Clone, Debug)]
 pub struct SsrfPolicy {
@@ -45,6 +83,7 @@ pub struct SsrfPolicy {
     pub allowed_hosts: Vec<String>,
     pub timeout: Duration,
     pub max_redirects: usize,
+    pub tls_compat: OutboundTlsCompat,
 }
 
 impl Default for SsrfPolicy {
@@ -54,6 +93,7 @@ impl Default for SsrfPolicy {
             allowed_hosts: Vec::new(),
             timeout: DEFAULT_WEBHOOK_TIMEOUT,
             max_redirects: MAX_WEBHOOK_REDIRECTS,
+            tls_compat: OutboundTlsCompat::Modern,
         }
     }
 }
@@ -95,13 +135,42 @@ fn parse_allowed_host_entry(entry: &str) -> Option<(&str, Option<u16>)> {
 }
 
 impl SsrfPolicy {
-    /// Constructs policy from `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY` (defaults to `false`) and
-    /// `XCAD_OPENAPI_ALLOWED_HOSTS` (comma-separated `host` or `host:port` entries).
+    /// Constructs policy from `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY` (defaults to `false`),
+    /// `XCAD_OPENAPI_ALLOWED_HOSTS` (comma-separated `host` or `host:port` entries), and
+    /// `XCAD_OUTBOUND_TLS_COMPAT` (defaults to `modern`, failing closed on invalid values).
+    pub fn from_env_strict() -> Result<Self, String> {
+        let allow_private = std::env::var("XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY").ok();
+        let allowed_hosts = std::env::var("XCAD_OPENAPI_ALLOWED_HOSTS").ok();
+        let tls_compat = std::env::var("XCAD_OUTBOUND_TLS_COMPAT").ok();
+        Self::from_env_values_with_tls(
+            allow_private.as_deref(),
+            allowed_hosts.as_deref(),
+            tls_compat.as_deref(),
+        )
+    }
+
+    /// Constructs policy from environment variables using `OutboundTlsCompat::Modern` fallback if
+    /// `XCAD_OUTBOUND_TLS_COMPAT` is unset (prefer [`Self::from_env_strict`] at server startup).
     #[must_use]
     pub fn from_env() -> Self {
         let allow_private = std::env::var("XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY").ok();
         let allowed_hosts = std::env::var("XCAD_OPENAPI_ALLOWED_HOSTS").ok();
-        Self::from_env_values(allow_private.as_deref(), allowed_hosts.as_deref())
+        let tls_compat = OutboundTlsCompat::from_env().unwrap_or(OutboundTlsCompat::Modern);
+        let mut policy = Self::from_env_values(allow_private.as_deref(), allowed_hosts.as_deref());
+        policy.tls_compat = tls_compat;
+        policy
+    }
+
+    /// Deterministic parser for SSRF + outbound TLS environment variables.
+    pub fn from_env_values_with_tls(
+        allow_private: Option<&str>,
+        allowed_hosts_raw: Option<&str>,
+        tls_compat_raw: Option<&str>,
+    ) -> Result<Self, String> {
+        let tls_compat = OutboundTlsCompat::parse_env(tls_compat_raw)?;
+        let mut policy = Self::from_env_values(allow_private, allowed_hosts_raw);
+        policy.tls_compat = tls_compat;
+        Ok(policy)
     }
 
     /// Deterministic parser for SSRF environment variables (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY`
@@ -124,6 +193,7 @@ impl SsrfPolicy {
             allowed_hosts,
             timeout: DEFAULT_WEBHOOK_TIMEOUT,
             max_redirects: MAX_WEBHOOK_REDIRECTS,
+            tls_compat: OutboundTlsCompat::Modern,
         }
     }
 
@@ -648,25 +718,52 @@ pub async fn validate_notify_url(
     Ok((parsed, addrs))
 }
 
-/// Builds the shared outbound HTTPS rustls `ClientConfig` using `aws-lc-rs`, restricted strictly
-/// to TLS 1.3 (TLS 1.2 disabled) with hybrid post-quantum `X25519MLKEM768` preferred first,
-/// followed by `[X25519, SECP256R1, SECP384R1]`.
-pub(crate) fn build_outbound_tls_config_with_roots(
+/// Builds the shared outbound HTTPS rustls `ClientConfig` using `aws-lc-rs` according to the
+/// requested [`OutboundTlsCompat`] profile:
+/// - `Modern` (default): TLS 1.3 only (TLS 1.2 disabled) with hybrid post-quantum
+///   `X25519MLKEM768` preferred first, followed by `[X25519, SECP256R1, SECP384R1]`.
+/// - `Tls12`: TLS 1.3 + TLS 1.2 with classical ECDHE `[X25519, SECP256R1, SECP384R1]` (no PQ
+///   ClientHello expansion).
+pub(crate) fn build_outbound_tls_config_with_roots_and_compat(
     roots: RootCertStore,
+    compat: OutboundTlsCompat,
 ) -> Result<ClientConfig, String> {
     let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519,
-        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
-        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
-    ];
+    let versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion] = match compat {
+        OutboundTlsCompat::Modern => {
+            provider.kx_groups = vec![
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519,
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+            ];
+            &[&tokio_rustls::rustls::version::TLS13]
+        }
+        OutboundTlsCompat::Tls12 => {
+            provider.kx_groups = vec![
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519,
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+            ];
+            &[
+                &tokio_rustls::rustls::version::TLS13,
+                &tokio_rustls::rustls::version::TLS12,
+            ]
+        }
+    };
     let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
-        .map_err(|e| format!("failed configuring TLS 1.3 client: {e}"))?
+        .with_protocol_versions(versions)
+        .map_err(|e| format!("failed configuring outbound TLS client: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(cfg)
+}
+
+/// Builds the shared outbound HTTPS rustls `ClientConfig` using the strict `Modern` TLS 1.3 policy.
+pub(crate) fn build_outbound_tls_config_with_roots(
+    roots: RootCertStore,
+) -> Result<ClientConfig, String> {
+    build_outbound_tls_config_with_roots_and_compat(roots, OutboundTlsCompat::Modern)
 }
 
 /// Builds the outbound webhook rustls `ClientConfig` using the shared outbound TLS 1.3 policy.
@@ -676,12 +773,26 @@ pub fn build_webhook_tls_config_with_roots(
     build_outbound_tls_config_with_roots(roots).map_err(SsrfError::DeliveryFailed)
 }
 
-fn shared_tls_connector() -> Result<&'static TlsConnector, SsrfError> {
-    static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
-    let res = CONNECTOR.get_or_init(|| {
+/// Builds the outbound webhook rustls `ClientConfig` with an explicit [`OutboundTlsCompat`] mode.
+pub fn build_webhook_tls_config_with_roots_and_compat(
+    roots: RootCertStore,
+    compat: OutboundTlsCompat,
+) -> Result<ClientConfig, SsrfError> {
+    build_outbound_tls_config_with_roots_and_compat(roots, compat)
+        .map_err(SsrfError::DeliveryFailed)
+}
+
+fn shared_tls_connector(compat: OutboundTlsCompat) -> Result<&'static TlsConnector, SsrfError> {
+    static MODERN_CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    static TLS12_CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    let slot = match compat {
+        OutboundTlsCompat::Modern => &MODERN_CONNECTOR,
+        OutboundTlsCompat::Tls12 => &TLS12_CONNECTOR,
+    };
+    let res = slot.get_or_init(|| {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        build_webhook_tls_config_with_roots(roots)
+        build_webhook_tls_config_with_roots_and_compat(roots, compat)
             .map(|cfg| TlsConnector::from(Arc::new(cfg)))
             .map_err(|e| e.to_string())
     });
@@ -732,7 +843,8 @@ where
     let mut current = ParsedHttpUrl::parse(notify_url)?;
     for hop in 0..=policy.max_redirects {
         let addrs = resolve_and_validate_with(&current, policy, resolver).await?;
-        let (status, location) = send_single_http_post(&current, &addrs, json_body).await?;
+        let (status, location) =
+            send_single_http_post(&current, &addrs, json_body, policy.tls_compat).await?;
         if matches!(status, 301 | 302 | 307 | 308) {
             if hop >= policy.max_redirects {
                 return Err(SsrfError::Blocked(format!(
@@ -775,6 +887,7 @@ async fn send_single_http_post(
     url: &ParsedHttpUrl,
     pinned_addrs: &[SocketAddr],
     json_body: &[u8],
+    tls_compat: OutboundTlsCompat,
 ) -> Result<(u16, Option<String>), SsrfError> {
     let tcp = connect_any_validated(pinned_addrs).await?;
     let mut stream: Pin<Box<dyn AsyncReadWrite>> = match url.scheme {
@@ -783,7 +896,7 @@ async fn send_single_http_post(
             let server_name = ServerName::try_from(url.host.clone()).map_err(|_| {
                 SsrfError::InvalidUrl(format!("invalid TLS SNI server name '{}'", url.host))
             })?;
-            let tls = shared_tls_connector()?
+            let tls = shared_tls_connector(tls_compat)?
                 .connect(server_name, tcp)
                 .await
                 .map_err(|e| {
@@ -1394,5 +1507,101 @@ mod tests {
         ));
         // Host-only entries continue to allow any port on that host.
         assert!(check_target_allowed("anyport.corp.local", 8080, priv4, &policy).is_ok());
+    }
+
+    #[test]
+    fn outbound_tls_compat_parser_defaults_modern_accepts_tls12_and_fails_closed_on_invalid() {
+        assert_eq!(
+            OutboundTlsCompat::parse_env(None).unwrap(),
+            OutboundTlsCompat::Modern
+        );
+        assert_eq!(
+            OutboundTlsCompat::parse_env(Some("")).unwrap(),
+            OutboundTlsCompat::Modern
+        );
+        assert_eq!(
+            OutboundTlsCompat::parse_env(Some("  modern ")).unwrap(),
+            OutboundTlsCompat::Modern
+        );
+        assert_eq!(
+            OutboundTlsCompat::parse_env(Some("MODERN")).unwrap(),
+            OutboundTlsCompat::Modern
+        );
+        assert_eq!(
+            OutboundTlsCompat::parse_env(Some("tls12")).unwrap(),
+            OutboundTlsCompat::Tls12
+        );
+        assert_eq!(
+            OutboundTlsCompat::parse_env(Some("  TLS12 ")).unwrap(),
+            OutboundTlsCompat::Tls12
+        );
+
+        for invalid in ["tls10", "ssl3", "1.2", "legacy", "insecure"] {
+            let err = OutboundTlsCompat::parse_env(Some(invalid)).unwrap_err();
+            assert!(
+                err.contains("XCAD_OUTBOUND_TLS_COMPAT"),
+                "expected actionable error for '{invalid}', got: {err}"
+            );
+            assert!(SsrfPolicy::from_env_values_with_tls(None, None, Some(invalid)).is_err());
+        }
+
+        let policy_tls12 =
+            SsrfPolicy::from_env_values_with_tls(None, Some("127.0.0.1"), Some("tls12")).unwrap();
+        assert_eq!(policy_tls12.tls_compat, OutboundTlsCompat::Tls12);
+    }
+
+    #[tokio::test]
+    async fn webhook_tls_compat_tls12_offers_tls13_and_tls12_with_classical_ecdhe_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let capture_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= 5 {
+                    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                    if buf.len() >= 5 + rec_len {
+                        break;
+                    }
+                }
+            }
+            buf
+        });
+
+        let policy = SsrfPolicy {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            timeout: Duration::from_secs(3),
+            tls_compat: OutboundTlsCompat::Tls12,
+            ..SsrfPolicy::default()
+        };
+        let url = format!("https://127.0.0.1:{}/tls12-hook", addr.port());
+        let _ = post_json_webhook(&url, b"{}", &policy).await;
+
+        let raw_hello = capture_task.await.unwrap();
+        let parsed = parse_tls_client_hello(&raw_hello);
+
+        assert_eq!(
+            parsed.supported_versions,
+            vec![0x0304, 0x0303],
+            "tls12 compat mode must offer TLS 1.3 and TLS 1.2, got {:?}",
+            parsed.supported_versions
+        );
+        assert_eq!(
+            parsed.supported_groups,
+            vec![0x001d, 0x0017, 0x0018],
+            "tls12 compat mode must offer classical ECDHE [X25519, secp256r1, secp384r1] without PQ X25519MLKEM768, got {:?}",
+            parsed.supported_groups
+        );
+        assert!(
+            !parsed.key_share_groups.iter().any(|(g, _)| *g == 0x11ec),
+            "tls12 compat mode must NOT send PQ X25519MLKEM768 key share, got {:?}",
+            parsed.key_share_groups
+        );
     }
 }

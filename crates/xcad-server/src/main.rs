@@ -170,7 +170,8 @@ async fn run_server(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    config.ssrf_policy = xcad_server::ssrf::SsrfPolicy::from_env();
+    config.ssrf_policy =
+        xcad_server::ssrf::SsrfPolicy::from_env_strict().map_err(std::io::Error::other)?;
     config.sso = xcad_server::sso::SsoConfig::from_env().map_err(std::io::Error::other)?;
 
     let listener = TcpListener::bind(addr).await?;

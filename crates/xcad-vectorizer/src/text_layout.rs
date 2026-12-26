@@ -1,9 +1,11 @@
-//! Mixed Latin/CJK single-channel text routing (`LIN0 ⊕ TXT0`) with `ttf-parser` `hmtx` metrics,
+//! Mixed Latin/CJK single-channel text routing (`LIN0 ⊕ TXT0`) with `skrifa` `hmtx` metrics,
 //! `±85°` oblique shear clamping, `TEXT` `72/73` alignment, `MTEXT` `1..9` attachment, and `StackStyle`.
 
+use skrifa::instance::{LocationRef, Size};
+use skrifa::raw::TableProvider;
+use skrifa::{FontRef, MetadataProvider};
 use std::collections::HashMap;
 use std::path::Path;
-use ttf_parser::Face;
 use xcad_core::{
     TEXT_DECOR_BOLD, TEXT_DECOR_ITALIC, TEXT_DECOR_OVERLINE, TEXT_DECOR_STRIKETHROUGH,
     TEXT_DECOR_UNDERLINE,
@@ -424,21 +426,31 @@ impl TextFontResources {
     }
 
     /// Registers a Tier-1 binary `.ttf`/`.ttc`/`.otf` face by family name, measuring its exact
-    /// `unitsPerEm / capHeight` ratio via `ttf-parser` (`'A'` -> `'M'` -> `'H'` -> `OS/2`).
+    /// `unitsPerEm / capHeight` ratio via `skrifa` (`'A'` -> `'M'` -> `'H'` -> `OS/2`).
     pub fn register_ttf_font(&mut self, family: &str, bytes: Vec<u8>, face_index: u32) -> bool {
-        let Ok(face) = Face::parse(&bytes, face_index) else {
+        let Ok(font) = FontRef::from_index(&bytes, face_index) else {
             return false;
         };
-        let upem = f64::from(face.units_per_em().max(1));
+        if font.head().is_err() || font.hhea().is_err() || font.maxp().is_err() {
+            return false;
+        }
+        let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+        if !(16..=16_384).contains(&metrics.units_per_em) {
+            return false;
+        }
+        let upem = f64::from(metrics.units_per_em);
+        let charmap = font.charmap();
+        let glyph_metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
         let cap_h = ['A', 'M', 'H']
             .into_iter()
             .find_map(|c| {
-                face.glyph_index(c)
-                    .and_then(|gid| face.glyph_bounding_box(gid))
+                charmap
+                    .map(c)
+                    .and_then(|gid| glyph_metrics.bounds(gid))
                     .map(|bb| f64::from(bb.y_max))
                     .filter(|&y| y > 0.0)
             })
-            .or_else(|| face.capital_height().map(f64::from).filter(|&y| y > 0.0))
+            .or_else(|| metrics.cap_height.map(f64::from).filter(|&y| y > 0.0))
             .unwrap_or(upem);
         let cap_height_ratio = (upem / cap_h).clamp(0.5, 3.0);
         let canon = canonical_ttf_family(family);
@@ -462,10 +474,13 @@ impl TextFontResources {
     #[must_use]
     pub fn ttf_char_advance(&self, ch: char) -> f64 {
         if let Some(bytes) = &self.cjk_ttf_bytes {
-            if let Ok(face) = Face::parse(bytes, 0) {
-                let upem = f64::from(face.units_per_em().max(1));
-                if let Some(gid) = face.glyph_index(ch) {
-                    if let Some(adv) = face.glyph_hor_advance(gid) {
+            if let Ok(font) = FontRef::from_index(bytes, 0) {
+                let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+                let upem = f64::from(metrics.units_per_em.max(1));
+                if let Some(gid) = font.charmap().map(ch) {
+                    let glyph_metrics =
+                        font.glyph_metrics(Size::unscaled(), LocationRef::default());
+                    if let Some(adv) = glyph_metrics.advance_width(gid) {
                         let norm = f64::from(adv) / upem;
                         if norm.is_finite() && norm > 0.05 {
                             return norm;
@@ -490,10 +505,13 @@ impl TextFontResources {
     pub fn ttf_char_advance_for_family(&self, canonical_family: &str, ch: char) -> f64 {
         let key = canonical_family.to_ascii_lowercase();
         if let Some(reg) = self.ttf_pool.get(&key) {
-            if let Ok(face) = Face::parse(&reg.bytes, reg.face_index) {
-                let upem = f64::from(face.units_per_em().max(1));
-                if let Some(gid) = face.glyph_index(ch) {
-                    if let Some(adv) = face.glyph_hor_advance(gid) {
+            if let Ok(font) = FontRef::from_index(&reg.bytes, reg.face_index) {
+                let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+                let upem = f64::from(metrics.units_per_em.max(1));
+                if let Some(gid) = font.charmap().map(ch) {
+                    let glyph_metrics =
+                        font.glyph_metrics(Size::unscaled(), LocationRef::default());
+                    if let Some(adv) = glyph_metrics.advance_width(gid) {
                         let norm = f64::from(adv) / upem;
                         if norm.is_finite() && norm > 0.05 {
                             return norm;
