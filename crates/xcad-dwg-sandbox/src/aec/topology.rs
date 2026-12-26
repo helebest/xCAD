@@ -402,7 +402,7 @@ pub fn solve_mep_topology_indexed(segments: &[MepSegmentDescriptor]) -> IndexedM
         );
 
         let mut cand_checks = 0usize;
-        for candidate in tree.locate_in_envelope_intersecting(&query) {
+        for candidate in tree.locate_in_envelope_intersecting(query) {
             if cand_checks >= MAX_MEP_CANDIDATES_PER_SEG
                 || total_pair_checks >= MAX_MEP_TOTAL_PAIR_CHECKS
             {

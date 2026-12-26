@@ -214,7 +214,7 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-nextest,cargo-binstall
+          tool: cargo-nextest,cargo-binstall,cargo-deny
 
       - name: Install pinned wasm-bindgen-cli
         shell: bash
@@ -223,11 +223,12 @@ jobs:
       - name: Install pnpm dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Fetch Cargo dependencies & audit licenses offline
+      - name: Fetch Cargo dependencies & audit licenses/advisories
         shell: bash
         run: |
           cargo fetch --locked
           node scripts/check-licenses.mjs
+          cargo deny check licenses advisories bans sources
 
       - name: Build WASM core (< 256 KiB)
         run: pnpm build:wasm

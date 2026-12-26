@@ -16,8 +16,8 @@ use xcad_server::{
     auth::{issue_bearer_token_v2, now_unix_secs, AuthMode, BearerV2Claims, CapabilitySet},
     build_app_router_with_config, build_app_router_with_state,
     converter::SandboxVectorizerConverter,
-    sso::{sso_http_request, SsoConfig},
-    ssrf::{post_json_webhook, SsrfError, SsrfPolicy},
+    sso::{sso_http_request, sso_http_request_with_tls_compat, SsoConfig},
+    ssrf::{post_json_webhook, OutboundTlsCompat, SsrfError, SsrfPolicy},
     AppState, ServerConfig,
 };
 
@@ -2007,4 +2007,173 @@ async fn sso_https_backchannel_enforces_tls13_only_with_x25519mlkem768_and_priva
         assert_eq!(*proto, Some(rustls::ProtocolVersion::TLSv1_3));
         assert_eq!(*kx, Some(rustls::NamedGroup::X25519MLKEM768));
     }
+}
+
+#[tokio::test]
+async fn outbound_tls_compat_tls12_accepts_tls12_and_tls13_while_modern_rejects_tls12_and_invalid_fails_closed(
+) {
+    // 1. Invalid XCAD_OUTBOUND_TLS_COMPAT fails closed in SsoConfig::from_env_map.
+    let invalid_cfg = SsoConfig::from_env_map(|k| match k {
+        "XCAD_OUTBOUND_TLS_COMPAT" => Some("tls10".to_string()),
+        _ => None,
+    });
+    assert!(
+        invalid_cfg
+            .unwrap_err()
+            .contains("XCAD_OUTBOUND_TLS_COMPAT"),
+        "invalid XCAD_OUTBOUND_TLS_COMPAT must fail closed"
+    );
+
+    // 2. Write the test private CA PEM and construct both TLS 1.2-only and TLS 1.3-only servers.
+    let data_dir = TempDir::new().unwrap();
+    let ca_path = data_dir.path().join("enterprise-compat-ca.pem");
+    std::fs::write(&ca_path, TEST_SSO_PRIVATE_CA_PEM).unwrap();
+
+    let make_acceptor = |version: &'static rustls::SupportedProtocolVersion| -> TlsAcceptor {
+        let leaf_cert = CertificateDer::from(hex::decode(TEST_SSO_LEAF_CERT_DER_HEX).unwrap());
+        let leaf_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            hex::decode(TEST_SSO_LEAF_KEY_PKCS8_DER_HEX).unwrap(),
+        ));
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+        ];
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert], leaf_key)
+            .unwrap();
+        TlsAcceptor::from(Arc::new(cfg))
+    };
+
+    // Spawn TLS 1.2-only server (expect 2 connections: Modern rejected + Tls12 accepted).
+    let tls12_acceptor = make_acceptor(&rustls::version::TLS12);
+    let tls12_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls12_port = tls12_listener.local_addr().unwrap().port();
+    let tls12_negotiated = Arc::new(tokio::sync::Mutex::new(Vec::<
+        Option<rustls::ProtocolVersion>,
+    >::new()));
+    let tls12_neg_srv = Arc::clone(&tls12_negotiated);
+    let tls12_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, _) = tls12_listener.accept().await.unwrap();
+            let acc = tls12_acceptor.clone();
+            let neg = Arc::clone(&tls12_neg_srv);
+            if let Ok(mut tls) = acc.accept(tcp).await {
+                neg.lock().await.push(tls.get_ref().1.protocol_version());
+                let _ = read_full_http_request(&mut tls).await;
+                let body = r#"{"sub":"legacy-iam-user","ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        }
+    });
+
+    let tls12_url = format!("https://127.0.0.1:{tls12_port}/userinfo");
+
+    // Modern mode MUST reject TLS 1.2-only server.
+    let modern_err = sso_http_request_with_tls_compat(
+        "GET",
+        &tls12_url,
+        &[],
+        None,
+        Some(&ca_path),
+        OutboundTlsCompat::Modern,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        modern_err.contains("TLS 1.3") && modern_err.contains("TLS 1.2 is disabled"),
+        "modern mode must reject TLS 1.2-only server, got: {modern_err}"
+    );
+
+    // Tls12 mode MUST succeed against TLS 1.2-only server.
+    let (status_12, body_12) = sso_http_request_with_tls_compat(
+        "GET",
+        &tls12_url,
+        &[],
+        None,
+        Some(&ca_path),
+        OutboundTlsCompat::Tls12,
+    )
+    .await
+    .expect("tls12 compat mode must connect to TLS 1.2-only IAM server");
+    assert_eq!(status_12, 200);
+    let json_12: Value = serde_json::from_slice(&body_12).unwrap();
+    assert_eq!(json_12["sub"], "legacy-iam-user");
+    tls12_srv.await.unwrap();
+    assert_eq!(
+        *tls12_negotiated.lock().await,
+        vec![Some(rustls::ProtocolVersion::TLSv1_2)]
+    );
+
+    // Spawn TLS 1.3-only server (expect 1 connection: Tls12 mode negotiates TLS 1.3 + classical ECDHE).
+    let tls13_acceptor = make_acceptor(&rustls::version::TLS13);
+    let tls13_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls13_port = tls13_listener.local_addr().unwrap().port();
+    let tls13_negotiated = Arc::new(tokio::sync::Mutex::new(Vec::<(
+        Option<rustls::ProtocolVersion>,
+        Option<rustls::NamedGroup>,
+    )>::new()));
+    let tls13_neg_srv = Arc::clone(&tls13_negotiated);
+    let tls13_srv = tokio::spawn(async move {
+        let (tcp, _) = tls13_listener.accept().await.unwrap();
+        let mut tls = tls13_acceptor.accept(tcp).await.expect("accept TLS 1.3");
+        let proto = tls.get_ref().1.protocol_version();
+        let kx = tls
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name());
+        tls13_neg_srv.lock().await.push((proto, kx));
+        let _ = read_full_http_request(&mut tls).await;
+        let body = r#"{"sub":"modern-iam-user","ok":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = tls.write_all(resp.as_bytes()).await;
+        let _ = tls.shutdown().await;
+    });
+
+    let tls13_url = format!("https://127.0.0.1:{tls13_port}/userinfo");
+    let (status_13, body_13) = sso_http_request_with_tls_compat(
+        "GET",
+        &tls13_url,
+        &[],
+        None,
+        Some(&ca_path),
+        OutboundTlsCompat::Tls12,
+    )
+    .await
+    .expect("tls12 compat mode must also connect to TLS 1.3 IAM server");
+    assert_eq!(status_13, 200);
+    let json_13: Value = serde_json::from_slice(&body_13).unwrap();
+    assert_eq!(json_13["sub"], "modern-iam-user");
+    tls13_srv.await.unwrap();
+    let seen_13 = tls13_negotiated.lock().await;
+    assert_eq!(seen_13.len(), 1);
+    assert_eq!(seen_13[0].0, Some(rustls::ProtocolVersion::TLSv1_3));
+    assert!(
+        matches!(
+            seen_13[0].1,
+            Some(
+                rustls::NamedGroup::X25519
+                    | rustls::NamedGroup::secp256r1
+                    | rustls::NamedGroup::secp384r1
+            )
+        ),
+        "tls12 compat mode must negotiate classical ECDHE (never PQ X25519MLKEM768), got: {:?}",
+        seen_13[0].1
+    );
 }

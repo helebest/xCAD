@@ -13,7 +13,10 @@ use crate::auth::{
     issue_bearer_token_v2, sanitize_display_name, sanitize_role_label, AuthMode, BearerV2Claims,
     Capability, CapabilitySet,
 };
-use crate::ssrf::{build_outbound_tls_config_with_roots, classify_ip, IpTier, ParsedHttpUrl};
+use crate::ssrf::{
+    build_outbound_tls_config_with_roots_and_compat, classify_ip, IpTier, OutboundTlsCompat,
+    ParsedHttpUrl,
+};
 use crate::{
     extract_request_host, is_host_header_allowed, known_request_scheme, parse_host_header_strict,
     should_enforce_host_validation, ApiError, AppState,
@@ -107,6 +110,7 @@ pub struct OidcSsoConfig {
     pub redirect_uri: Option<String>,
     pub logout_url: Option<String>,
     pub ca_cert_path: Option<PathBuf>,
+    pub outbound_tls_compat: OutboundTlsCompat,
     pub token_ttl_secs: u64,
     pub claim_mapping: SsoClaimMapping,
 }
@@ -145,6 +149,9 @@ impl SsoConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
+
+        let outbound_tls_compat =
+            OutboundTlsCompat::parse_env(get("XCAD_OUTBOUND_TLS_COMPAT").as_deref())?;
 
         let auth_url = get_non_empty("XCAD_SSO_AUTH_URL");
         let token_url = get_non_empty("XCAD_SSO_TOKEN_URL");
@@ -234,6 +241,7 @@ impl SsoConfig {
                     redirect_uri,
                     logout_url,
                     ca_cert_path,
+                    outbound_tls_compat,
                     token_ttl_secs,
                     claim_mapping: SsoClaimMapping {
                         sub_claim,
@@ -1017,12 +1025,13 @@ async fn exchange_code_for_claims(
         token_headers.push(("Authorization", auth_val.as_str()));
     }
 
-    let (token_status, token_body) = sso_http_request(
+    let (token_status, token_body) = sso_http_request_with_tls_compat(
         "POST",
         &oidc.token_url,
         &token_headers,
         Some(form_body.as_bytes()),
         oidc.ca_cert_path.as_deref(),
+        oidc.outbound_tls_compat,
     )
     .await?;
     if !(200..300).contains(&token_status) {
@@ -1061,12 +1070,13 @@ async fn exchange_code_for_claims(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "token response missing access_token for userinfo call".to_string())?;
         let auth_val = format!("Bearer {access_token}");
-        let (ui_status, ui_body) = sso_http_request(
+        let (ui_status, ui_body) = sso_http_request_with_tls_compat(
             "GET",
             userinfo_url,
             &[("Authorization", &auth_val), ("Accept", "application/json")],
             None,
             oidc.ca_cert_path.as_deref(),
+            oidc.outbound_tls_compat,
         )
         .await?;
         if !(200..300).contains(&ui_status) {
@@ -1120,7 +1130,10 @@ fn decode_jwt_payload_claims(jwt: &str) -> Option<Map<String, Value>> {
 trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
 
-fn build_sso_tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<TlsConnector, String> {
+fn build_sso_tls_connector(
+    ca_cert_path: Option<&std::path::Path>,
+    tls_compat: OutboundTlsCompat,
+) -> Result<TlsConnector, String> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -1138,7 +1151,7 @@ fn build_sso_tls_connector(ca_cert_path: Option<&std::path::Path>) -> Result<Tls
         }
     }
 
-    let cfg = build_outbound_tls_config_with_roots(roots)
+    let cfg = build_outbound_tls_config_with_roots_and_compat(roots, tls_compat)
         .map_err(|e| format!("failed configuring SSO TLS client: {e}"))?;
     Ok(TlsConnector::from(Arc::new(cfg)))
 }
@@ -1168,41 +1181,62 @@ fn sanitize_sso_log_error(raw: &str) -> String {
     out
 }
 
-fn format_sso_tls_handshake_error(host: &str, err: &std::io::Error) -> String {
+fn format_sso_tls_handshake_error_with_compat(
+    host: &str,
+    err: &std::io::Error,
+    tls_compat: OutboundTlsCompat,
+) -> String {
     let tls_err = err
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<RustlsError>());
 
-    match tls_err {
-        Some(
-            RustlsError::PeerIncompatible(
-                PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
-                | PeerIncompatible::ServerDoesNotSupportTls12Or13,
-            )
-            | RustlsError::PeerMisbehaved(
-                PeerMisbehaved::SelectedTls12UsingTls13VersionExtension
-                | PeerMisbehaved::IllegalHelloRetryRequestWithUnsupportedVersion,
-            )
-            | RustlsError::InvalidMessage(InvalidMessage::UnknownProtocolVersion)
-            | RustlsError::AlertReceived(AlertDescription::ProtocolVersion),
+    match (tls_compat, tls_err) {
+        (
+            OutboundTlsCompat::Modern,
+            Some(
+                RustlsError::PeerIncompatible(
+                    PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig
+                    | PeerIncompatible::ServerDoesNotSupportTls12Or13,
+                )
+                | RustlsError::PeerMisbehaved(
+                    PeerMisbehaved::SelectedTls12UsingTls13VersionExtension
+                    | PeerMisbehaved::IllegalHelloRetryRequestWithUnsupportedVersion,
+                )
+                | RustlsError::InvalidMessage(InvalidMessage::UnknownProtocolVersion)
+                | RustlsError::AlertReceived(AlertDescription::ProtocolVersion),
+            ),
         ) => format!(
-            "TLS 1.3 handshake with '{host}' failed: {err} (the IAM token/userinfo endpoint must support TLS 1.3; TLS 1.2 is disabled)"
+            "TLS 1.3 handshake with '{host}' failed: {err} (the IAM token/userinfo endpoint must support TLS 1.3; TLS 1.2 is disabled — set XCAD_OUTBOUND_TLS_COMPAT=tls12 only if connecting to a legacy TLS 1.2 enterprise IAM)"
         ),
-        Some(RustlsError::AlertReceived(
-            AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
-        )) => format!(
-            "TLS 1.3 handshake with '{host}' failed: {err} (TLS 1.2 is disabled; check that the IAM token/userinfo endpoint supports TLS 1.3)"
-        ),
-        Some(
-            RustlsError::InvalidCertificate(_)
-            | RustlsError::NoCertificatesPresented
-            | RustlsError::UnsupportedNameType
-            | RustlsError::InvalidCertRevocationList(_),
+        (
+            OutboundTlsCompat::Modern,
+            Some(RustlsError::AlertReceived(
+                AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
+            )),
         ) => format!(
-            "TLS 1.3 handshake with '{host}' failed: {err} (verify the IAM server certificate chain or configure XCAD_SSO_CA_CERT_PATH for a private CA)"
+            "TLS 1.3 handshake with '{host}' failed: {err} (TLS 1.2 is disabled; check that the IAM token/userinfo endpoint supports TLS 1.3 or configure XCAD_OUTBOUND_TLS_COMPAT=tls12 for legacy TLS 1.2 enterprise IAMs)"
         ),
-        _ => format!("TLS 1.3 handshake with '{host}' failed: {err}"),
+        (
+            _,
+            Some(
+                RustlsError::InvalidCertificate(_)
+                | RustlsError::NoCertificatesPresented
+                | RustlsError::UnsupportedNameType
+                | RustlsError::InvalidCertRevocationList(_),
+            ),
+        ) => format!(
+            "TLS handshake with '{host}' failed: {err} (verify the IAM server certificate chain or configure XCAD_SSO_CA_CERT_PATH for a private CA)"
+        ),
+        (OutboundTlsCompat::Modern, _) => format!("TLS 1.3 handshake with '{host}' failed: {err}"),
+        (OutboundTlsCompat::Tls12, _) => {
+            format!("TLS 1.2/1.3 handshake with '{host}' failed: {err}")
+        }
     }
+}
+
+#[cfg(test)]
+fn format_sso_tls_handshake_error(host: &str, err: &std::io::Error) -> String {
+    format_sso_tls_handshake_error_with_compat(host, err, OutboundTlsCompat::Modern)
 }
 
 async fn resolve_sso_target_addr(parsed: &ParsedHttpUrl) -> Result<SocketAddr, String> {
@@ -1235,14 +1269,36 @@ async fn resolve_sso_target_addr(parsed: &ParsedHttpUrl) -> Result<SocketAddr, S
     Ok(addrs[0])
 }
 
-/// Performs an outbound HTTP/1.1 (`http://` or `tokio-rustls` TLS 1.3 `https://`) request to a
-/// configured SSO IAM endpoint, permanently blocking Tier 1 cloud IMDS / link-local addresses.
+/// Performs an outbound HTTP/1.1 (`http://` or `tokio-rustls` `https://`) request to a configured
+/// SSO IAM endpoint using the strict default `Modern` TLS 1.3 profile, permanently blocking Tier 1
+/// cloud IMDS / link-local addresses.
 pub async fn sso_http_request(
     method: &str,
     raw_url: &str,
     extra_headers: &[(&str, &str)],
     body: Option<&[u8]>,
     ca_cert_path: Option<&std::path::Path>,
+) -> Result<(u16, Vec<u8>), String> {
+    sso_http_request_with_tls_compat(
+        method,
+        raw_url,
+        extra_headers,
+        body,
+        ca_cert_path,
+        OutboundTlsCompat::Modern,
+    )
+    .await
+}
+
+/// Performs an outbound HTTP/1.1 (`http://` or `tokio-rustls` `https://`) request to a configured
+/// SSO IAM endpoint with an explicit [`OutboundTlsCompat`] profile.
+pub async fn sso_http_request_with_tls_compat(
+    method: &str,
+    raw_url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    ca_cert_path: Option<&std::path::Path>,
+    tls_compat: OutboundTlsCompat,
 ) -> Result<(u16, Vec<u8>), String> {
     let trimmed = raw_url.trim();
     let is_https = trimmed
@@ -1257,13 +1313,12 @@ pub async fn sso_http_request(
             .map_err(|e| format!("TCP connect to {pinned_addr} failed: {e}"))?;
 
         let mut stream: Pin<Box<dyn AsyncReadWrite>> = if is_https {
-            let connector = build_sso_tls_connector(ca_cert_path)?;
+            let connector = build_sso_tls_connector(ca_cert_path, tls_compat)?;
             let server_name = ServerName::try_from(parsed.host.clone())
                 .map_err(|_| format!("invalid TLS SNI server name '{}'", parsed.host))?;
-            let tls = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| format_sso_tls_handshake_error(&parsed.host, &e))?;
+            let tls = connector.connect(server_name, tcp).await.map_err(|e| {
+                format_sso_tls_handshake_error_with_compat(&parsed.host, &e, tls_compat)
+            })?;
             Box::pin(tls)
         } else {
             Box::pin(tcp)

@@ -12,6 +12,13 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
+    environmentOptions: {
+      happyDOM: {
+        settings: {
+          enableIframePageLoading: true,
+        },
+      },
+    },
     testTimeout: 15_000,
     hookTimeout: 15_000,
   },

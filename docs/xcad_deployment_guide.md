@@ -589,6 +589,7 @@ sequenceDiagram
 | `XCAD_SSO_SCOPES` | 否 | `openid profile` | 申请的 OAuth2 Scope（如需部门/组信息请按 IAM 要求追加 `groups` 等） |
 | `XCAD_SSO_REDIRECT_URI` | 否 | 自动拼接 | 回调地址；未填时自动基于 `XCAD_PUBLIC_ORIGIN`（或合法 `Host`）拼接 `/api/v1/auth/sso/callback` |
 | `XCAD_SSO_CA_CERT_PATH` | 否 | 内置 `webpki-roots` | 企业内网私有 CA 根证书 PEM 路径（如 `/etc/ssl/certs/corp-root-ca.pem`），会在内置 `webpki-roots` 基础上追加信任 |
+| `XCAD_OUTBOUND_TLS_COMPAT` | 否 | `modern` | 出站 HTTPS（SSO 后端换取 Token/UserInfo 及 OpenAPI Webhook）TLS 兼容开关：`modern`（默认，仅允许 TLS 1.3 并优先 `X25519MLKEM768`）；`tls12`（受控信创/老旧政企内网兼容模式，允许 TLS 1.3 + TLS 1.2 及经典 ECDHE `[X25519, SECP256R1, SECP384R1]`，规避老旧 IAM/网关不支持 TLS 1.3 或丢弃超大后量子 ClientHello 问题）；非法取值启动时安全失败关闭 |
 | `XCAD_SSO_TOKEN_TTL_SECS` | 否 | `28800` | 签发的本地 `v2.` Token 有效期（秒，默认 8 小时） |
 | `XCAD_SSO_LOGOUT_URL` | 否 | 空 | 可选，用户点击顶栏“退出登录”后跳转的企业单点登出 URL |
 | `XCAD_SSO_SUB_CLAIM` | 否 | `sub` | 映射为用户唯一标识 `sub` 的 Claim 字段名 |
@@ -600,7 +601,7 @@ sequenceDiagram
 | `XCAD_SSO_DEFAULT_CAPABILITIES` | 否 | `workbench` | 未命中任何映射组时的兜底能力集；设为 `drawing:read` 表示默认只读，设为空 `""` 表示未命中映射组即返回 `403` 拒绝登录 |
 
 > [!IMPORTANT]
-> **后端 SSO TLS 1.3 强约束**：`xcad-server` 访问企业 IAM 的 Token（`XCAD_SSO_TOKEN_URL`）与 UserInfo（`XCAD_SSO_USERINFO_URL`）HTTPS 端点时，统一复用安全出站 TLS 策略——**仅允许 TLS 1.3（已禁用 TLS 1.2）**，并优先协商抗量子混合密钥交换 `X25519MLKEM768`（回退顺序 `[X25519MLKEM768, X25519, SECP256R1, SECP384R1]`）。请确保企业 IdP 的 Token 与 UserInfo 端点已开启 TLS 1.3；若 IdP 仅支持 TLS 1.2，后端握手将安全失败关闭（fail closed）并在服务端日志提示升级至 TLS 1.3。
+> **后端出站 TLS 策略与老旧政企 IAM 兼容开关（`XCAD_OUTBOUND_TLS_COMPAT`）**：`xcad-server` 访问企业 IAM 的 Token（`XCAD_SSO_TOKEN_URL`）、UserInfo（`XCAD_SSO_USERINFO_URL`）及 OpenAPI Webhook HTTPS 端点时，默认（`XCAD_OUTBOUND_TLS_COMPAT=modern`）严格执行 **TLS 1.3-only（禁用 TLS 1.2）** 并优先协商抗量子混合密钥交换 `X25519MLKEM768`（回退顺序 `[X25519MLKEM768, X25519, SECP256R1, SECP384R1]`）。若政企/信创内网现役老旧 IAM 或安全网关最高仅支持 TLS 1.2 或对超大后量子 ClientHello 报 `RST`，可在 `.env` 中显式设置 **`XCAD_OUTBOUND_TLS_COMPAT=tls12`** 以启用受控兼容模式（允许 `TLS 1.3 + TLS 1.2` 及经典 ECDHE `[X25519, SECP256R1, SECP384R1]`）；非法取值会在启动期 fail-closed 阻断。
 
 > [!WARNING]
 > **防提权安全不变式**：`XCAD_SSO_DEFAULT_CAPABILITIES` 在解析时**会自动强制剥离 `system:admin`**。第 9 项管理权限 `system:admin` 仅能通过 `XCAD_SSO_CAPABILITY_MAP` 显式授权给指定管理组，或由 `XCAD_SSO_CAPABILITIES_CLAIM` 显式直传。
