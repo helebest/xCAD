@@ -1,4 +1,4 @@
-//! Pure-Rust native DWG binary reader (`#![forbid(unsafe_code)]`, Apache-2.0).
+//! Pure-Rust native DWG binary reader (`#![forbid(unsafe_code)]`).
 //!
 //! Supports `AC1015` (R2000) and `AC1018` / `AC1024` / `AC1027` / `AC1032` (R2004, R2010,
 //! R2013, R2018+) directly into xCAD's canonical [`CadDocument`] IR without external C or
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[test]
     fn r14_synthetic_incremental_r2004_dwg_recovers_all_entities_and_trips_circuit_breaker() {
-        use super::header_classes::oda_crc16;
+        use super::header_classes::dwg_crc16;
 
         struct Bw {
             buf: Vec<u8>,
@@ -1506,7 +1506,7 @@ mod tests {
             let bsz = (2 + body.len()) as u16;
             dst.extend_from_slice(&bsz.to_be_bytes());
             dst.extend_from_slice(body);
-            let crc = oda_crc16(&dst[start..], 0xC0C1);
+            let crc = dwg_crc16(&dst[start..], 0xC0C1);
             dst.extend_from_slice(&crc.to_be_bytes());
         };
         let make_block_header = |handle: u8, name: &str, owned: &[u8]| -> Vec<u8> {
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[test]
     fn r16_dwg_disambiguates_duplicate_paper_space_blocks_strict_pext_and_layout_meta() {
-        use super::header_classes::oda_crc16;
+        use super::header_classes::dwg_crc16;
 
         struct Bw {
             buf: Vec<u8>,
@@ -1880,11 +1880,11 @@ mod tests {
         let bsz = (2 + hbody.len()) as u16;
         hsec.extend_from_slice(&bsz.to_be_bytes());
         hsec.extend_from_slice(&hbody);
-        let crc = oda_crc16(&hsec, 0xC0C1);
+        let crc = dwg_crc16(&hsec, 0xC0C1);
         hsec.extend_from_slice(&crc.to_be_bytes());
         let term_start = hsec.len();
         hsec.extend_from_slice(&2u16.to_be_bytes());
-        let tcrc = oda_crc16(&hsec[term_start..], 0xC0C1);
+        let tcrc = dwg_crc16(&hsec[term_start..], 0xC0C1);
         hsec.extend_from_slice(&tcrc.to_be_bytes());
 
         let dwg = container_r2004::tests::build_synthetic_r2004_container(
@@ -1919,7 +1919,7 @@ mod tests {
 
     #[test]
     fn r14_circuit_breaker_counts_out_of_range_handle_offsets() {
-        use crate::dwg::header_classes::oda_crc16;
+        use crate::dwg::header_classes::dwg_crc16;
 
         // Construct a valid *Model_Space block header (handle 0x20 at offset 0) plus 98 handles
         // whose offsets point past objects_section.len(). Even though only 1 valid handle maps
@@ -2096,11 +2096,11 @@ mod tests {
         let bsz = (2 + hbody.len()) as u16;
         hsec.extend_from_slice(&bsz.to_be_bytes());
         hsec.extend_from_slice(&hbody);
-        let crc = oda_crc16(&hsec, 0xC0C1);
+        let crc = dwg_crc16(&hsec, 0xC0C1);
         hsec.extend_from_slice(&crc.to_be_bytes());
         let term_start = hsec.len();
         hsec.extend_from_slice(&2u16.to_be_bytes());
-        let tcrc = oda_crc16(&hsec[term_start..], 0xC0C1);
+        let tcrc = dwg_crc16(&hsec[term_start..], 0xC0C1);
         hsec.extend_from_slice(&tcrc.to_be_bytes());
 
         let dwg = container_r2004::tests::build_synthetic_r2004_container(
@@ -2125,12 +2125,12 @@ mod tests {
     /// `0x1F` (`*Model_Space`), and `0x22` (`Model` `LAYOUT`) past `off = 295,148,548`, plus
     /// `|delta_offset| > 268 MB` 5-byte signed `MC`, `0x00` microblock tail padding, negative
     /// Page Map gaps, `31,744 B` `AcDb:Preview`, authentic `IEEE CRC-32`, `secondHeaderAddr`
-    /// mirror, `oda_adler32` system/data page checksums, and per-object `oda_crc16` trailers.
+    /// mirror, `dwg_adler32` system/data page checksums, and per-object `dwg_crc16` trailers.
     ///
     /// Returns `(dwg_bytes, first_objects_page_addr, model_space_page_addr, model_space_rel_off_in_page)`.
     fn build_r22_authenticated_ac1024_dwg(relocate_over_256mib: bool) -> (Vec<u8>, usize, usize) {
-        use super::container_r2004::{ieee_crc32, oda_adler32, unmask_r2004_header};
-        use super::header_classes::oda_crc16;
+        use super::container_r2004::{dwg_adler32, ieee_crc32, unmask_r2004_header};
+        use super::header_classes::dwg_crc16;
 
         struct Bw {
             buf: Vec<u8>,
@@ -2246,7 +2246,7 @@ mod tests {
             out.extend_from_slice(&(total_bytes as u16).to_le_bytes());
             out.push(hdl_bits as u8);
             out.extend_from_slice(&raw);
-            let crc = oda_crc16(&out, 0xC0C1);
+            let crc = dwg_crc16(&out, 0xC0C1);
             out.extend_from_slice(&crc.to_le_bytes());
             out
         };
@@ -2294,7 +2294,7 @@ mod tests {
             out
         };
 
-        // 1. Build core DWG objects (with authentic per-object ODA CRC-16 trailers):
+        // 1. Build core DWG objects (with authentic per-object DWG CRC-16 trailers):
         //    - 0x01: BLOCK_CONTROL (type 48)
         //    - 0x02: LAYER_CONTROL (type 50)
         //    - 0x10: LAYER "0" (type 51)
@@ -2577,14 +2577,14 @@ mod tests {
         let bsz = (2 + hbody.len()) as u16;
         hsec.extend_from_slice(&bsz.to_be_bytes());
         hsec.extend_from_slice(&hbody);
-        let hcrc = oda_crc16(&hsec, 0xC0C1);
+        let hcrc = dwg_crc16(&hsec, 0xC0C1);
         hsec.extend_from_slice(&hcrc.to_be_bytes());
         let tstart = hsec.len();
         hsec.extend_from_slice(&2u16.to_be_bytes());
-        let tcrc = oda_crc16(&hsec[tstart..], 0xC0C1);
+        let tcrc = dwg_crc16(&hsec[tstart..], 0xC0C1);
         hsec.extend_from_slice(&tcrc.to_be_bytes());
 
-        // 3. Assemble authenticated AC1024 container with IEEE CRC-32, mirror, oda_adler32,
+        // 3. Assemble authenticated AC1024 container with IEEE CRC-32, mirror, dwg_adler32,
         //    negative gaps, and 31,744 B AcDb:Preview.
         let mut file = vec![0u8; 0x100];
         file[0..6].copy_from_slice(b"AC1024");
@@ -2621,7 +2621,7 @@ mod tests {
             for (k, w) in hdr_words.iter().enumerate() {
                 plain[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
             }
-            hdr_words[6] = oda_adler32(data_crc, &plain);
+            hdr_words[6] = dwg_adler32(data_crc, &plain);
             let mask = 0x4164_536Bu32 ^ (addr as u32);
             for w in hdr_words {
                 file.extend_from_slice(&(w ^ mask).to_le_bytes());
@@ -2658,7 +2658,7 @@ mod tests {
         // AcDb:Header
         let hdr_raw = b"NO_HEADER_SENTINEL_R22".to_vec();
         let hdr_comp = encode_lz77_literals(&hdr_raw);
-        let hdr_crc = oda_adler32(0, &hdr_comp);
+        let hdr_crc = dwg_adler32(0, &hdr_comp);
         let hdr_pid = next_pid;
         next_pid += 1;
         write_data_page(
@@ -2689,7 +2689,7 @@ mod tests {
 
         // AcDb:Handles
         let hdl_comp = encode_lz77_literals(&hsec);
-        let hdl_crc = oda_adler32(0, &hdl_comp);
+        let hdl_crc = dwg_adler32(0, &hdl_comp);
         let hdl_pid = next_pid;
         next_pid += 1;
         write_data_page(
@@ -2713,7 +2713,7 @@ mod tests {
         // AcDb:AcDbObjects
         let mut obj_pages = Vec::new();
         let p0_comp = encode_lz77_literals(&page0_raw);
-        let p0_crc = oda_adler32(0, &p0_comp);
+        let p0_crc = dwg_adler32(0, &p0_comp);
         let p0_pid = next_pid;
         next_pid += 1;
         let first_obj_page_addr =
@@ -2723,7 +2723,7 @@ mod tests {
         let mut tail_obj_page_addr = first_obj_page_addr;
         if relocate_over_256mib {
             let zero_comp = container_r2004::tests::encode_r2004_lz77_zero_page(PAGE_SIZE);
-            let zero_crc = oda_adler32(0, &zero_comp);
+            let zero_crc = dwg_adler32(0, &zero_comp);
             for p_idx in 1..9_939usize {
                 let pid = next_pid;
                 next_pid += 1;
@@ -2740,7 +2740,7 @@ mod tests {
                 obj_pages.push((pid, zero_comp.len() as u32, soff));
             }
             let tail_comp = encode_lz77_literals(&tail_page_raw);
-            let tail_crc = oda_adler32(0, &tail_comp);
+            let tail_crc = dwg_adler32(0, &tail_comp);
             let tail_pid = next_pid;
             next_pid += 1;
             let tail_soff = (9_939usize * PAGE_SIZE) as u64;
@@ -2771,7 +2771,7 @@ mod tests {
         // AcDb:Preview with non-default maxDecompSize = 31,744 (0x7C00 > 0x7400).
         if relocate_over_256mib {
             let prev_comp = container_r2004::tests::encode_r2004_lz77_zero_page(31_744);
-            let prev_crc = oda_adler32(0, &prev_comp);
+            let prev_crc = dwg_adler32(0, &prev_comp);
             let prev_pid = next_pid;
             next_pid += 1;
             write_data_page(
@@ -2793,7 +2793,7 @@ mod tests {
             );
         }
 
-        // Section Info (0x4163003B) with oda_adler32 checksum.
+        // Section Info (0x4163003B) with dwg_adler32 checksum.
         let info_pid = next_pid;
         next_pid += 1;
         let info_comp = encode_lz77_literals(&info_raw);
@@ -2802,14 +2802,14 @@ mod tests {
         info_hdr[4..8].copy_from_slice(&(info_raw.len() as u32).to_le_bytes());
         info_hdr[8..12].copy_from_slice(&(info_comp.len() as u32).to_le_bytes());
         info_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
-        let info_crc = oda_adler32(oda_adler32(0, &info_hdr), &info_comp);
+        let info_crc = dwg_adler32(dwg_adler32(0, &info_hdr), &info_comp);
         info_hdr[16..20].copy_from_slice(&info_crc.to_le_bytes());
         file.extend_from_slice(&info_hdr);
         file.extend_from_slice(&info_comp);
         page_map_raw.extend_from_slice(&info_pid.to_le_bytes());
         page_map_raw.extend_from_slice(&((20 + info_comp.len()) as u32).to_le_bytes());
 
-        // Section Page Map (0x41630E3B) with oda_adler32 checksum.
+        // Section Page Map (0x41630E3B) with dwg_adler32 checksum.
         let map_pid = next_pid;
         let map_addr = file.len() as u64;
         let map_comp = encode_lz77_literals(&page_map_raw);
@@ -2818,7 +2818,7 @@ mod tests {
         map_hdr[4..8].copy_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
         map_hdr[8..12].copy_from_slice(&(map_comp.len() as u32).to_le_bytes());
         map_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
-        let map_crc = oda_adler32(oda_adler32(0, &map_hdr), &map_comp);
+        let map_crc = dwg_adler32(dwg_adler32(0, &map_hdr), &map_comp);
         map_hdr[16..20].copy_from_slice(&map_crc.to_le_bytes());
         file.extend_from_slice(&map_hdr);
         file.extend_from_slice(&map_comp);
@@ -2894,7 +2894,7 @@ mod tests {
             "expected dataChecksum MalformedInput, got {err_lit:?}"
         );
 
-        // 4. 1-bit per-object ODA CRC-16 corruption (recomputing valid data-page Adler-32 so ONLY
+        // 4. 1-bit per-object DWG CRC-16 corruption (recomputing valid data-page Adler-32 so ONLY
         //    the object's 2-byte CRC-16 mismatches!) must fail closed via open_object_frame_with_crc!
         let mut bad_tail_obj_crc = relocated_dwg.clone();
         let mask = 0x4164_536Bu32 ^ (tail_obj_page_addr as u32);
@@ -2912,7 +2912,7 @@ mod tests {
         // Skip the LZ77 literal-length prefix (`0x00`, 116x `0x00`, `rem` = 118 bytes for 0x7400)
         // plus 4-byte alignment padding + 3-byte MS/UMC so the bit flip lands inside object 0x1's body.
         bad_tail_obj_crc[payload_start + lz77_hdr_len + 8] ^= 0x01;
-        let new_data_crc = container_r2004::oda_adler32(
+        let new_data_crc = container_r2004::dwg_adler32(
             0,
             &bad_tail_obj_crc[payload_start..payload_start + comp_len],
         );
@@ -2922,13 +2922,13 @@ mod tests {
         for (k, w) in hdr.iter().enumerate() {
             plain[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
         }
-        hdr[6] = container_r2004::oda_adler32(new_data_crc, &plain);
+        hdr[6] = container_r2004::dwg_adler32(new_data_crc, &plain);
         for (k, w) in hdr.iter().enumerate() {
             bad_tail_obj_crc[tail_obj_page_addr + k * 4..tail_obj_page_addr + (k + 1) * 4]
                 .copy_from_slice(&(w ^ mask).to_le_bytes());
         }
         let err_crc = parse_dwg_bytes(&bad_tail_obj_crc, &cfg)
-            .expect_err("corrupted per-object ODA CRC-16 must fail closed");
+            .expect_err("corrupted per-object DWG CRC-16 must fail closed");
         assert!(
             matches!(err_crc, SandboxError::MalformedInput(ref msg) if msg.contains("CRC-16")),
             "expected object CRC-16 MalformedInput, got {err_crc:?}"

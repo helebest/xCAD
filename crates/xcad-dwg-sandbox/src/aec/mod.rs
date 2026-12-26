@@ -12,7 +12,7 @@ pub mod cipher;
 pub mod class_registry;
 pub mod mep;
 pub mod sheet;
-pub mod standard_oda;
+pub mod standard_aec;
 pub mod topology;
 
 use arch::parse_arch_entity_with_proxy;
@@ -35,11 +35,11 @@ pub use sheet::{
     is_ephemeral_sheet_em_handle, lookup_cjk_advance_norm, parse_sheet,
     EPHEMERAL_SHEET_EM_HANDLE_END, EPHEMERAL_SHEET_EM_HANDLE_START,
 };
-pub use standard_oda::{
+pub use standard_aec::{
     emit_std_circle_wall_geometry, emit_std_wall_geometry, try_extract_std_opening_cutout,
-    StandardArchParsed, StandardCircleWallDescriptor, StandardDecodeOutcome,
-    StandardEngineDecodeResult, StandardEngineItem, StandardMepParsed, StandardOdaBitWriter,
-    StandardOdaEngine, StandardOdaReader, StandardOpeningCutout, StandardStreamRemainders,
+    StandardAecBitWriter, StandardAecEngine, StandardAecReader, StandardArchParsed,
+    StandardCircleWallDescriptor, StandardDecodeOutcome, StandardEngineDecodeResult,
+    StandardEngineItem, StandardMepParsed, StandardOpeningCutout, StandardStreamRemainders,
     StandardWallDescriptor,
 };
 pub use topology::{
@@ -168,7 +168,7 @@ pub fn expand_custom_entity_with_options(
                 };
             }
         }
-        if let Ok(res) = StandardOdaEngine::decode(std_kind, custom, &ent.common, doc) {
+        if let Ok(res) = StandardAecEngine::decode(std_kind, custom, &ent.common, doc) {
             match res.item {
                 StandardEngineItem::Arch(StandardArchParsed::Wall(w)) => {
                     return AecExpandOutput {
@@ -643,7 +643,7 @@ fn expand_entity_container(
         }
         telemetry.total_custom_proxies += 1;
 
-        // 1. Standard non-obfuscated ODA 54-class hybrid routing ($O(k)$ proxy gate + StandardOdaEngine).
+        // 1. Standard non-obfuscated AEC 54-class hybrid routing ($O(k)$ proxy gate + StandardAecEngine).
         if let Some(std_kind) = StandardAecClassKind::from_dxf_name(&custom.dxf_class_name) {
             let has_pg = has_drawable_proxy_graphics(&custom.proxy_graphics);
             if !opts.force_parametric && has_pg {
@@ -673,7 +673,7 @@ fn expand_entity_container(
                 }
             }
 
-            let decode_res = StandardOdaEngine::decode(std_kind, custom, &ent.common, doc);
+            let decode_res = StandardAecEngine::decode(std_kind, custom, &ent.common, doc);
             match decode_res {
                 Ok(res) => {
                     let is_unhandled = matches!(

@@ -234,7 +234,7 @@ impl AecClassKind {
     }
 }
 
-/// Functional grouping of the 54 standard non-obfuscated ODA AEC/MEP custom classes.
+/// Functional grouping of the 54 standard non-obfuscated AEC/MEP custom classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StandardAecGroup {
     /// Core architectural classes (13).
@@ -253,7 +253,7 @@ pub enum StandardAecGroup {
     NonGraphicalShellG3,
 }
 
-/// Normalized domain classification for the 54 standard non-obfuscated ODA AEC/MEP classes.
+/// Normalized domain classification for the 54 standard non-obfuscated AEC/MEP classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StandardAecClassKind {
     // Core Arch (13)
@@ -320,7 +320,7 @@ pub enum StandardAecClassKind {
 }
 
 impl StandardAecClassKind {
-    /// All 54 supported standard non-obfuscated ODA AEC/MEP classes.
+    /// All 54 supported standard non-obfuscated AEC/MEP classes.
     pub const fn all_variants() -> &'static [Self] {
         &[
             // Core Arch (13)

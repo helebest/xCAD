@@ -87,10 +87,14 @@ xcad-v<ver>-<os>-<arch>/
 │   └── start.ps1 / stop.ps1 / status.ps1 / install-service-task.ps1 # [Windows 包]
 ├── data/                                      # 默认 SQLite WAL 与 64 MiB Pack 分卷目录
 ├── logs/                                      # 默认日志输出目录
-├── LICENSE                                    # Apache-2.0 许可证全文
+├── LICENSE                                    # xCAD 专有版权保留声明（All Rights Reserved）
 ├── BUILD_INFO.json                            # 版本号、Git Tag/Commit SHA、目标平台与构建时间
 └── README-DEPLOY.md                           # 随包离线部署速查说明
 ```
+
+> [!IMPORTANT]
+> **商业字体合规与客户自备授权声明**
+> xCAD 发行包默认仅随附开源/宽松许可字体（自研 `xcad-simplex.shx` 及 `SIL OFL-1.1` 思源黑体网页切片），**绝不内置或分发任何第三方商业字体文件**（如微软雅黑、宋体、黑体、仿宋、方正字库或商业 `.shx`/`.ttf`/`.ttc`）。若客户在私有化部署环境中自行向 `XCAD_ASSETS_DIR`（`assets/fonts-open/` 或自定义字体目录）拷贝第三方商业字体以满足特定图纸字形还原需求，须由客户自行确认并合法持有对应商业字体的商业使用与服务器部署授权，相关字体授权责任由客户自行承担。
 
 #### 离线 Docker 内网部署包目录结构
 

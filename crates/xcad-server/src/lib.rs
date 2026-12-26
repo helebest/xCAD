@@ -240,7 +240,7 @@ impl ServerTelemetry {
         self.upload_parse_us.write_prometheus(
             &mut out,
             "xcad_server_upload_parse_us",
-            "Microseconds spent parsing uploaded CAD containers (WASI LibreDWG or DXF).",
+            "Microseconds spent parsing uploaded CAD containers (native Rust DWG or DXF).",
         );
         self.upload_vectorize_us.write_prometheus(
             &mut out,

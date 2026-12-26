@@ -4,7 +4,7 @@
 use super::bits::{
     decode_dwg_lineweight, locate_r2007_string_stream_u64, DwgBitReader, DwgColorValue, DwgRelease,
 };
-use super::header_classes::{oda_crc16, DwgClassDef, HandleIndex, ParsedHeader};
+use super::header_classes::{dwg_crc16, DwgClassDef, HandleIndex, ParsedHeader};
 use super::{check_deadline, DwgContainer};
 use crate::ir::{CadLineweight, CadSpatialFilter, SandboxError};
 use encoding_rs::Encoding;
@@ -18,7 +18,7 @@ const MAX_BLOCK_OWNED_ENTITIES: usize = 2_000_000;
 const MAX_DICT_ITEMS: usize = 1_000_000;
 const STREAMING_DICT_THRESHOLD: usize = 4_096;
 const MAX_XRECORD_ITEMS: usize = 65_536;
-const ODA_OBJECT_CRC16_SEED: u16 = 0xC0C1;
+const DWG_OBJECT_CRC16_SEED: u16 = 0xC0C1;
 
 /// Normalized object/entity type resolved across fixed (`< 500`) and dynamic (`>= 500`) class codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -827,7 +827,7 @@ pub fn open_object_frame<'a>(
 }
 
 /// Opens a single object record at `offset` inside `objects_section`, optionally verifying the
-/// trailing 2-byte little-endian ODA CRC-16 (`seed = 0xC0C1`) over `offset..body_end`.
+/// trailing 2-byte little-endian DWG CRC-16 (`seed = 0xC0C1`) over `offset..body_end`.
 pub fn open_object_frame_with_crc<'a>(
     objects_section: &'a [u8],
     offset: usize,
@@ -886,16 +886,16 @@ fn open_object_frame_inner<'a>(
         })?;
         if crc_end > objects_section.len() {
             return Err(FrameOpenError::CrcMismatch(SandboxError::MalformedInput(
-                format!("DWG object at 0x{offset:x} missing trailing 2-byte ODA CRC-16 trailer"),
+                format!("DWG object at 0x{offset:x} missing trailing 2-byte DWG CRC-16 trailer"),
             )));
         }
         let stored_crc =
             u16::from_le_bytes([objects_section[body_end], objects_section[body_end + 1]]);
-        let calc_crc = oda_crc16(&objects_section[offset..body_end], ODA_OBJECT_CRC16_SEED);
+        let calc_crc = dwg_crc16(&objects_section[offset..body_end], DWG_OBJECT_CRC16_SEED);
         if stored_crc != calc_crc {
             return Err(FrameOpenError::CrcMismatch(SandboxError::MalformedInput(
                 format!(
-                    "DWG object at 0x{offset:x} ODA CRC-16 mismatch (stored=0x{stored_crc:04x}, computed=0x{calc_crc:04x})"
+                    "DWG object at 0x{offset:x} DWG CRC-16 mismatch (stored=0x{stored_crc:04x}, computed=0x{calc_crc:04x})"
                 ),
             )));
         }
@@ -1834,7 +1834,7 @@ pub fn decode_non_graphical_objects(
     )
 }
 
-/// Pass 2 with optional Fail-Closed per-object ODA CRC-16 verification (`§5.4.4`).
+/// Pass 2 with optional Fail-Closed per-object DWG CRC-16 verification (`§5.4.4`).
 pub fn decode_non_graphical_objects_with_crc(
     container: &DwgContainer,
     header: &ParsedHeader,
@@ -2469,11 +2469,11 @@ mod tests {
     }
 
     #[test]
-    fn r22_open_object_frame_allows_over_32mib_and_verifies_oda_crc16() {
-        use crate::dwg::header_classes::oda_crc16;
+    fn r22_open_object_frame_allows_over_32mib_and_verifies_dwg_crc16() {
+        use crate::dwg::header_classes::dwg_crc16;
 
         // Build a synthetic R2010 object record exceeding the old 32 MiB cap (33 MiB)
-        // with a valid 2-byte little-endian ODA CRC-16 trailer.
+        // with a valid 2-byte little-endian DWG CRC-16 trailer.
         let obj_size: usize = 33 * 1024 * 1024;
         let mut rec = Vec::with_capacity(obj_size + 16);
         encode_ms(obj_size as u32, &mut rec);
@@ -2490,7 +2490,7 @@ mod tests {
         let prefix = bw.finish();
         rec[body_start..body_start + prefix.len()].copy_from_slice(&prefix);
 
-        let crc = oda_crc16(&rec, 0xC0C1);
+        let crc = dwg_crc16(&rec, 0xC0C1);
         rec.extend_from_slice(&crc.to_le_bytes());
 
         // Verified CRC succeeds on > 32 MiB object.

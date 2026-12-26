@@ -2,6 +2,7 @@
   "name": "xcad-wasm-worker",
   "version": "0.1.1",
   "private": true,
+  "license": "LicenseRef-Proprietary",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

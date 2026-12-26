@@ -1,4 +1,4 @@
-//! G2 Shared-Kernel Derived standard non-obfuscated ODA decoders (8 Arch + 4 MEP = 12 classes):
+//! G2 Shared-Kernel Derived standard non-obfuscated DWG decoders (8 Arch + 4 MEP = 12 classes):
 //! - Arch: `CircleWall`, `PolyWall`, `SectWall`, `SectSlab`, `SectBeam`, `ArcStair`, `CurveStair`,
 //!   `LockedInsert`.
 //! - MEP: `MepPipeFlange`, `HvacFlange`, `PlumbingPipeFlange`, `HvacValve`.
@@ -9,15 +9,15 @@ use crate::aec::arch::{
     subtract_intervals, validate_aec_dim, validate_aec_entities, validate_aec_pt3,
 };
 use crate::aec::bitstream::AecError;
-use crate::aec::standard_oda::base::{
-    StandardDecodeOutcome, StandardEntityBase, StandardOdaReader, StandardPipeFlangeBase,
+use crate::aec::standard_aec::base::{
+    StandardAecReader, StandardDecodeOutcome, StandardEntityBase, StandardPipeFlangeBase,
     StandardPipeNodeBase, StandardStairBase, StandardWallBase,
 };
-use crate::aec::standard_oda::core_arch::{
+use crate::aec::standard_aec::core_arch::{
     parse_std_column, parse_std_wall, StandardArchParsed, StandardOpeningCutout,
     StandardWallDescriptor,
 };
-use crate::aec::standard_oda::ext_g1_mep::{
+use crate::aec::standard_aec::ext_g1_mep::{
     emit_bowtie_valve, make_insert, resolve_drawable_block_by_handle,
 };
 use crate::ir::{CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadPolylineVertex};
@@ -76,7 +76,7 @@ fn make_arc(
 
 /// 36. `StandardAecClassKind::CircleWall`
 pub fn parse_std_circle_wall(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardArchParsed, AecError> {
     let wb = StandardWallBase::read(r)?;
@@ -189,7 +189,7 @@ pub fn emit_std_circle_wall_geometry(
 
 /// 37. `StandardAecClassKind::PolyWall`
 pub fn parse_std_poly_wall(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardArchParsed, AecError> {
     let wb = StandardWallBase::read(r)?;
@@ -248,7 +248,7 @@ pub fn parse_std_poly_wall(
 
 /// 38 & 39. `StandardAecClassKind::SectWall` / `StandardAecClassKind::SectSlab`
 pub fn parse_std_sect_wall_or_slab(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardArchParsed, AecError> {
     let wall = parse_std_wall(r, common)?;
@@ -261,7 +261,7 @@ pub fn parse_std_sect_wall_or_slab(
 
 /// 40. `StandardAecClassKind::SectBeam`
 pub fn parse_std_sect_beam(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardArchParsed, AecError> {
     let col = parse_std_column(r, common)?;
@@ -274,7 +274,7 @@ pub fn parse_std_sect_beam(
 
 /// 41. `StandardAecClassKind::ArcStair`
 pub fn parse_std_arc_stair(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let sb = StandardStairBase::read(r)?;
@@ -363,7 +363,7 @@ fn sample_bulge_rail(p0: [f64; 2], p1: [f64; 2], bulge: f64, t: f64) -> [f64; 2]
 
 /// 42. `StandardAecClassKind::CurveStair`
 pub fn parse_std_curve_stair(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let sb = StandardStairBase::read(r)?;
@@ -425,7 +425,7 @@ pub fn parse_std_curve_stair(
 
 /// 43. `StandardAecClassKind::LockedInsert`
 pub fn parse_std_locked_insert(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -547,7 +547,7 @@ fn emit_pipe_flange_geometry(
 
 /// 44. `StandardAecClassKind::MepPipeFlange`
 pub fn parse_std_mep_pipe_flange(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let fb = StandardPipeFlangeBase::read(r)?;
@@ -556,7 +556,7 @@ pub fn parse_std_mep_pipe_flange(
 
 /// 45. `StandardAecClassKind::HvacFlange`
 pub fn parse_std_hvac_flange(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let fb = StandardPipeFlangeBase::read(r)?;
@@ -573,7 +573,7 @@ pub fn parse_std_hvac_flange(
 
 /// 46. `StandardAecClassKind::PlumbingPipeFlange`
 pub fn parse_std_plumbing_pipe_flange(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
 ) -> Result<StandardDecodeOutcome, AecError> {
     let fb = StandardPipeFlangeBase::read(r)?;
@@ -589,7 +589,7 @@ pub fn parse_std_plumbing_pipe_flange(
 
 /// 47. `StandardAecClassKind::HvacValve`
 pub fn parse_std_hvac_valve(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {

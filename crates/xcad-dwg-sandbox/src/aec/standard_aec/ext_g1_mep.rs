@@ -1,4 +1,4 @@
-//! G1 Dual-Mode standard non-obfuscated ODA MEP entity decoders (6 classes):
+//! G1 Dual-Mode standard non-obfuscated DWG MEP entity decoders (6 classes):
 //! `HvacDuctValve`, `HvacTerminal`, `HvacWaterEquipment`, `PlumbingEquipment`,
 //! `PlumbingValve`, `HvacAxialFan`.
 //!
@@ -10,8 +10,8 @@
 
 use crate::aec::arch::{validate_aec_dim, validate_aec_entities, validate_aec_pt3};
 use crate::aec::bitstream::AecError;
-use crate::aec::standard_oda::base::{
-    StandardDecodeOutcome, StandardOdaReader, StandardPipeEquipmentBase, StandardPipeNodeBase,
+use crate::aec::standard_aec::base::{
+    StandardAecReader, StandardDecodeOutcome, StandardPipeEquipmentBase, StandardPipeNodeBase,
     MAX_ID_ARRAY,
 };
 use crate::ir::{CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadPolylineVertex};
@@ -304,7 +304,7 @@ pub(crate) fn emit_bowtie_valve(
 
 /// 30. `StandardAecClassKind::HvacDuctValve`
 pub fn parse_std_hvac_duct_valve(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -444,7 +444,7 @@ pub fn parse_std_hvac_duct_valve(
 
 /// 31. `StandardAecClassKind::HvacTerminal`
 pub fn parse_std_hvac_terminal(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -589,7 +589,7 @@ pub fn parse_std_hvac_terminal(
 
 /// 32. `StandardAecClassKind::HvacWaterEquipment` (polymorphic `imp 0..=9`)
 pub fn parse_std_hvac_water_equipment(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -797,7 +797,7 @@ pub fn parse_std_hvac_water_equipment(
 
 /// 33. `StandardAecClassKind::PlumbingEquipment`
 pub fn parse_std_plumbing_equipment(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -903,7 +903,7 @@ pub fn parse_std_plumbing_equipment(
 
 /// 34. `StandardAecClassKind::PlumbingValve`
 pub fn parse_std_plumbing_valve(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {
@@ -971,7 +971,7 @@ pub fn parse_std_plumbing_valve(
 
 /// 35. `StandardAecClassKind::HvacAxialFan`
 pub fn parse_std_hvac_axial_fan(
-    r: &mut StandardOdaReader<'_>,
+    r: &mut StandardAecReader<'_>,
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<StandardDecodeOutcome, AecError> {

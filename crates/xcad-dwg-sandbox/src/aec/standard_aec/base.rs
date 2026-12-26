@@ -1,4 +1,4 @@
-//! Non-obfuscated standard ODA bitstream reader, 3-stream remainder diagnostics,
+//! Non-obfuscated standard AEC bitstream reader, 3-stream remainder diagnostics,
 //! `PropertyMap`, `EntityBase`, and shared intermediate base headers.
 
 #![forbid(unsafe_code)]
@@ -37,7 +37,7 @@ impl StandardStreamRemainders {
     }
 }
 
-/// Snapshot of [`StandardOdaReader`] cursor state for transactional optional-tail probing.
+/// Snapshot of [`StandardAecReader`] cursor state for transactional optional-tail probing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StandardReaderSnapshot {
     pub bit_pos: usize,
@@ -45,7 +45,7 @@ pub struct StandardReaderSnapshot {
     pub handle_idx: usize,
 }
 
-/// Outcome of parametric standard ODA decoding for a single entity.
+/// Outcome of parametric standard AEC decoding for a single entity.
 #[derive(Clone, Debug)]
 pub enum StandardDecodeOutcome {
     /// Successfully decoded into one or more normalized `CadEntity` primitives.
@@ -56,9 +56,9 @@ pub enum StandardDecodeOutcome {
     Unhandled,
 }
 
-/// Bounds-checked MSB-first non-obfuscated standard ODA bitstream reader with exact R2007+
+/// Bounds-checked MSB-first non-obfuscated standard AEC bitstream reader with exact R2007+
 /// three-stream boundary tracking.
-pub struct StandardOdaReader<'a> {
+pub struct StandardAecReader<'a> {
     buf: &'a [u8],
     bit_pos: usize,
     data_end_bit: usize,
@@ -71,7 +71,7 @@ pub struct StandardOdaReader<'a> {
     handle_idx: usize,
 }
 
-impl<'a> StandardOdaReader<'a> {
+impl<'a> StandardAecReader<'a> {
     /// Creates a new reader from raw bitstream slices and R2007+ string sub-stream bounds.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -491,11 +491,11 @@ pub struct StandardPropertyMap {
 }
 
 impl StandardPropertyMap {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         Self::read_depth(r, 0)
     }
 
-    fn read_depth(r: &mut StandardOdaReader<'_>, depth: usize) -> Result<Self, AecError> {
+    fn read_depth(r: &mut StandardAecReader<'_>, depth: usize) -> Result<Self, AecError> {
         if depth > MAX_PROP_DEPTH {
             return Err(AecError::RecursionLimit);
         }
@@ -544,7 +544,7 @@ impl StandardPropertyMap {
     }
 }
 
-/// Shared base header for all graphical standard ODA AEC/MEP entities.
+/// Shared base header for all graphical standard AEC/MEP entities.
 #[derive(Clone, Debug)]
 pub struct StandardEntityBase {
     pub ver: u8,
@@ -561,7 +561,7 @@ pub struct StandardEntityBase {
 
 impl StandardEntityBase {
     /// Reads `EntityBase`, decoding polymorphic `(imp_type_id, imp_ver)` when `ver > 1`.
-    pub fn read(r: &mut StandardOdaReader<'_>, is_polymorphic: bool) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>, is_polymorphic: bool) -> Result<Self, AecError> {
         let ver = r.read_rc()?;
         if ver > 2 {
             return Err(AecError::UnsupportedVersion(u16::from(ver)));
@@ -613,7 +613,7 @@ pub struct StandardArchObjectBase {
 }
 
 impl StandardArchObjectBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let ver = r.read_rc()?;
         if ver > 1 {
             return Err(AecError::UnsupportedVersion(u16::from(ver)));
@@ -640,7 +640,7 @@ pub struct StandardSymbBase {
 }
 
 impl StandardSymbBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let entity = StandardEntityBase::read(r, false)?;
         let sym_ver = r.read_rc()?;
         if sym_ver > 1 {
@@ -698,7 +698,7 @@ pub struct StandardColumnBase {
 }
 
 impl StandardColumnBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let entity = StandardEntityBase::read(r, false)?;
         let ver = r.read_rc()?;
         if ver > 4 {
@@ -778,7 +778,7 @@ pub struct StandardWallBase {
 }
 
 impl StandardWallBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let col = StandardColumnBase::read(r)?;
         let wb_ver = r.read_rc()?;
         if wb_ver > 1 {
@@ -846,7 +846,7 @@ pub struct StandardOpeningBase {
 }
 
 impl StandardOpeningBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let entity = StandardEntityBase::read(r, false)?;
         let ver = r.read_rc()?;
         if ver > 2 {
@@ -914,7 +914,7 @@ pub struct StandardStairBase {
 }
 
 impl StandardStairBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let entity = StandardEntityBase::read(r, false)?;
         let s_ver = r.read_rc()?;
         if s_ver > 0 {
@@ -972,7 +972,7 @@ pub struct StandardComposeStairBase {
 }
 
 impl StandardComposeStairBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let entity = StandardEntityBase::read(r, false)?;
         let c_ver = r.read_rc()?;
         if c_ver > 1 {
@@ -1038,7 +1038,7 @@ pub struct StandardPipeSysBase {
 }
 
 impl StandardPipeSysBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let entity = StandardEntityBase::read(r, true)?;
         let ver = r.read_rc()?;
         if ver > 1 {
@@ -1080,7 +1080,7 @@ pub struct StandardPipeEntityBase {
 }
 
 impl StandardPipeEntityBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let sys = StandardPipeSysBase::read(r)?;
         let ver = r.read_rc()?;
         if ver > 0 {
@@ -1127,7 +1127,7 @@ pub struct StandardPipeBase {
 }
 
 impl StandardPipeBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let pipe_ent = StandardPipeEntityBase::read(r)?;
         let ver = r.read_rc()?;
         if ver > 0 {
@@ -1154,7 +1154,7 @@ pub struct StandardPipeEquipmentBase {
 }
 
 impl StandardPipeEquipmentBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let pipe_ent = StandardPipeEntityBase::read(r)?;
         let eq_ver = r.read_rc()?;
         if eq_ver > 0 {
@@ -1180,7 +1180,7 @@ pub struct StandardPipeNodeBase {
 }
 
 impl StandardPipeNodeBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let equip = StandardPipeEquipmentBase::read(r)?;
         let node_ver = r.read_rc()?;
         if node_ver > 0 {
@@ -1209,7 +1209,7 @@ pub struct StandardPipeFlangeBase {
 }
 
 impl StandardPipeFlangeBase {
-    pub fn read(r: &mut StandardOdaReader<'_>) -> Result<Self, AecError> {
+    pub fn read(r: &mut StandardAecReader<'_>) -> Result<Self, AecError> {
         let sys = StandardPipeSysBase::read(r)?;
         let attach_ver = r.read_rc()?;
         if attach_ver > 0 {
@@ -1237,9 +1237,9 @@ impl StandardPipeFlangeBase {
     }
 }
 
-/// Original-IP MSB-first non-obfuscated standard ODA bitstream writer for building verified
+/// Original-IP MSB-first non-obfuscated standard AEC bitstream writer for building verified
 /// synthetic R2000–R2018+ DWG/DXF regression payloads.
-pub struct StandardOdaBitWriter {
+pub struct StandardAecBitWriter {
     pub data_buf: Vec<u8>,
     pub data_bits: usize,
     pub str_buf: Vec<u8>,
@@ -1249,7 +1249,7 @@ pub struct StandardOdaBitWriter {
     pub handles: Vec<u64>,
 }
 
-impl StandardOdaBitWriter {
+impl StandardAecBitWriter {
     #[must_use]
     pub fn new(dwg_version_code: u16, codepage: &str) -> Self {
         Self {

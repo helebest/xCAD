@@ -2,6 +2,7 @@
   "name": "@xcad/web",
   "version": "0.1.1",
   "private": true,
+  "license": "LicenseRef-Proprietary",
   "type": "module",
   "scripts": {
     "dev": "vite",

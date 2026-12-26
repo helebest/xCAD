@@ -377,11 +377,11 @@ function stdClassesSection(variants: string[], extraRawClasses: readonly string[
 }
 
 /**
- * Non-obfuscated standard ODA R2007+ bitstream writer for `StandardAecClassKind` E2E fixtures.
+ * Non-obfuscated standard DWG R2007+ bitstream writer for `StandardAecClassKind` E2E fixtures.
  * Always writes the exact trailing `has_strings` sentinel bit (`1` + string stream or `0`) so
  * 3-stream zero-remainder invariants (`data_bits_left == 0 && str_bits_left == 0`) hold cleanly.
  */
-class StandardOdaBitWriter {
+class StandardAecBitWriter {
   private readonly dataBuf: number[] = [];
   private dataBits = 0;
   private readonly strBuf: number[] = [];
@@ -401,39 +401,39 @@ class StandardOdaBitWriter {
   private static pushBits(buf: number[], bitLen: number, val: number, n: number): number {
     let len = bitLen;
     for (let i = n - 1; i >= 0; i -= 1) {
-      len = StandardOdaBitWriter.pushBit(buf, len, (val >>> i) & 1);
+      len = StandardAecBitWriter.pushBit(buf, len, (val >>> i) & 1);
     }
     return len;
   }
 
   private static pushRc(buf: number[], bitLen: number, v: number): number {
-    return StandardOdaBitWriter.pushBits(buf, bitLen, v & 0xff, 8);
+    return StandardAecBitWriter.pushBits(buf, bitLen, v & 0xff, 8);
   }
 
   private static pushRs(buf: number[], bitLen: number, v: number): number {
-    let len = StandardOdaBitWriter.pushRc(buf, bitLen, v & 0xff);
-    len = StandardOdaBitWriter.pushRc(buf, len, (v >>> 8) & 0xff);
+    let len = StandardAecBitWriter.pushRc(buf, bitLen, v & 0xff);
+    len = StandardAecBitWriter.pushRc(buf, len, (v >>> 8) & 0xff);
     return len;
   }
 
   private static pushBs(buf: number[], bitLen: number, v: number): number {
     const u = v & 0xffff;
-    if (u === 0) return StandardOdaBitWriter.pushBits(buf, bitLen, 2, 2);
-    if (u === 256) return StandardOdaBitWriter.pushBits(buf, bitLen, 3, 2);
+    if (u === 0) return StandardAecBitWriter.pushBits(buf, bitLen, 2, 2);
+    if (u === 256) return StandardAecBitWriter.pushBits(buf, bitLen, 3, 2);
     if (u > 0 && u < 256) {
-      const len = StandardOdaBitWriter.pushBits(buf, bitLen, 1, 2);
-      return StandardOdaBitWriter.pushRc(buf, len, u);
+      const len = StandardAecBitWriter.pushBits(buf, bitLen, 1, 2);
+      return StandardAecBitWriter.pushRc(buf, len, u);
     }
-    const len = StandardOdaBitWriter.pushBits(buf, bitLen, 0, 2);
-    return StandardOdaBitWriter.pushRs(buf, len, u);
+    const len = StandardAecBitWriter.pushBits(buf, bitLen, 0, 2);
+    return StandardAecBitWriter.pushRs(buf, len, u);
   }
 
   writeBit(b: number): void {
-    this.dataBits = StandardOdaBitWriter.pushBit(this.dataBuf, this.dataBits, b);
+    this.dataBits = StandardAecBitWriter.pushBit(this.dataBuf, this.dataBits, b);
   }
 
   writeRc(v: number): void {
-    this.dataBits = StandardOdaBitWriter.pushRc(this.dataBuf, this.dataBits, v);
+    this.dataBits = StandardAecBitWriter.pushRc(this.dataBuf, this.dataBits, v);
   }
 
   writeSrc(v: number): void {
@@ -441,7 +441,7 @@ class StandardOdaBitWriter {
   }
 
   writeRs(v: number): void {
-    this.dataBits = StandardOdaBitWriter.pushRs(this.dataBuf, this.dataBits, v);
+    this.dataBits = StandardAecBitWriter.pushRs(this.dataBuf, this.dataBits, v);
   }
 
   writeRl(v: number): void {
@@ -459,7 +459,7 @@ class StandardOdaBitWriter {
   }
 
   writeBs(v: number): void {
-    this.dataBits = StandardOdaBitWriter.pushBs(this.dataBuf, this.dataBits, v);
+    this.dataBits = StandardAecBitWriter.pushBs(this.dataBuf, this.dataBits, v);
   }
 
   writeSbs(v: number): void {
@@ -469,12 +469,12 @@ class StandardOdaBitWriter {
   writeBl(v: number): void {
     const u = v >>> 0;
     if (u === 0) {
-      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
+      this.dataBits = StandardAecBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
     } else if (u > 0 && u < 256) {
-      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
+      this.dataBits = StandardAecBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
       this.writeRc(u);
     } else {
-      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
+      this.dataBits = StandardAecBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
       this.writeRl(u);
     }
   }
@@ -485,11 +485,11 @@ class StandardOdaBitWriter {
 
   writeBd(v: number): void {
     if (Object.is(v, 0)) {
-      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
+      this.dataBits = StandardAecBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
     } else if (v === 1.0) {
-      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
+      this.dataBits = StandardAecBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
     } else {
-      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
+      this.dataBits = StandardAecBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
       this.writeRd(v);
     }
   }
@@ -511,9 +511,9 @@ class StandardOdaBitWriter {
       units.push(s.charCodeAt(i));
     }
     units.push(0);
-    this.strBits = StandardOdaBitWriter.pushBs(this.strBuf, this.strBits, units.length);
+    this.strBits = StandardAecBitWriter.pushBs(this.strBuf, this.strBits, units.length);
     for (const u of units) {
-      this.strBits = StandardOdaBitWriter.pushRs(this.strBuf, this.strBits, u);
+      this.strBits = StandardAecBitWriter.pushRs(this.strBuf, this.strBits, u);
     }
   }
 
@@ -670,21 +670,21 @@ class StandardOdaBitWriter {
       const strStart = totalBits;
       for (let bitIdx = 0; bitIdx < this.strBits; bitIdx += 1) {
         const b = ((this.strBuf[bitIdx >> 3] ?? 0) >>> (7 - (bitIdx & 7))) & 1;
-        totalBits = StandardOdaBitWriter.pushBit(combined, totalBits, b);
+        totalBits = StandardAecBitWriter.pushBit(combined, totalBits, b);
       }
       const lenBits = totalBits - strStart;
       if (lenBits < 0x8000) {
-        totalBits = StandardOdaBitWriter.pushRs(combined, totalBits, lenBits);
+        totalBits = StandardAecBitWriter.pushRs(combined, totalBits, lenBits);
       } else {
         const hi = (lenBits >>> 15) & 0x7fff;
         const lo = (lenBits & 0x7fff) | 0x8000;
-        totalBits = StandardOdaBitWriter.pushRs(combined, totalBits, hi);
-        totalBits = StandardOdaBitWriter.pushRs(combined, totalBits, lo);
+        totalBits = StandardAecBitWriter.pushRs(combined, totalBits, hi);
+        totalBits = StandardAecBitWriter.pushRs(combined, totalBits, lo);
       }
-      totalBits = StandardOdaBitWriter.pushBit(combined, totalBits, 1);
+      totalBits = StandardAecBitWriter.pushBit(combined, totalBits, 1);
     } else {
       // Explicit R2007+ has_strings = 0 sentinel at bit `num_entity_bits - 1`.
-      totalBits = StandardOdaBitWriter.pushBit(combined, totalBits, 0);
+      totalBits = StandardAecBitWriter.pushBit(combined, totalBits, 0);
     }
 
     const pushHexChunks = (lines: string[], bytes: Uint8Array | number[]) => {
@@ -2562,7 +2562,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     // stale hdr[4] startOffset overridden by authoritative Section Info 64-bit startOffset,
     // AcDb:Handles 0x00 tail-padded microblocks + cross-block handle overwrite + CRC-16).
     const buildR14IncrementalAc1024Dwg = (): Buffer => {
-      const odaCrc16 = (bytes: Uint8Array): number => {
+      const dwgCrc16 = (bytes: Uint8Array): number => {
         let crc = 0xc0c1;
         for (const b of bytes) {
           crc ^= b;
@@ -2814,7 +2814,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       const pushHandleBlock = (dst: number[], body: number[]) => {
         const bsz = 2 + body.length;
         const blk = [(bsz >>> 8) & 0xff, bsz & 0xff, ...body];
-        const crc = odaCrc16(Uint8Array.from(blk));
+        const crc = dwgCrc16(Uint8Array.from(blk));
         dst.push(...blk, (crc >>> 8) & 0xff, crc & 0xff);
       };
 
@@ -3777,7 +3777,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     });
 
     const buildR22Over256MiBDwg = (): { buf: Buffer; firstObjPageAddr: number } => {
-      const odaCrc16 = (bytes: Uint8Array): number => {
+      const dwgCrc16 = (bytes: Uint8Array): number => {
         let crc = 0xc0c1;
         for (let idx = 0; idx < bytes.length; idx += 1) {
           crc ^= bytes[idx]!;
@@ -3797,7 +3797,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
         }
         return (~crc) >>> 0;
       };
-      const odaAdler32 = (seed: number, bytes: Uint8Array): number => {
+      const dwgAdler32 = (seed: number, bytes: Uint8Array): number => {
         let s1 = seed & 0xffff;
         let s2 = (seed >>> 16) & 0xffff;
         for (let off = 0; off < bytes.length; off += 0x15b0) {
@@ -3942,7 +3942,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
         out[1] = (totalBytes >>> 8) & 0xff;
         out.set(umc, 2);
         out.set(body.buf, 2 + umc.length);
-        const crc = odaCrc16(out.subarray(0, out.length - 2));
+        const crc = dwgCrc16(out.subarray(0, out.length - 2));
         out[out.length - 2] = crc & 0xff;
         out[out.length - 1] = (crc >>> 8) & 0xff;
         return out;
@@ -4062,12 +4062,12 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       hsec[0] = (bsz >>> 8) & 0xff;
       hsec[1] = bsz & 0xff;
       hsec.set(hbody, 2);
-      const hcrc = odaCrc16(hsec.subarray(0, bsz));
+      const hcrc = dwgCrc16(hsec.subarray(0, bsz));
       hsec[bsz] = (hcrc >>> 8) & 0xff;
       hsec[bsz + 1] = hcrc & 0xff;
       hsec[bsz + 2] = 0x00;
       hsec[bsz + 3] = 0x02;
-      const tcrc = odaCrc16(hsec.subarray(bsz + 2, bsz + 4));
+      const tcrc = dwgCrc16(hsec.subarray(bsz + 2, bsz + 4));
       hsec[bsz + 4] = (tcrc >>> 8) & 0xff;
       hsec[bsz + 5] = tcrc & 0xff;
 
@@ -4076,7 +4076,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       const hdlComp = encodeLz77Literals(hsec);
       const p0Comp = encodeLz77Literals(page0);
       const zeroComp = encodeLz77ZeroPage(PAGE_SIZE);
-      const zeroCrc = odaAdler32(0, zeroComp);
+      const zeroCrc = dwgAdler32(0, zeroComp);
       const tailComp = encodeLz77Literals(tailPage);
       const prevComp = encodeLz77ZeroPage(31744);
 
@@ -4108,7 +4108,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
         dv.setUint32(20, Math.floor(soff / 0x100000000) >>> 0, true);
         dv.setUint32(24, 0, true);
         dv.setUint32(28, dataCrc, true);
-        const hdrCrc = odaAdler32(dataCrc, plain);
+        const hdrCrc = dwgAdler32(dataCrc, plain);
         dv.setUint32(24, hdrCrc, true);
         const mask = (0x4164536b ^ (addr >>> 0)) >>> 0;
         const page = new Uint8Array(32 + comp.length);
@@ -4146,7 +4146,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
 
       let nextPid = 1;
       const hdrPid = nextPid++;
-      writeDataPage(hdrPid, 1, hdrComp, odaAdler32(0, hdrComp), 0);
+      writeDataPage(hdrPid, 1, hdrComp, dwgAdler32(0, hdrComp), 0);
       pushDescHeader('AcDb:Header', hdrRaw.length, 1, hdrRaw.length, 1);
       pushPageRef(hdrPid, hdrComp.length, 0);
 
@@ -4158,13 +4158,13 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       pmOff += 24;
 
       const hdlPid = nextPid++;
-      writeDataPage(hdlPid, 2, hdlComp, odaAdler32(0, hdlComp), 0);
+      writeDataPage(hdlPid, 2, hdlComp, dwgAdler32(0, hdlComp), 0);
       pushDescHeader('AcDb:Handles', hsec.length, 1, hsec.length, 2);
       pushPageRef(hdlPid, hdlComp.length, 0);
 
       pushDescHeader('AcDb:AcDbObjects', NUM_OBJ_PAGES * PAGE_SIZE, NUM_OBJ_PAGES, PAGE_SIZE, 3);
       const p0Pid = nextPid++;
-      const firstObjPageAddr = writeDataPage(p0Pid, 3, p0Comp, odaAdler32(0, p0Comp), 0);
+      const firstObjPageAddr = writeDataPage(p0Pid, 3, p0Comp, dwgAdler32(0, p0Comp), 0);
       pushPageRef(p0Pid, p0Comp.length, 0);
       for (let i = 1; i < NUM_OBJ_PAGES - 1; i += 1) {
         const pid = nextPid++;
@@ -4173,11 +4173,11 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
         pushPageRef(pid, zeroComp.length, soff);
       }
       const tailPid = nextPid++;
-      writeDataPage(tailPid, 3, tailComp, odaAdler32(0, tailComp), tailBase);
+      writeDataPage(tailPid, 3, tailComp, dwgAdler32(0, tailComp), tailBase);
       pushPageRef(tailPid, tailComp.length, tailBase);
 
       const prevPid = nextPid++;
-      writeDataPage(prevPid, 16, prevComp, odaAdler32(0, prevComp), 0);
+      writeDataPage(prevPid, 16, prevComp, dwgAdler32(0, prevComp), 0);
       pushDescHeader('AcDb:Preview', 31744, 1, 31744, 16);
       pushPageRef(prevPid, prevComp.length, 0);
 
@@ -4190,7 +4190,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       ihDv.setUint32(4, infoRaw.length, true);
       ihDv.setUint32(8, infoComp.length, true);
       ihDv.setUint32(12, 2, true);
-      ihDv.setUint32(16, odaAdler32(odaAdler32(0, infoHdr), infoComp), true);
+      ihDv.setUint32(16, dwgAdler32(dwgAdler32(0, infoHdr), infoComp), true);
       chunks.push(infoHdr, infoComp);
       fileLen += 20 + infoComp.length;
       pmView.setInt32(pmOff, infoPid, true);
@@ -4207,7 +4207,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       mhDv.setUint32(4, mapRaw.length, true);
       mhDv.setUint32(8, mapComp.length, true);
       mhDv.setUint32(12, 2, true);
-      mhDv.setUint32(16, odaAdler32(odaAdler32(0, mapHdr), mapComp), true);
+      mhDv.setUint32(16, dwgAdler32(dwgAdler32(0, mapHdr), mapComp), true);
       chunks.push(mapHdr, mapComp);
       fileLen += 20 + mapComp.length;
 
@@ -5674,7 +5674,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     });
 
     // 1. Hybrid fast-path: Wall carrying drawable 0x07 magenta polygon proxy graphics at [800..2600, 6800..8400]
-    const fastPathWall = new StandardOdaBitWriter();
+    const fastPathWall = new StandardAecBitWriter();
     fastPathWall.writeWallBase(120.0, 120.0, 100.0);
     fastPathWall.writeRc(0);
     fastPathWall.write3Bd(800.0, 7600.0, 0.0);
@@ -5688,7 +5688,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     ]);
 
     // 2. Hybrid 0x13-only shell -> native parametric Column (concrete fill in red) at [3600..5400, 6600..8400]
-    const shellCol = new StandardOdaBitWriter();
+    const shellCol = new StandardAecBitWriter();
     shellCol.writeColumnBase(100.0, 3000.0);
     shellCol.writeRc(0); // v = 0
     shellCol.writeSrc(0); // col_type
@@ -5705,14 +5705,14 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     shellCol.writeRc(0); // fill_flag = 0 -> concrete solid fill
 
     // 3. Native parametric Wall (handle 0x2810, green) clipped by hosted Opening ("M1221")
-    const nativeWall = new StandardOdaBitWriter();
+    const nativeWall = new StandardAecBitWriter();
     nativeWall.writeWallBase(200.0, 200.0, 100.0);
     nativeWall.writeRc(0);
     nativeWall.write3Bd(1000.0, 4400.0, 0.0);
     nativeWall.write3Bd(6500.0, 4400.0, 0.0);
     nativeWall.writeBd(0.0);
 
-    const nativeOpening = new StandardOdaBitWriter();
+    const nativeOpening = new StandardAecBitWriter();
     nativeOpening.writeEntityBase(0, { scale: 100.0 });
     nativeOpening.writeRc(0); // OpeningBase ver = 0
     nativeOpening.writeBl(0); // flags
@@ -5745,7 +5745,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     nativeOpening.writeBd(0.0);
 
     // 4. Native parametric AxisLabel ("A1") at bottom-left
-    const axisLabel = new StandardOdaBitWriter();
+    const axisLabel = new StandardAecBitWriter();
     axisLabel.writeSymbBase(100.0);
     axisLabel.writeRc(0); // v = 0
     axisLabel.writeCurve2d(
@@ -5769,7 +5769,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     axisLabel.writeBit(0);
 
     // 5. Native parametric SymbElevation ("±0.000") at top-right
-    const elevSym = new StandardOdaBitWriter();
+    const elevSym = new StandardAecBitWriter();
     elevSym.writeSymbBase(100.0);
     elevSym.writeRc(0); // v = 0
     elevSym.writeRc(0); // elev_style
@@ -5785,7 +5785,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     elevSym.write3Bd(0.0, 0.0, 0.0);
 
     // 6. Native parametric Sheet (2x2 schedule table with "R28_SHEET_OK") at bottom-center
-    const stdSheet = new StandardOdaBitWriter();
+    const stdSheet = new StandardAecBitWriter();
     stdSheet.writeEntityBase(0, { scale: 100.0 });
     stdSheet.writeRc(0); // v = 0
     // CellAttr default_attr
@@ -5854,7 +5854,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     }
 
     // 7. Polymorphic Space ("配电室R28") at bottom-right
-    const stdSpace = new StandardOdaBitWriter();
+    const stdSpace = new StandardAecBitWriter();
     stdSpace.writeEntityBase(2, { polymorphic: true, impTypeId: 0, impVer: 0, scale: 100.0 });
     stdSpace.writeRc(0); // v = 0
     stdSpace.write3Bd(8400.0, 3200.0, 0.0);
@@ -5930,8 +5930,8 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     ].join('\r\n');
 
     await page.goto('/');
-    await uploadBuffer(page, 'r28_standard_oda_core_arch.dxf', Buffer.from(r28Dxf, 'utf8'));
-    await waitForDrawingSettled(page, 'r28_standard_oda_core_arch.dxf');
+    await uploadBuffer(page, 'r28_standard_aec_core_arch.dxf', Buffer.from(r28Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r28_standard_aec_core_arch.dxf');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
 
     await page.evaluate(async () => {
@@ -6052,7 +6052,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
     });
 
-    const writeDuctBase = (w: StandardOdaBitWriter, width: number, height: number) => {
+    const writeDuctBase = (w: StandardAecBitWriter, width: number, height: number) => {
       w.writeRc(0); // DuctBase v = 0
       w.writeBl(0); // shape = 0 (rect)
       w.writeBd(width);
@@ -6074,7 +6074,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     };
 
     // 1. Horizontal straight HvacDuct (imp=0, green) across [1000..5600, 5800..6600]
-    const hvacHoriz = new StandardOdaBitWriter();
+    const hvacHoriz = new StandardAecBitWriter();
     hvacHoriz.writePipeBase(0, [0, 0, 1], 100.0);
     writeDuctBase(hvacHoriz, 800.0, 500.0);
     hvacHoriz.write3Bd(1000.0, 6200.0, 0.0);
@@ -6083,7 +6083,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     hvacHoriz.writeBit(0);
 
     // 2. Vertical shaft riser HvacDuct (imp=1, green) at (7600, 6200)
-    const hvacRiser = new StandardOdaBitWriter();
+    const hvacRiser = new StandardAecBitWriter();
     hvacRiser.writePipeBase(1, [1, 0, 0], 100.0);
     writeDuctBase(hvacRiser, 1000.0, 800.0);
     hvacRiser.write3Bd(7600.0, 6200.0, 0.0);
@@ -6093,7 +6093,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     hvacRiser.writeBit(0);
 
     // 3. HvacPipeFitting (imp=8 VRF refrigerant branch triangle, red) at (9800, 6200)
-    const vrfBranch = new StandardOdaBitWriter();
+    const vrfBranch = new StandardAecBitWriter();
     vrfBranch.writePipeNodeBase(8, [9800, 6200, 0], 100.0);
     vrfBranch.writeRc(0);
     vrfBranch.writeString('VRF');
@@ -6130,7 +6130,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     vrfBranch.writeBd(0.0);
 
     // 4. Horizontal PlumbingPipe (imp=0, cyan) across [1000..5600, 2600]
-    const wtPipe = new StandardOdaBitWriter();
+    const wtPipe = new StandardAecBitWriter();
     wtPipe.writePipeBase(0, [0, 0, 1], 100.0);
     wtPipe.writeRc(0); // WtPipeBase v = 0
     wtPipe.writeString('J');
@@ -6154,7 +6154,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     wtPipe.writeBl(0);
 
     // 5. PlumbingFitting (imp=3 tee, cyan) at (5600, 2600)
-    const wtTee = new StandardOdaBitWriter();
+    const wtTee = new StandardAecBitWriter();
     wtTee.writePipeNodeBase(3, [5600, 2600, 0], 100.0);
     wtTee.writeRc(1); // v = 1
     wtTee.writeBd(0.0);
@@ -6180,7 +6180,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     wtTee.writeBit(0);
 
     // 6. HvacLabel (imp=0 duct callout "SA-800x500", white)
-    const hvacLabel = new StandardOdaBitWriter();
+    const hvacLabel = new StandardAecBitWriter();
     hvacLabel.writeEntityBase(2, { polymorphic: true, impTypeId: 0, impVer: 0, scale: 100.0 });
     hvacLabel.writeRc(0); // v = 0
     hvacLabel.writeBl(1); // n_items = 1
@@ -6258,8 +6258,8 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     ].join('\r\n');
 
     await page.goto('/');
-    await uploadBuffer(page, 'r29_standard_oda_core_mep.dxf', Buffer.from(r29Dxf, 'utf8'));
-    await waitForDrawingSettled(page, 'r29_standard_oda_core_mep.dxf');
+    await uploadBuffer(page, 'r29_standard_aec_core_mep.dxf', Buffer.from(r29Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r29_standard_aec_core_mep.dxf');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
 
     await page.evaluate(async () => {
@@ -6353,7 +6353,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(consoleErrors).toEqual([]);
   });
 
-  test('R30: 54-class G1/G2 standard-ODA entities render in WebGL2 with searchable text while G3 FloorDef and unknown no-proxy shells emit zero extents pollution', async ({
+  test('R30: 54-class G1/G2 standard-AEC entities render in WebGL2 with searchable text while G3 FloorDef and unknown no-proxy shells emit zero extents pollution', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -6367,7 +6367,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
 
     // --- G1 Arch ---
     // 1. RectStair (ComposeStairBase + RectStair r_ver=1, display_flags=0x400 -> "上R30"/"下R30")
-    const rectStair = new StandardOdaBitWriter();
+    const rectStair = new StandardAecBitWriter();
     rectStair.writeEntityBase(0, { scale: 100.0 });
     rectStair.writeRc(0); // ComposeStairBase c_ver = 0
     rectStair.writeBl(0x400); // display_flags: show up/down text
@@ -6398,7 +6398,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     for (let i = 0; i < 6; i += 1) rectStair.writeBd(0.0);
 
     // 2. DrawingIndex ("J-01" / "R30_IDX") at (5400, 8200)
-    const drawIdx = new StandardOdaBitWriter();
+    const drawIdx = new StandardAecBitWriter();
     drawIdx.writeSymbBase(100.0);
     drawIdx.writeRc(0); // v = 0
     drawIdx.write3Bd(5400.0, 8200.0, 0.0);
@@ -6415,7 +6415,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     drawIdx.writeRc(0); // index_type
 
     // 3. NorthThumb ("N") at (7400, 8200)
-    const northThumb = new StandardOdaBitWriter();
+    const northThumb = new StandardAecBitWriter();
     northThumb.writeSymbBase(100.0);
     northThumb.writeRc(1); // v = 1
     northThumb.write3Bd(7400.0, 8200.0, 0.0);
@@ -6426,7 +6426,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     northThumb.writeString('N');
 
     // 4. CutLine (zigzag break) along Y=6200 from X=4800..8200
-    const cutLine = new StandardOdaBitWriter();
+    const cutLine = new StandardAecBitWriter();
     cutLine.writeEntityBase(0, { scale: 100.0 });
     cutLine.writeRc(1); // v = 1
     cutLine.writeCurve2d(
@@ -6445,7 +6445,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     cutLine.writeBd(1.0); // zigzag_scale
 
     // 5. SectionMark ("1-1") along Y=7000 from X=4800..8200
-    const secMark = new StandardOdaBitWriter();
+    const secMark = new StandardAecBitWriter();
     secMark.writeSymbBase(100.0);
     secMark.writeRc(0); // v = 0
     secMark.writeBd(Math.PI / 2); // view_angle
@@ -6463,7 +6463,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
 
     // --- G1 Dual-Mode MEP (no blocks -> GB/T 50114 / 50106 parametric fallbacks) ---
     // 6. HvacTerminal (diffuser fallback, cyan) at (10400, 8000)
-    const hvacTerm = new StandardOdaBitWriter();
+    const hvacTerm = new StandardAecBitWriter();
     hvacTerm.writePipeNodeBase(0, [10400, 8000, 0], 100.0);
     hvacTerm.writeRc(0); // v = 0
     hvacTerm.writeSbl(0); // term_type = diffuser
@@ -6485,7 +6485,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     hvacTerm.writeIdArray();
 
     // 7. HvacDuctValve (damper box + label "FD-R30", red) at (13200, 8000)
-    const ductValve = new StandardOdaBitWriter();
+    const ductValve = new StandardAecBitWriter();
     ductValve.writePipeNodeBase(0, [13200, 8000, 0], 100.0);
     ductValve.writeRc(2); // v = 2 (includes flip_bit + label_text)
     ductValve.writeBd(900.0); // duct_w
@@ -6502,7 +6502,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     ductValve.write3Bd(0.0, 650.0, 0.0); // label_off
 
     // 8. PlumbingValve (bowtie fallback, cyan) at (10400, 6200)
-    const wtValve = new StandardOdaBitWriter();
+    const wtValve = new StandardAecBitWriter();
     wtValve.writePipeNodeBase(0, [10400, 6200, 0], 100.0);
     wtValve.writeRc(0); // v = 0
     wtValve.writeString('GV');
@@ -6522,7 +6522,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     wtValve.pushHandle(0);
 
     // 9. HvacAxialFan (casing + impeller + chevron fallback, red) at (13200, 6200)
-    const axialFan = new StandardOdaBitWriter();
+    const axialFan = new StandardAecBitWriter();
     axialFan.writePipeNodeBase(0, [13200, 6200, 0], 100.0);
     axialFan.writeRc(0); // v = 0
     axialFan.pushHandle(0); // h_block
@@ -6554,13 +6554,13 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
 
     // --- G2 Shared-Kernel Derived ---
     // 10. CircleWall (handle 0x3020, yellow) centered at (3200, 2800), R=1600, clipped at top (3200, 4400) by Opening
-    const circleWall = new StandardOdaBitWriter();
+    const circleWall = new StandardAecBitWriter();
     circleWall.writeWallBase(180.0, 180.0, 100.0);
     circleWall.writeRc(0); // v = 0
     circleWall.write3Bd(3200.0, 2800.0, 0.0);
     circleWall.writeBd(1600.0);
 
-    const circleOpening = new StandardOdaBitWriter();
+    const circleOpening = new StandardAecBitWriter();
     circleOpening.writeEntityBase(0, { scale: 100.0 });
     circleOpening.writeRc(0); // OpeningBase ver = 0
     circleOpening.writeBl(0);
@@ -6592,7 +6592,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     circleOpening.writeBd(0.0);
 
     // 11. ArcStair (green) centered at (8200, 2000), R_in=900, R_out=2100, sweep=PI
-    const arcStair = new StandardOdaBitWriter();
+    const arcStair = new StandardAecBitWriter();
     arcStair.writeEntityBase(0, { scale: 100.0 });
     arcStair.writeRc(0); // StairBase s_ver = 0
     arcStair.writeBs(10); // step_count
@@ -6614,7 +6614,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     arcStair.writeBd(Math.PI);
 
     // 12. MepPipeFlange (cyan) at (12600, 2800)
-    const pipeFlange = new StandardOdaBitWriter();
+    const pipeFlange = new StandardAecBitWriter();
     pipeFlange.writePipeSysBase(0, [0, 0, 1], 100.0);
     pipeFlange.writeRc(0); // attach_ver
     pipeFlange.writeRc(0); // fl_ver
@@ -6626,7 +6626,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
 
     // --- G3 Non-Graphical Shell & Unknown No-Proxy Guard (at ±1e7!) ---
     // 13. FloorDef at [1e7, 1e7, 0] -> MUST emit 0 primitives and 0 extents pollution!
-    const farFloorDef = new StandardOdaBitWriter();
+    const farFloorDef = new StandardAecBitWriter();
     farFloorDef.writeEntityBase(0, { scale: 100.0 });
     farFloorDef.writeRc(0); // v = 0
     farFloorDef.writeString('F1_FAR');
@@ -6641,7 +6641,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     farFloorDef.write3Bd(1.001e7, 1.001e7, 0.0);
 
     // 14. Unregistered unknown class ("CUSTOM_UNKNOWN_PHASE32_TEST") at [-1e7, -1e7, 0] with 0x13-only shell
-    const unknownFar = new StandardOdaBitWriter();
+    const unknownFar = new StandardAecBitWriter();
     unknownFar.writeEntityBase(0, { scale: 100.0 });
     unknownFar.write3Bd(-1.0e7, -1.0e7, 0.0);
 
@@ -6707,8 +6707,8 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     ].join('\r\n');
 
     await page.goto('/');
-    await uploadBuffer(page, 'r30_standard_oda_full54_g1_g2_g3.dxf', Buffer.from(r30Dxf, 'utf8'));
-    await waitForDrawingSettled(page, 'r30_standard_oda_full54_g1_g2_g3.dxf');
+    await uploadBuffer(page, 'r30_standard_aec_full54_g1_g2_g3.dxf', Buffer.from(r30Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r30_standard_aec_full54_g1_g2_g3.dxf');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
 
     await page.evaluate(async () => {
